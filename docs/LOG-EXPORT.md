@@ -104,6 +104,15 @@
 | `scope` | 접근 키의 권한(`view`·`operate`) | 남는다 |
 | `method` | 접근 키 요청의 HTTP 방법 | 남는다 |
 | `route` | 접근 키 요청의 경로 꼴(`/api/channels/{channel_id}`처럼 값 없이) | 남는다 |
+| `quality_wanted` | 채널의 화질 설정(`best`, `1080p` …). `record_start`에만 | 남는다 |
+| `codec_prefer` | 채널의 영상 코덱 우선순위(`h264`·`hevc`·`av1`·`any`). `record_start`에만 | 남는다 |
+| `track_height`, `track_fps`, `track_codec`, `track_bitrate` | 플랫폼 화질 목록에서 고른 트랙의 높이·프레임레이트·코덱·비트레이트. 모르면 `null`. `record_start`에만 | 남는다 |
+| `codec` | 실제로 받은 영상 코덱(`h264`·`hevc`·`av1`). `stream_selected`에만 | 남는다 |
+| `codecs` | 고른 변형의 재생목록 `CODECS` 원문(`hvc1.1.2.L123.90,mp4a.40.2`). 영문·숫자·`.,_ -`만 든 100자 이하일 때만 있다 | 남는다 |
+| `width`, `height`, `frame_rate`, `bandwidth` | 고른 변형의 해상도·`FRAME-RATE`·대역폭(bit/s). 재생목록에 없으면 `null` | 남는다 |
+| `separate_audio` | 음성을 따로 받는지(참·거짓) | 남는다 |
+| `start_seq` | 처음 받은 영상 조각 번호 | 남는다 |
+| `offered` | 마스터 재생목록이 내놓은 변형 요약 목록(`1080p60 HEVC 8.2Mbps` 꼴, 최대 20개). 주소는 없다 | 남는다 |
 | `from_version` | 저장소를 옮기기 전 형식 번호(정수) | 남는다 |
 | `db` | 옮긴 저장소: `replay`(다시보기 저장소). 녹화 저장소의 줄에는 없다 | 남는다 |
 | `event_name` | 사건 알림의 사건 이름: `server_started`, `server_stopping`, `channel_added`, `channel_updated`, `channel_removed`, `record_started`, `record_ended`, `finalize_started`, `finalize_ended`, `settings_changed` | 남는다 |
@@ -125,7 +134,8 @@
 | engine | `tool_version` | INFO | `%s: %s` | 도구 이름(ffmpeg·ffprobe·수신 도구), `-version` 첫 줄 | — |
 | engine | `stopping` | INFO | `종료 시작` | — | — |
 | engine | `stopped` | INFO | `종료 완료` | — | — |
-| engine | `record_start` | INFO | `녹화 시작 %s` | 녹화 파일 이름(채널 이름·방송 제목이 들어 있다) | `channel_id`, `platform`, `session_id`, `source`, `pid`, `rewind` |
+| engine | `record_start` | INFO | `녹화 시작 %s (%s)` | 녹화 파일 이름(채널 이름·방송 제목이 들어 있다), 고른 화질·설정·수신 방식 문장 | `channel_id`, `platform`, `session_id`, `source`, `pid`, `rewind`, `quality_wanted`, `codec_prefer`, `track_height`, `track_fps`, `track_codec`, `track_bitrate` |
+| engine | `stream_selected` | INFO | `받는 스트림 %s` | 받은 코덱·해상도·프레임레이트·대역폭·`CODECS`·수신 방식 문장 | `channel_id`, `platform`, `session_id`, `codec`, `codecs`, `width`, `height`, `frame_rate`, `bandwidth`, `separate_audio`, `start_seq`, `offered` |
 | engine | `record_end` | INFO 또는 WARNING | `녹화 끝 %s: %s` | 끝난 방식, 상세 문장(종료코드, 도구가 남긴 이유 문장) | `channel_id`, `platform`, `session_id`, `kind`, `exit_code`, `bytes`, `end_reason` |
 | engine | `endlist_again` | INFO | `방송 종료로 본다: %s` | 상세 문장 | `channel_id`, `platform`, `live_id` |
 | engine | `failure` | WARNING | `실패 %d회: %s` | 실패 횟수, 실패 문장(API 오류, 시작 실패 사유) | `channel_id`, `platform`, `fails`, `error_flag` |

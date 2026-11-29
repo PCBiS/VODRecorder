@@ -1,6 +1,7 @@
 """영상 코덱. 코덱 우선순위로 고르기, 받는 코덱 고정, 녹화 중 코덱 전환, 섞인 원본 검증."""
 
 import asyncio
+import json
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -14,7 +15,8 @@ from live_recorder.core.quality import Track, select
 from live_recorder.notify import EVENTS
 from live_recorder.platforms.chzzk import api
 from live_recorder.recording.finalize import Finalizer
-from live_recorder.recording.receiver import Variant, choose_variant, parse_master
+from live_recorder.recording.engine import stream_text, track_text
+from live_recorder.recording.receiver import Variant, choose_variant, parse_master, variant_summary
 
 from conftest import CHANNEL, fast_timings, parse_iso, probe, Harness
 
@@ -115,6 +117,29 @@ def test_variant_selection_without_codecs_is_unchanged():
     assert choose_variant(variants, 480, "h264", "h264").uri == "c"
 
 
+def test_master_keeps_stream_details_for_the_log():
+    """로그에 밝힐 해상도·프레임레이트·CODECS 원문을 변형에 남긴다. 이상한 글자가 든 CODECS는 옮기지 않는다."""
+    text = MASTER.replace("RESOLUTION=1920x1080\nhevc", "RESOLUTION=1920x1080,FRAME-RATE=59.940\nhevc")
+    text += '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.640028<script>",RESOLUTION=640x360\nbad.m3u8\n'
+    variants = parse_master(text, "https://x.test/live/master.m3u8")
+    assert (variants[0].width, variants[0].height, variants[0].frame_rate) == (1920, 1080, 59.94)
+    assert variants[0].codecs == "hvc1.1.2.L123.90,mp4a.40.2" and variants[1].frame_rate is None
+    assert variants[3].codecs == "" and variants[3].codec == "h264"
+    assert variant_summary(variants[0]) == "1080p60 HEVC 8.2Mbps" and variant_summary(variants[2]) == "720p H.264 3.2Mbps"
+
+
+def test_stream_log_text():
+    """녹화 시작 줄과 받는 스트림 줄의 문장."""
+    track = Track("1080p-hevc", 1080, 60.0, 8000000, codec="hevc")
+    assert track_text(track, "best", "h264", "timemachine") == \
+        "고른 화질 1080p60 HEVC 8.0Mbps · 설정 best, 코덱 H.264 우선 · 타임머신 수신"
+    assert track_text(None, "1080p", "any", "live") == "고른 화질 없음(재생목록에서 고름) · 설정 1080p, 코덱 상관없음 · 일반 수신"
+    ev = {"codec": "hevc", "codecs": "hvc1.1.6.L153.90,mp4a.40.2", "width": 1920, "height": 1080, "frame_rate": 60.0,
+          "bandwidth": 8192000, "offered": ["1080p60 HEVC 8.2Mbps", "1080p60 H.264 8.2Mbps"], "start_seq": 7}
+    assert stream_text(ev, "live") == "HEVC 1920x1080 60fps 8.2Mbps (hvc1.1.6.L153.90,mp4a.40.2) · 일반 수신 · 변형 2개 가운데"
+    assert stream_text({"codec": "", "height": 720, "width": "x", "bandwidth": True}, "live") == "알 수 없음 720p · 일반 수신"
+
+
 # ---- 저장소 ----
 def test_channel_preference_is_stored_and_validated(tmp_path):
     store = st.Store(tmp_path / "db.sqlite3", tmp_path)
@@ -212,6 +237,12 @@ def test_hevc_preference_records_hevc(harness, server, hevc_media, tools):
     frames, errors = decoded_frames(tools, out)
     assert errors == "" and abs(frames - s["media_seconds"] * 10) <= 10  # 10fps 조각
     assert not any("/v1080/seg" in path for path, _ in server.calls)
+    lines = [json.loads(x) for x in harness.log_text().splitlines() if x.strip()]
+    start = next(x for x in lines if x.get("event") == "record_start")  # 로그만 봐도 어떤 스트림인지 안다
+    assert "HEVC" in start["msg"] and "코덱 HEVC 우선" in start["msg"] and start["track_codec"] == "hevc", start
+    got = next(x for x in lines if x.get("event") == "stream_selected")
+    assert got["msg"].startswith("받는 스트림 HEVC ") and got["codec"] == "hevc" and got["height"] == 1080, got
+    assert got["session_id"] == s["id"] and len(got["offered"]) >= 2
 
 
 def test_any_preference_takes_what_the_broadcast_lists_first(harness, server, hevc_media, tools):

@@ -139,6 +139,73 @@ def jitter_factor(channel_id: str) -> float:
     return 1.0 + ((zlib.crc32(channel_id.encode()) % 3001) / 10000.0 - 0.15)
 
 
+
+# ---- 로그에 받은 스트림을 밝힌다 ----
+_SOURCE_TEXT = {"timemachine": "타임머신", "live": "일반"}
+
+
+def _num(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def _short(value: Any, limit: int = 100) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def track_text(track: quality.Track | None, wanted: str, prefer: str, source: str) -> str:
+    """녹화 시작 줄의 괄호 안: `고른 화질 1080p60 HEVC 8.0Mbps · 설정 1080p, 코덱 H.264 우선 · 타임머신 수신`."""
+    if track is None:
+        picked = "고른 화질 없음(재생목록에서 고름)"
+    else:
+        picked = f"고른 화질 {track.height}p" if track.height else f"고른 화질 {track.track_id}"
+        if track.fps:
+            picked += str(int(round(track.fps)))
+        picked += " " + (codec_mod.label(track.codec) if track.codec else "코덱 모름")
+        if track.bitrate:
+            picked += f" {track.bitrate / 1_000_000:.1f}Mbps"
+    pref = "코덱 상관없음" if prefer == codec_mod.ANY else f"코덱 {codec_mod.label(prefer)} 우선"
+    return f"{picked} · 설정 {wanted}, {pref} · {_SOURCE_TEXT.get(source, source)} 수신"
+
+
+def stream_fields(ev: dict[str, Any]) -> dict[str, Any]:
+    """수신기 `start` 이벤트에서 로그 필드로 옮길 값. 수신기가 낸 값이라도 모양을 다시 본다."""
+    offered = ev.get("offered")
+    return {
+        "codec": _short(ev.get("codec"), 20) or None,
+        "codecs": _short(ev.get("codecs")) or None,
+        "width": int(w) if (w := _num(ev.get("width"))) else None,
+        "height": int(h) if (h := _num(ev.get("height"))) else None,
+        "frame_rate": _num(ev.get("frame_rate")),
+        "bandwidth": int(b) if (b := _num(ev.get("bandwidth"))) else None,
+        "separate_audio": bool(ev.get("separate_audio")),
+        "start_seq": ev.get("start_seq") if isinstance(ev.get("start_seq"), int) else None,
+        "offered": [_short(x, 60) for x in offered[:20] if isinstance(x, str)] if isinstance(offered, list) else None,
+    }
+
+
+def stream_text(ev: dict[str, Any], source: str) -> str:
+    """`HEVC 1920x1080 60fps 8.0Mbps (hvc1.1.6.L153.90,mp4a.40.2) · 타임머신 수신 · 변형 4개 가운데`."""
+    f = stream_fields(ev)
+    parts = [codec_mod.label(f["codec"])]
+    if f["width"] and f["height"]:
+        parts.append(f"{f['width']}x{f['height']}")
+    elif f["height"]:
+        parts.append(f"{f['height']}p")
+    if f["frame_rate"]:
+        parts.append(f"{f['frame_rate']:g}fps")
+    if f["bandwidth"]:
+        parts.append(f"{f['bandwidth'] / 1_000_000:.1f}Mbps")
+    text = " ".join(parts)
+    if f["codecs"]:
+        text += f" ({f['codecs']})"
+    text += f" · {_SOURCE_TEXT.get(source, source)} 수신"
+    if f["separate_audio"]:
+        text += " · 음성 따로 받음"
+    if f["offered"]:
+        text += f" · 변형 {len(f['offered'])}개 가운데"
+    return text
+
+
 @dataclass
 class RecResult:
     kind: str  # ended | disconnected | start_failed | stalled | user_stop | shutdown
@@ -652,8 +719,14 @@ class ChannelWorker:
                             final_path=str(final))
         self.recording = True
         await self.set_state(st.RECORDING, live_id=info.live_id, live_title=info.title, session_id=sid)
-        log.info("녹화 시작 %s", final.name, extra={"event": "record_start", "channel_id": self.channel_id, "platform": self.platform_id,
-                                                  "session_id": sid, "source": source, "pid": proc.pid, "rewind": job["rewind_seconds"]})
+        log.info("녹화 시작 %s (%s)", final.name, track_text(track, ch.quality, ch.video_codec, source),
+                 extra={"event": "record_start", "channel_id": self.channel_id, "platform": self.platform_id,
+                        "session_id": sid, "source": source, "pid": proc.pid, "rewind": job["rewind_seconds"],
+                        # 플랫폼이 알려 준 화질 목록에서 고른 것과 채널 설정
+                        "quality_wanted": ch.quality, "codec_prefer": ch.video_codec,
+                        "track_height": track.height if track else None, "track_fps": track.fps if track else None,
+                        "track_codec": (track.codec or None) if track else None,
+                        "track_bitrate": track.bitrate if track else None})
         self.notify(settings, "record_start", ch.name, f"수신 {'타임머신' if source == 'timemachine' else '일반'}", final.name)
         eng.events.emit("record_started", self.platform_id, self.channel_id, session_id=sid, live_id=info.live_id,
                         source=source, path=str(part))
@@ -686,6 +759,12 @@ class ChannelWorker:
                 if kind == "start":
                     last["first_media_time"] = ev.get("first_media_time")
                     got = str(ev.get("codec") or "")
+                    sf = stream_fields(ev)
+                    log.info("받는 스트림 %s", stream_text(ev, source), extra={
+                        "event": "stream_selected", "channel_id": self.channel_id, "platform": self.platform_id,
+                        "session_id": sid, "codec": sf["codec"], "codecs": sf["codecs"], "width": sf["width"],
+                        "height": sf["height"], "frame_rate": sf["frame_rate"], "bandwidth": sf["bandwidth"],
+                        "separate_audio": sf["separate_audio"], "start_seq": sf["start_seq"], "offered": sf["offered"]})
                     codec_fields: dict[str, Any] = {}
                     if got:  # 실제로 받은 코덱을 기록한다. H.264가 아니면 화질 표시에도 적는다
                         last["codec"] = got

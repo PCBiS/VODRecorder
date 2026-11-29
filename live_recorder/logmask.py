@@ -51,6 +51,10 @@ FIELDS: dict[str, str] = {
     "channels": "keep", "interval": "keep", "cycle": "keep",
     # 접근 키(이름은 관리자가 붙인 글, 앞 8자는 값의 일부지만 키를 쓸 수 없는 길이), 키 요청의 방법·경로의 꼴
     "key_name": "keep", "key_prefix": "code", "scope": "code", "method": "code", "route": "code",
+    # 받은 스트림. 모두 프로그램이 정했거나 재생목록에서 꼴을 검사한 값이고 주소는 없다
+    "quality_wanted": "code", "codec_prefer": "code", "track_height": "keep", "track_fps": "keep", "track_codec": "code",
+    "track_bitrate": "keep", "codec": "code", "codecs": "code", "width": "keep", "height": "keep", "frame_rate": "keep",
+    "bandwidth": "keep", "separate_audio": "keep", "start_seq": "keep", "offered": "code",
 }
 
 

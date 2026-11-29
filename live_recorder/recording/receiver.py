@@ -103,6 +103,9 @@ class Variant:
     height: int | None
     audio: str | None = None  # EXT-X-STREAM-INF의 AUDIO 묶음 이름
     codec: str = ""  # CODECS에서 읽은 영상 코덱(h264·hevc·av1). 없으면 빈 문자열
+    width: int | None = None  # 아래 셋은 로그에 받은 스트림을 밝히는 데만 쓴다
+    frame_rate: float | None = None
+    codecs: str = ""  # CODECS 원문(`hvc1.1.6.L153.90,mp4a.40.2`)
 
 
 @dataclass
@@ -112,6 +115,9 @@ class Rendition:
     uri: str | None
     default: bool
     name: str = ""
+
+
+_SAFE_CODECS = re.compile(r"[A-Za-z0-9.,_ -]*")  # 로그에 옮기는 CODECS 원문은 이 글자만
 
 
 def _attrs(text: str) -> dict[str, str]:
@@ -139,18 +145,37 @@ def parse_master(text: str, base_url: str) -> list[Variant]:
         if line.startswith("#EXT-X-STREAM-INF:"):
             pending = _attrs(line.split(":", 1)[1])
         elif line and not line.startswith("#") and pending is not None:
-            height = None
+            height = width = None
             m = re.match(r"(\d+)x(\d+)", pending.get("RESOLUTION", ""))
             if m:
-                height = int(m.group(2))
+                width, height = int(m.group(1)), int(m.group(2))
             try:
                 bw = int(pending.get("BANDWIDTH", "0"))
             except ValueError:
                 bw = 0
+            try:
+                fps = float(pending["FRAME-RATE"]) if pending.get("FRAME-RATE") else None
+            except ValueError:
+                fps = None
+            codecs = pending.get("CODECS", "")
             out.append(Variant(urljoin(base_url, line), bw, height, pending.get("AUDIO") or None,
-                               codec_mod.from_codecs_attr(pending.get("CODECS"))))
+                               codec_mod.from_codecs_attr(codecs), width=width,
+                               frame_rate=fps if fps and 0 < fps < 1000 else None,
+                               codecs=codecs[:100] if _SAFE_CODECS.fullmatch(codecs[:100]) else ""))
             pending = None
     return out
+
+
+MAX_OFFERED = 20  # 로그에 옮기는 변형 수의 상한
+
+
+def variant_summary(v: Variant) -> str:
+    """로그에 쓰는 변형 한 줄: `1080p60 HEVC 8.0Mbps`. 주소는 넣지 않는다."""
+    parts = [f"{v.height}p" + (f"{round(v.frame_rate)}" if v.frame_rate else "") if v.height else "높이 모름",
+             codec_mod.label(v.codec) if v.codec else "코덱 모름"]
+    if v.bandwidth:
+        parts.append(f"{v.bandwidth / 1_000_000:.1f}Mbps")
+    return " ".join(parts)
 
 
 def choose_variant(variants: list[Variant], want_height: int | None, want_codec: str = "", prefer: str = "") -> Variant:
@@ -369,6 +394,7 @@ class Receiver:
         self.use_segment_token = False
         self.url_time = time.monotonic()
         self.variant: Variant | None = None
+        self.offered: list[str] = []  # 마스터 재생목록이 내놓은 변형(로그용 요약)
 
         self.bytes = 0
         self.gaps = 0
@@ -432,8 +458,9 @@ class Receiver:
         text = self._get_text(master_url)
         audio_url: str | None = None
         if is_master(text):
-            variant = choose_variant(parse_master(text, master_url), self.want_height,
-                                     self.codec or self.want_codec, self.codec_prefer)
+            variants = parse_master(text, master_url)
+            variant = choose_variant(variants, self.want_height, self.codec or self.want_codec, self.codec_prefer)
+            self.offered = [variant_summary(v) for v in variants[:MAX_OFFERED]]
             if self.codec and variant.codec and variant.codec != self.codec:
                 raise CodecChanged(variant.codec)  # 받던 코덱의 변형이 없어졌다. 이어 붙이지 않는다
             self.variant = variant
@@ -707,6 +734,10 @@ class Receiver:
                     first_media_time=seg.pdt.isoformat() if seg.pdt else None,
                     height=self.variant.height if self.variant else None,
                     bandwidth=self.variant.bandwidth if self.variant else None,
+                    width=self.variant.width if self.variant else None,
+                    frame_rate=self.variant.frame_rate if self.variant else None,
+                    codecs=self.variant.codecs if self.variant else "",
+                    offered=self.offered,
                     **({"separate_audio": True} if self.audio else {}),
                 )
             track.last_new = time.monotonic()
