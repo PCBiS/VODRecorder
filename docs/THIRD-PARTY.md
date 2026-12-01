@@ -9,15 +9,15 @@
 
 | 항목 | 값 |
 |---|---|
-| 판 | 9.0.2 |
-| 소스 | <https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz> |
-| 소스 SHA-256 | `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e` |
+| 판 | 9.0.3 |
+| 소스 | <https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz> |
+| 소스 SHA-256 | `ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da` |
 | 고친 곳 | 없음. 공식 소스를 그대로 빌드합니다 |
 | 빌드 옵션 | `--disable-autodetect --disable-doc --disable-debug --disable-ffplay --enable-openssl --enable-zlib --enable-pthreads` |
 
 - `--enable-gpl`, `--enable-version3`, `--enable-nonfree`는 쓰지 않습니다. 외부 코덱 라이브러리도 넣지 않습니다. 따라서 결과물은 LGPL 2.1 이상입니다.
 - VOD Recorder는 FFmpeg를 별도 프로그램으로 실행할 뿐 FFmpeg의 코드를 자기 안에 넣지 않습니다.
-- **소스를 받는 방법**: 이미지를 올린 판마다 그 이미지에 쓴 FFmpeg 소스 묶음(`ffmpeg-9.0.2.tar.xz`)을 이 저장소의 릴리스에 함께 올립니다. 위 공식 주소에서도 받을 수 있고, 이 저장소의 `Dockerfile`로 같은 판을 같은 옵션으로 직접 빌드할 수 있습니다.
+- **소스를 받는 방법**: 이미지를 올린 판마다 그 이미지에 쓴 FFmpeg 소스 묶음(`ffmpeg-9.0.3.tar.xz`)을 이 저장소의 릴리스에 함께 올립니다. 위 공식 주소에서도 받을 수 있고, 이 저장소의 `Dockerfile`로 같은 판을 같은 옵션으로 직접 빌드할 수 있습니다.
 - **라이선스 전문**: 이미지 안의 `/usr/share/licenses/ffmpeg/`에 FFmpeg가 배포하는 `COPYING.LGPLv2.1`과 `LICENSE.md`가 들어 있습니다. VOD Recorder의 라이선스와 이 문서는 `/usr/share/licenses/vodrecorder/`에 있습니다.
 - **바꿔 쓰기**: 다른 FFmpeg를 쓰려면 이미지 안의 두 파일을 바꾸거나, 환경변수 `LIVE_RECORDER_FFMPEG`·`LIVE_RECORDER_FFPROBE`에 다른 경로를 적습니다.
 

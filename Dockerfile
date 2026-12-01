@@ -3,12 +3,12 @@
 #
 # 버전 고정:
 #   - Python 3.15.2 slim(Debian trixie). 태그와 다중 아키텍처 인덱스 다이제스트를 함께 적는다(2026-11-11 Docker Hub 확인).
-#   - FFmpeg 9.0.2를 공식 원본에서 받아 SHA-256을 확인한 뒤 빌드한다.
+#   - FFmpeg 9.0.3을 공식 원본에서 받아 SHA-256을 확인한 뒤 빌드한다.
 #   - Python 의존성은 requirements.txt의 고정 버전. 유튜브 도구(yt-dlp, yt-dlp-ejs, deno)는 판과 SHA-256을 함께 고정한다.
 #     /opt/venv는 root 소유라 실행 사용자(10001)가 쓸 수 없다. 풀린 크기 약 107MB(deno 96MB)
 ARG PYTHON_IMAGE=python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
-ARG FFMPEG_VERSION=9.0.2
-ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+ARG FFMPEG_VERSION=9.0.3
+ARG FFMPEG_SHA256=ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da
 
 # ---- FFmpeg ----
 FROM ${PYTHON_IMAGE} AS ffmpeg
@@ -22,7 +22,7 @@ RUN curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSI
  && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
  && tar xJf ffmpeg.tar.xz --strip-components=1 \
  && rm ffmpeg.tar.xz
-# 외부 코덱 라이브러리 없이 FFmpeg 자체 구성요소만 쓴다. https는 OpenSSL로 한다(9.0.2 configure에서 OpenSSL은 nonfree·version3 목록에 없다. 결과물은 LGPL 2.1 이상).
+# 외부 코덱 라이브러리 없이 FFmpeg 자체 구성요소만 쓴다. https는 OpenSSL로 한다(9.0.3 configure에서 OpenSSL은 nonfree·version3 목록에 없다. 결과물은 LGPL 2.1 이상).
 # 자동 탐지를 끄므로 압축된 moov와 gzip 응답에 쓰는 zlib은 직접 켠다. 실행 이미지에는 libssl·zlib이 기본으로 있다.
 # 이 도구가 쓰는 것: hls·mov·mpegts·concat 디먹서, mp4·mpegts 먹서, https·tls·tcp·crypto·pipe·file 프로토콜, ffprobe
 RUN ./configure --prefix=/opt/ffmpeg --disable-autodetect --disable-doc --disable-debug --disable-ffplay \
@@ -68,6 +68,7 @@ LABEL org.opencontainers.image.title="VOD Recorder" \
       org.opencontainers.image.url="${SOURCE_URL}" \
       org.opencontainers.image.documentation="${SOURCE_URL:+${SOURCE_URL}/blob/main/docs/THIRD-PARTY.md}"
 # 기반 이미지가 만들어진 뒤에 나온 Debian 보안 갱신을 받는다(기반 이미지는 다이제스트로 고정돼 있어 스스로 새로워지지 않는다).
+# 이 줄은 바뀌지 않아 빌드 캐시가 옛 층을 다시 쓴다. 보안 갱신을 받으려면 --no-cache로 빌드한다
 # FFmpeg는 libssl·zlib을 공유 라이브러리로 쓰므로 여기서 받은 판을 그대로 쓴다
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \

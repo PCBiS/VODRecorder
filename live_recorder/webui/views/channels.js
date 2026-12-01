@@ -372,6 +372,8 @@ function openChannelDialog(ch) {
   form.video_codec.value = ch && ch.video_codec ? ch.video_codec : "h264";
   form.auto_record.checked = ch ? ch.auto_record : true;
   $("channel-delete").hidden = !ch; // 삭제는 수정 창 안에 둔다(카드에는 주 버튼과 수정만)
+  // 녹화 중에 바꾼 설정은 지금 파일에 적용되지 않는다(수신기는 시작할 때 받은 설정으로 끝까지 받는다)
+  $("channel-recording-note").hidden = !(ch && ch.state === "recording");
   $("channel-dialog").showModal();
 }
 
@@ -420,7 +422,9 @@ async function submitChannel(event) {
     return;
   }
   $("channel-dialog").close();
-  toast(editing ? "채널을 수정했습니다" : "채널을 추가했습니다");
+  const wasRecording = editing && !$("channel-recording-note").hidden;
+  toast(editing ? (wasRecording ? "채널을 수정했습니다. 녹화 중인 파일에는 적용되지 않고 다음 파일부터 적용됩니다" : "채널을 수정했습니다")
+    : "채널을 추가했습니다");
   loadChannels();
 }
 
