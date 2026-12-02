@@ -14,7 +14,7 @@
 
 **설정 코드 끄기**: 환경변수 `LIVE_RECORDER_SETUP_CODE=off`를 주면 첫 설정 화면이 코드를 묻지 않습니다. 이때는 계정을 만들기 전까지 그 주소에 접속할 수 있는 누구나 관리자 계정을 만들 수 있습니다. 서버가 내부망 안에만 열려 있을 때만 쓰고, 띄운 뒤 바로 계정을 만드십시오. 서버는 이 상태로 시작할 때마다 로그에 경고를 남깁니다.
 
-비밀번호는 설정 화면의 "비밀번호 변경"이나 `vod-recorder account passwd`로 바꿉니다. 바꾸면 열려 있던 로그인이 모두 끊깁니다. 화면에서 "접근 키도 모두 폐기"를 고르면 발급한 접근 키도 함께 폐기됩니다. 명령줄로 계정을 지우면 키도 모두 폐기되며, 계정이 없는 동안에는 키를 받지 않습니다.
+비밀번호는 설정 화면의 "비밀번호 변경"이나 `vod-recorder account passwd`로 바꿉니다. 바꾸면 열려 있던 로그인이 모두 끊깁니다. 화면의 "접근 키도 모두 폐기"는 기본으로 켜져 있어, 그대로 바꾸면 발급한 접근 키도 함께 폐기됩니다. 키를 그대로 두려면 끄고 바꾸십시오. 명령줄로 계정을 지우면 키도 모두 폐기되며, 계정이 없는 동안에는 키를 받지 않습니다.
 
 ## 2. 화면 구성
 
@@ -251,6 +251,7 @@
 | `LIVE_RECORDER_DATA_DIR`, `LIVE_RECORDER_RECORD_ROOT`, `LIVE_RECORDER_LOG_DIR` | 자료, 녹화, 로그 폴더 | [설치 안내](INSTALL.md)의 "자료 위치" |
 | `LIVE_RECORDER_HOST`, `LIVE_RECORDER_PORT` | 웹 화면을 여는 주소와 포트 | `127.0.0.1`, `8080` |
 | `LIVE_RECORDER_TRUSTED_PROXIES` | 앞에 둔 역방향 프록시의 주소 | 없음 |
+| `LIVE_RECORDER_PROXY_SECRET` | 프록시가 `X-Proxy-Secret` 헤더로 함께 보낼 비밀 값(공백 없는 32자 이상). 정하면 이 헤더가 맞는 요청만 프록시가 알려 주는 접속 주소와 HTTPS 여부를 믿습니다([주의 사항](CAUTIONS.md)) | 없음 |
 | `LIVE_RECORDER_ALLOWED_WEB_HOSTS` | 접속을 받을 도메인 이름(쉼표로 구분). 적으면 그 밖의 이름으로 온 요청을 거부합니다. IP 주소와 localhost는 늘 받습니다 | 모두 받음 |
 | `LIVE_RECORDER_MAX_CONNECTIONS` | 동시에 받는 연결 수 | `200` |
 | `LIVE_RECORDER_FFMPEG`, `LIVE_RECORDER_FFPROBE` | FFmpeg 도구의 경로 | `ffmpeg`, `ffprobe` |

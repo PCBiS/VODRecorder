@@ -13,9 +13,10 @@
 | 소스 | <https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz> |
 | 소스 SHA-256 | `ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da` |
 | 고친 곳 | 없음. 공식 소스를 그대로 빌드합니다 |
-| 빌드 옵션 | `--disable-autodetect --disable-doc --disable-debug --disable-ffplay --enable-openssl --enable-zlib --enable-pthreads` |
+| 빌드 옵션 | `--disable-autodetect --disable-doc --disable-debug --disable-ffplay --disable-everything --enable-protocol=file,pipe,https,tls,tcp,crypto,http --enable-demuxer=hls,mpegts,mov,concat,matroska,aac --enable-muxer=mp4,mpegts --enable-decoder=h264,hevc,av1,vp9,aac,opus --enable-parser=h264,hevc,av1,vp9,aac,opus --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe --enable-openssl --enable-zlib --enable-pthreads` |
 
 - `--enable-gpl`, `--enable-version3`, `--enable-nonfree`는 쓰지 않습니다. 외부 코덱 라이브러리도 넣지 않습니다. 따라서 결과물은 LGPL 2.1 이상입니다.
+- VOD Recorder는 영상을 다시 인코딩하지 않고 옮겨 담기만 하므로, 모든 구성요소를 끈 뒤(`--disable-everything`) 쓰는 것만 켭니다. 인코더는 없고, 디코더는 H.264·H.265·AV1·VP9·AAC·Opus뿐입니다. 다른 형식이 필요하면 아래 "바꿔 쓰기"처럼 다른 FFmpeg를 쓸 수 있습니다.
 - VOD Recorder는 FFmpeg를 별도 프로그램으로 실행할 뿐 FFmpeg의 코드를 자기 안에 넣지 않습니다.
 - **소스를 받는 방법**: 이미지를 올린 판마다 그 이미지에 쓴 FFmpeg 소스 묶음(`ffmpeg-9.0.3.tar.xz`)을 이 저장소의 릴리스에 함께 올립니다. 위 공식 주소에서도 받을 수 있고, 이 저장소의 `Dockerfile`로 같은 판을 같은 옵션으로 직접 빌드할 수 있습니다.
 - **라이선스 전문**: 이미지 안의 `/usr/share/licenses/ffmpeg/`에 FFmpeg가 배포하는 `COPYING.LGPLv2.1`과 `LICENSE.md`가 들어 있습니다. VOD Recorder의 라이선스와 이 문서는 `/usr/share/licenses/vodrecorder/`에 있습니다.

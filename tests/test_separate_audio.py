@@ -47,6 +47,14 @@ def _segs(first: int, n: int, t0: datetime | None) -> list:
             for i in range(n)]
 
 
+def test_head_margin_index():
+    t0 = datetime(2026, 11, 13, 3, 0, tzinfo=timezone.utc)
+    assert receiver.head_margin_index(_segs(100, 10, t0), 10.0) == 2  # 5초 조각 2개를 건너뛴다
+    assert receiver.head_margin_index(_segs(100, 10, t0), 0.0) == 0
+    assert receiver.head_margin_index(_segs(100, 2, t0), 10.0) == 1  # 목록이 짧으면 마지막 조각
+    assert receiver.head_margin_index([], 10.0) == 0
+
+
 def test_align_index():
     t0 = datetime(2026, 11, 13, 3, 0, tzinfo=timezone.utc)
     audio = _segs(100, 10, t0)
@@ -124,6 +132,142 @@ def test_split_audio_stall_ends_session(tmp_path, server, tools, split_media):
     assert "stream_timeout" in (s["end_detail"] or ""), s
 
 
+def _segment_calls(server, prefix: str) -> list[int]:
+    """받은 조각 요청의 순서(server.calls 안의 위치)와 조각 번호."""
+    out = []
+    for i, (path, _) in enumerate(server.calls):
+        name = path.rsplit("/", 1)[-1]
+        if name.startswith(prefix) and name[1:6].isdigit():
+            out.append((i, int(name[1:6])))
+    return out
+
+
+def test_split_backlog_interleaves_tracks(tmp_path, server, tools, split_media):
+    """밀린 구간(되감기)을 따라잡는 동안 영상과 음성을 번갈아 받는다.
+    한쪽이 밀린 조각을 모두 받을 때까지 다른 쪽이 기다리면, 그 사이에 멈추었을 때 음성이 비거나 크게 모자란다."""
+    h = _split_harness(tmp_path, server, tools, split_media)
+    h.store.set_settings({"rewind_seconds": 100})
+    b = server.go_live(title="밀린 구간", total=115, initial=100, rate=1.0)
+    slice_segs = int(receiver.CATCHUP_SLICE)  # 가짜 조각은 1초
+
+    async def scenario():
+        async with h:
+            await h.until(h.recording, what="녹화 시작")
+            await h.until(lambda: any(n >= 99 for _, n in _segment_calls(server, "a")), timeout=30, what="음성 따라잡기")
+            b.end()
+            return (await h.until(lambda: h.finalized(1), timeout=60, what="마무리"))[0]
+
+    s = asyncio.run(scenario())
+    video, audio = _segment_calls(server, "v"), _segment_calls(server, "a")
+    assert video and audio
+    # 음성이 시작 조각을 정한 뒤에 영상 조각을 받기 시작한다
+    first_audio_list = next(i for i, (p, _) in enumerate(server.calls) if "/aud/" in p and p.endswith("media.m3u8"))
+    assert first_audio_list < video[0][0], (first_audio_list, video[0][0])
+    assert video[0][1] == audio[0][1]  # 같은 조각에서 시작했다
+    first_audio = audio[0][0]
+    last_backlog_video = max(i for i, n in video if n < 100)
+    assert first_audio < last_backlog_video, (first_audio, last_backlog_video)  # 영상이 밀린 구간을 다 받기 전에 음성도 받았다
+    # 영상이 먼저 받는 양은 한 번에 받는 상한을 넘지 않는다
+    assert sum(1 for i, _ in video if i < first_audio) <= slice_segs + 1
+    assert s["finalize_status"] == "done", h.brief()
+    assert "음성 합침" in s["finalize_detail"] and "경고" not in s["finalize_detail"], s["finalize_detail"]
+    out = Path(s["output_path"])
+    assert abs(duration(tools, out) - s["media_seconds"]) <= 2.0
+
+
+def test_split_video_start_follows_audio_when_audio_list_is_shorter(tmp_path, server, tools, split_media):
+    """영상 시작 조각이 음성 재생목록에 없으면(되감기가 목록 맨 앞에서 시작해 음성 쪽에서는 이미 빠진 경우)
+    영상 시작을 음성 첫 조각으로 옮긴다. 합칠 때 두 파일을 각자 0초부터로 맞추므로 시작이 다르면 그만큼 어긋난다."""
+    h = _split_harness(tmp_path, server, tools, split_media)
+    h.store.set_settings({"rewind_seconds": 3600})  # 목록 맨 앞까지 닿는다. 영상은 맨 앞에서 10초(가짜 조각 10개) 안쪽에서 시작한다
+    server.audio_head_trim = 13
+    b = server.go_live(title="음성 목록이 짧다", total=70, initial=60, rate=1.0)
+
+    async def scenario():
+        async with h:
+            await h.until(h.recording, what="녹화 시작")
+            await h.until(lambda: any(n >= 59 for _, n in _segment_calls(server, "a")), timeout=30, what="음성 따라잡기")
+            b.end()
+            return (await h.until(lambda: h.finalized(1), timeout=60, what="마무리"))[0]
+
+    s = asyncio.run(scenario())
+    video, audio = _segment_calls(server, "v"), _segment_calls(server, "a")
+    assert video[0][1] == audio[0][1] == 13, (video[:2], audio[:2])
+    assert s["finalize_status"] == "done" and "경고" not in s["finalize_detail"], s["finalize_detail"]
+    assert "영상 시작을 3.0초 늦춥니다" in h.log_text()  # 가짜 조각은 1초
+
+
+def test_split_start_survives_sliding_window(tmp_path, server, tools, split_media):
+    """되감기가 재생목록 맨 앞까지 닿고 목록이 밀려 나가는 중이어도 두 트랙이 같은 조각에서 빠짐 없이 시작한다.
+    영상은 음성이 기준을 정하고 첫 묶음을 받은 뒤 목록을 다시 읽으므로, 맨 앞 조각에서 시작하면 그 사이 목록에서 빠질 수 있다."""
+    h = _split_harness(tmp_path, server, tools, split_media)
+    h.store.set_settings({"rewind_seconds": 3600})
+    server.tm_window = 40
+    server.split_delay = 0.02  # 음성 첫 묶음(30조각)을 받는 0.6초 동안 목록이 3조각 밀린다
+    b = server.go_live(title="밀려 나가는 목록", total=110, initial=40, rate=5.0)
+
+    async def scenario():
+        async with h:
+            await h.until(h.recording, what="녹화 시작")
+            await h.until(lambda: any(n >= 109 for _, n in _segment_calls(server, "a")), timeout=40, what="끝까지")
+            b.end()
+            return (await h.until(lambda: h.finalized(1), timeout=60, what="마무리"))[0]
+
+    s = asyncio.run(scenario())
+    video, audio = _segment_calls(server, "v"), _segment_calls(server, "a")
+    assert video[0][1] == audio[0][1], (video[:2], audio[:2])
+    assert "빠졌습니다" not in h.log_text() and "늦춥니다" not in h.log_text()
+    assert {n for _, n in video} == {n for _, n in audio} == set(range(video[0][1], 110))
+    assert s["finalize_status"] == "done" and "경고" not in s["finalize_detail"], s["finalize_detail"]
+
+
+def test_split_endlist_during_catchup_gets_every_backlog_segment(tmp_path, server, tools, split_media):
+    """밀린 구간을 잘라 받는 도중에 방송이 끝나(ENDLIST) 도 남은 조각을 두 트랙 모두 끝까지 받는다."""
+    h = _split_harness(tmp_path, server, tools, split_media)
+    h.store.set_settings({"rewind_seconds": 100})
+    server.split_delay = 0.02
+    b = server.go_live(title="따라잡다 끝남", total=100, initial=100, rate=1.0)
+
+    async def scenario():
+        async with h:
+            await h.until(lambda: _segment_calls(server, "v"), what="영상 조각")
+            b.end()
+            return (await h.until(lambda: h.finalized(1), timeout=60, what="마무리"))[0]
+
+    s = asyncio.run(scenario())
+    video = {n for _, n in _segment_calls(server, "v")}
+    audio = {n for _, n in _segment_calls(server, "a")}
+    first = min(video)
+    assert video == audio == set(range(first, 100)), (sorted(set(range(first, 100)) - video), sorted(set(range(first, 100)) - audio))
+    assert s["finalize_status"] == "done" and "경고" not in s["finalize_detail"], s["finalize_detail"]
+
+
+def test_empty_audio_original_warns_and_is_removed(tmp_path, server, tools, split_media):
+    """음성을 따로 받기로 했지만 한 조각도 받지 못했으면 영상만 마무리하고 기록에 경고를 남긴 뒤 빈 음성 원본을 지운다."""
+    h = Harness(tmp_path, server, tools)
+    h.add_channel()
+    folder = h.root / "ch1"
+    folder.mkdir(parents=True, exist_ok=True)
+    final = folder / "음성 없음.mp4"
+    part = Path(str(final) + ".part")
+    part.write_bytes(b"".join((split_media / f"v{i:05d}.ts").read_bytes() for i in range(5)))
+    audio_part(part).write_bytes(b"")
+    sid = h.store.create_session(channel_id="0123456789abcdef0123456789abcdef", live_id="1", title="음성 없음",
+                                 source="live", part_path=str(part), final_path=str(final))
+    h.store.update_session(sid, ended_at="2026-11-13T00:00:00+00:00", finalize_status="pending")
+
+    async def scenario():
+        async with h:
+            await h.until(lambda: h.finalized(1), what="마무리")
+
+    asyncio.run(scenario())
+    s = h.store.get_session(sid)
+    assert s["finalize_status"] == "done", s
+    assert "음성을 받지 못해 영상만 남겼습니다" in s["finalize_detail"] and "음성 합침" not in s["finalize_detail"], s
+    names = sorted(p.name for p in folder.iterdir())
+    assert names == ["음성 없음.mp4"], names  # 빈 음성 원본도 지웠다
+
+
 def _ff(tools, *args):
     subprocess.run([tools[0], "-nostdin", "-hide_banner", "-loglevel", "error", *args], check=True)
 
@@ -167,6 +311,22 @@ def test_finalize_merge_length_warning_and_retry(tmp_path, tools, split_media):
     status, detail, out = asyncio.run(fz.finalize_file(part2, final2, _Settings(), audio=audio2))
     assert status == "failed" and "둘째.raw.ts" in detail and "둘째.raw.audio" in detail, detail
     assert not part2.exists() and not audio2.exists()
+
+
+def test_finalize_merge_audio_longer_than_video(tmp_path, tools, split_media):
+    """따라잡는 도중 멈추면 음성이 영상보다 길 수 있다. 결과의 영상 길이로 재어 실패로 보지 않고 길이 차 경고만 남긴다."""
+    from live_recorder.core.config import AppConfig
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    final = folder / "음성이 길다.mp4"
+    part = Path(str(final) + ".part")
+    part.write_bytes(b"".join((split_media / f"v{i:05d}.ts").read_bytes() for i in range(5)))
+    audio = audio_part(part)
+    audio.write_bytes(b"".join((split_media / f"a{i:05d}.aac").read_bytes() for i in range(10)))
+    cfg = AppConfig(data_dir=tmp_path / "d", record_root=folder, ffmpeg=tools[0], ffprobe=tools[1])
+    status, detail, out = asyncio.run(Finalizer(cfg, store=None).finalize_file(part, final, _Settings(), audio=audio))
+    assert status == "done", detail
+    assert "음성 합침" in detail and "길이가 다릅니다" in detail, detail
 
 
 def test_merge_failure_keeps_both_and_notifies(tmp_path, server, tools, split_media):

@@ -288,7 +288,7 @@
         <label>새 비밀번호<input name="new" type="password" autocomplete="new-password" required data-pw-input></label>
         <label>새 비밀번호 확인<input name="confirm" type="password" autocomplete="new-password" required data-pw-input></label>
       </div>
-      <label class="check"><input name="revoke_keys" type="checkbox">접근 키도 모두 폐기(비밀번호가 새어 나갔다고 의심될 때)</label>
+      <label class="check"><input name="revoke_keys" type="checkbox" checked>접근 키도 모두 폐기(기본으로 켜져 있습니다. 폐기하면 키를 쓰는 프로그램은 새 키를 발급해 바꿔 넣어야 합니다. 키를 그대로 두려면 끄십시오)</label>
       <div class="row form-actions"><button class="btn primary" type="submit">비밀번호 변경</button><span id="password-result" class="muted"></span></div>
     </form>
     <section id="apikeys-group" class="panel" hidden>

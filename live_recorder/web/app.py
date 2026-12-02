@@ -285,7 +285,8 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
 
     # 계정은 웹 밖에서 만든다: CLI `account create` 또는 첫 기동 때의 환경변수
     env_user, env_pass = os.environ.get("LIVE_RECORDER_ADMIN_USER"), os.environ.get("LIVE_RECORDER_ADMIN_PASSWORD")
-    childenv.forget_startup_secrets()  # 읽은 비밀번호는 환경에서 지운다(하위 프로세스·진단에 남지 않게)
+    proxy_secret = auth.read_proxy_secret()  # 틀린 값이면 뜨지 않는다
+    childenv.forget_startup_secrets()  # 읽은 비밀번호·프록시 비밀 값은 환경에서 지운다(하위 프로세스·진단에 남지 않게)
     if env_user and env_pass and not secretstore.account_exists(cfg.account_path):
         secretstore.create_account(cfg.account_path, env_user, env_pass)
         secretstore.clear_setup_code(cfg.setup_code_path)
@@ -344,6 +345,9 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
     ctx.file_manager = files.make_manager(ctx, after_check=files_after_check)
     ctx.keys = apikeys.KeyStore(cfg.api_keys_path) if apikeys.enabled() else None
     app.state.engine = engine
+    app.state.proxy_secret = proxy_secret  # auth.is_trusted_peer가 읽는다
+    if proxy_secret is not None:
+        log.info("프록시 비밀 헤더를 쓴다. 헤더가 맞는 요청만 신뢰할 프록시로 본다", extra={"event": "proxy_secret_on"})
     app.state.files = ctx.file_manager
     app.state.sessions = ctx.sessions
     app.state.limiter = ctx.limiter

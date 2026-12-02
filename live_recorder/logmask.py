@@ -39,7 +39,7 @@ FIELDS: dict[str, str] = {
     # 모든 줄(logs.JsonFormatter)
     "ts": "code", "level": "code", "logger": "code", "msg": "drop", "tmpl": "template", "exc": "exc",
     # extra로 더하는 필드
-    "event": "code", "channel_id": "channel", "session_id": "keep", "client": "address", "fails": "keep",
+    "event": "code", "channel_id": "channel", "session_id": "keep", "client": "address", "fails": "keep", "header_present": "keep",
     "error_flag": "keep", "source": "code", "pid": "keep", "rewind": "keep", "kind": "code", "exit_code": "keep",
     "bytes": "keep", "end_reason": "code", "live_id": "live", "result": "code", "reason": "code",
     "notify_event": "code", "status": "code",
@@ -98,7 +98,7 @@ _VIDEO_PATHS = "|".join(_extension_mask("video_paths")) or r"(?!)"
 _VIDEO_KEYS = "|".join(_extension_mask("video_keys") + [r"video_no", r"영상\s*번호"])
 _RULES_ALWAYS: list[tuple[str, re.Pattern, str]] = [
     # 머리글: 이름은 남기고 값은 줄 끝(또는 따옴표)까지 가린다
-    ("header", re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-csrf-token)(\"?'?\s*[:=]\s*\"?'?)([^\"'\r\n]+)"),
+    ("header", re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-csrf-token|x-proxy-secret)(\"?'?\s*[:=]\s*\"?'?)([^\"'\r\n]+)"),
      r"\1\2" + SECRET),
     # 쿠키·세션·토큰 이름=값(또는 "이름": "값")
     ("cookie", re.compile(r"(?i)\b(" + _COOKIE_NAMES + r")(\"?'?\s*[=:]\s*\"?'?)([^\s;,&\"'<>]{8,})"), r"\1\2" + SECRET),

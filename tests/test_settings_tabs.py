@@ -303,6 +303,17 @@ def test_unsaved_changes_are_confirmed(browser_site):
     assert page.is_visible("#view-channels") and hash_of(page) == "#channels"
     page.click(".tab[data-view=settings]")
     assert page.input_value("#password-form [name=current]") == ""
+    # 접근 키 폐기 체크 상자는 기본으로 켜져 있고, 그대로면 변경이 아니다. 끄면 저장하지 않은 변경이고, 버리면 다시 켜진다
+    assert page.is_checked("#password-form [name=revoke_keys]")
+    n = len(page.dialogs)
+    page.click("#stab-notify")
+    page.click("#stab-account")
+    assert len(page.dialogs) == n
+    page.uncheck("#password-form [name=revoke_keys]")
+    page.click("#stab-notify")
+    assert len(page.dialogs) == n + 1 and visible_part(page) == "notify"
+    page.click("#stab-account")
+    assert page.is_checked("#password-form [name=revoke_keys]")
     assert page.errors == []
 
 

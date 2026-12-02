@@ -185,14 +185,14 @@ function collectSettings(part) {
   return changes;
 }
 
-// 비밀 칸(텔레그램 봇, 비밀번호 변경)은 무엇이든 적혀 있으면 저장하지 않은 변경이다
+// 비밀 칸(텔레그램 봇, 비밀번호 변경)은 무엇이든 적혀 있으면 저장하지 않은 변경이다. 체크 상자는 기본값(접근 키 폐기는 켬)에서 바꿨을 때만 변경이다
 const PART_SECRET_FORMS = { notify: "telegram-form", account: "password-form" };
 
 function partDirty(part) {
   if (!settingsLoaded) return false;
   if (Object.keys(collectSettings(part)).length) return true;
   const secret = PART_SECRET_FORMS[part];
-  return Boolean(secret && [...$(secret).querySelectorAll("input")].some((i) => (i.type === "checkbox" ? i.checked : i.value)));
+  return Boolean(secret && [...$(secret).querySelectorAll("input")].some((i) => (i.type === "checkbox" ? i.checked !== i.defaultChecked : i.value)));
 }
 
 function discardPart(part) {

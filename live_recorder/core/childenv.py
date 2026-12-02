@@ -16,7 +16,7 @@ PASS_PREFIXES = ["LIVE_RECORDER_", "LC_", "SSL_", "REQUESTS_CA_", "CURL_CA_"]
 PASS_NAMES += tuple(n for base in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY") for n in (base, base.lower())) + (
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
 # 넘기지 않는 이름(시작할 때만 쓰는 값)
-DROP_NAMES = ("LIVE_RECORDER_ADMIN_PASSWORD", "LIVE_RECORDER_ADMIN_USER")
+DROP_NAMES = ("LIVE_RECORDER_ADMIN_PASSWORD", "LIVE_RECORDER_ADMIN_USER", "LIVE_RECORDER_PROXY_SECRET")
 # 늘 붙이는 값. 외부 도구가 사용자 폴더의 플러그인을 읽지 않게 한다
 FIXED = {"YTDLP_NO_PLUGINS": "1", "PYTHONNOUSERSITE": "1"}
 
@@ -32,5 +32,6 @@ def child_env(pythonpath: str | None = None, source: dict[str, str] | None = Non
 
 
 def forget_startup_secrets() -> None:
-    """시작할 때 읽은 관리자 비밀번호를 이 프로세스의 환경에서 지운다."""
+    """시작할 때 읽은 관리자 비밀번호와 프록시 비밀 값을 이 프로세스의 환경에서 지운다."""
     os.environ.pop("LIVE_RECORDER_ADMIN_PASSWORD", None)
+    os.environ.pop("LIVE_RECORDER_PROXY_SECRET", None)

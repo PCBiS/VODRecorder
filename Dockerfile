@@ -4,7 +4,8 @@
 # 버전 고정:
 #   - Python 3.15.2 slim(Debian trixie). 태그와 다중 아키텍처 인덱스 다이제스트를 함께 적는다(2026-11-11 Docker Hub 확인).
 #   - FFmpeg 9.0.3을 공식 원본에서 받아 SHA-256을 확인한 뒤 빌드한다.
-#   - Python 의존성은 requirements.txt의 고정 버전. 유튜브 도구(yt-dlp, yt-dlp-ejs, deno)는 판과 SHA-256을 함께 고정한다.
+#   - Python 의존성은 requirements.lock(하위 의존성까지 판과 SHA-256 고정, 최상위 판은 requirements.txt). 유튜브 도구(yt-dlp, yt-dlp-ejs, deno)는
+#     Dockerfile에도 판과 SHA-256을 함께 적는다.
 #     /opt/venv는 root 소유라 실행 사용자(10001)가 쓸 수 없다. 풀린 크기 약 107MB(deno 96MB)
 ARG PYTHON_IMAGE=python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ARG FFMPEG_VERSION=9.0.3
@@ -24,8 +25,21 @@ RUN curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSI
  && rm ffmpeg.tar.xz
 # 외부 코덱 라이브러리 없이 FFmpeg 자체 구성요소만 쓴다. https는 OpenSSL로 한다(9.0.3 configure에서 OpenSSL은 nonfree·version3 목록에 없다. 결과물은 LGPL 2.1 이상).
 # 자동 탐지를 끄므로 압축된 moov와 gzip 응답에 쓰는 zlib은 직접 켠다. 실행 이미지에는 libssl·zlib이 기본으로 있다.
-# 이 도구가 쓰는 것: hls·mov·mpegts·concat 디먹서, mp4·mpegts 먹서, https·tls·tcp·crypto·pipe·file 프로토콜, ffprobe
+# 이 도구는 다시 인코딩하지 않고(-c copy) 녹화·받은 파일을 옮겨 담기만 한다. 그래서 모든 구성요소를 끄고(--disable-everything)
+# 쓰는 것만 켠다. 켜는 목록은 tests/test_ffmpeg_build.py가 doctor의 필수 목록과 견준다.
+#   코덱(디코더·파서): H.264·H.265·AV1(치지직), VP9(유튜브 영상 1080p 초과), AAC, Opus(유튜브에 AAC가 없을 때). 인코더는 없다
+#   디먹서: hls, mpegts, mov(mp4·m4a), concat, matroska(유튜브 WebM 영상 합치기), aac(ADTS 조각)
+#   먹서: mp4, mpegts. 비트스트림 필터: aac_adtstoasc(TS→MP4), h264·hevc_mp4toannexb(MP4→TS), vp9_superframe
+#   프로토콜: file, pipe, https, tls, tcp, crypto(암호화 HLS), http(시험용 로컬 서버. 앱은 평소 허용 목록에 넣지 않는다)
+# 다른 구성요소가 꼭 필요로 하는 것은 configure가 함께 켠다(예: ffmpeg 프로그램의 기본 필터, hls가 쓰는 ac3 파서)
 RUN ./configure --prefix=/opt/ffmpeg --disable-autodetect --disable-doc --disable-debug --disable-ffplay \
+      --disable-everything \
+      --enable-protocol=file,pipe,https,tls,tcp,crypto,http \
+      --enable-demuxer=hls,mpegts,mov,concat,matroska,aac \
+      --enable-muxer=mp4,mpegts \
+      --enable-decoder=h264,hevc,av1,vp9,aac,opus \
+      --enable-parser=h264,hevc,av1,vp9,aac,opus \
+      --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe \
       --enable-openssl --enable-zlib --enable-pthreads \
  && make -j"$(nproc)" \
  && make install \
@@ -36,7 +50,9 @@ RUN ./configure --prefix=/opt/ffmpeg --disable-autodetect --disable-doc --disabl
 FROM ${PYTHON_IMAGE} AS deps
 # 유튜브 도구 세 가지는 PyPI의 공식 묶음을 해시로 고정해 먼저 깐다(의존 없이, 해시가 다르면 빌드가 멈춘다).
 # 판은 requirements.txt와 같아야 한다(tests/test_youtube_enable.py가 견준다). deno는 아키텍처마다 휠이 달라 두 해시를 함께 적는다
-# (PyPI 묶음 정보 2026-11-13: manylinux_2_27_x86_64, manylinux_2_27_aarch64). 그 뒤 requirements.txt는 이미 깔린 판을 그대로 쓴다
+# (PyPI 묶음 정보 2026-11-13: manylinux_2_27_x86_64, manylinux_2_27_aarch64). 그 뒤 나머지는 requirements.lock으로 깐다:
+# 하위 의존성까지 모든 판과 SHA-256을 고정하고(--require-hashes), 묶음이 스스로 다른 묶음을 끌어오지 않게 한다(--no-deps).
+# 빠진 의존이 있으면 pip check가 빌드를 멈춘다
 ARG YTDLP_VERSION=2026.10.26
 ARG YTDLP_SHA256=a05c5b5d8562f7e8a62f5334348b406af4930d56d3a65f8021d14af0e22339ae
 ARG YTDLP_EJS_VERSION=0.8.0
@@ -44,7 +60,7 @@ ARG YTDLP_EJS_SHA256=79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f
 ARG DENO_VERSION=2.9.8
 ARG DENO_SHA256_X86_64=b1d1318e7deda8efd593aefa8b565a827fe71cf83aeff09d3a5ceb047444ca18
 ARG DENO_SHA256_AARCH64=3e286918a36f436134336c5c6ef37dfe3a27f16ea22cd6af452ab7daa4ef1da4
-COPY requirements.txt /tmp/requirements.txt
+COPY requirements.txt requirements.lock /tmp/
 RUN python -m venv /opt/venv \
  && printf '%s\n' \
       "yt-dlp==${YTDLP_VERSION} --hash=sha256:${YTDLP_SHA256}" \
@@ -52,7 +68,8 @@ RUN python -m venv /opt/venv \
       "deno==${DENO_VERSION} --hash=sha256:${DENO_SHA256_X86_64} --hash=sha256:${DENO_SHA256_AARCH64}" \
       > /tmp/youtube-tools.txt \
  && /opt/venv/bin/pip install --no-cache-dir --no-compile --no-deps --only-binary=:all: --require-hashes -r /tmp/youtube-tools.txt \
- && /opt/venv/bin/pip install --no-cache-dir --no-compile -r /tmp/requirements.txt \
+ && /opt/venv/bin/pip install --no-cache-dir --no-compile --no-deps --only-binary=:all: --require-hashes -r /tmp/requirements.lock \
+ && /opt/venv/bin/pip check \
  && /opt/venv/bin/deno --version
 
 # ---- 실행 이미지 ----

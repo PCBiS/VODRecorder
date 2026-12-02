@@ -6,8 +6,10 @@ from html import escape as html_escape
 
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import ipaddress
 import logging
+import os
 import secrets
 import sys
 import time
@@ -215,15 +217,62 @@ class LoginLimiter:
         self._all.clear()
 
 
+# 프록시 비밀 헤더. 같은 컴퓨터의 다른 프로세스도 프록시와 같은 주소로 붙을 수 있다(예: rootless Podman의
+# 포트 전달). 비밀 값을 정하면 그 값을 헤더로 실어 온 요청만 프록시로 믿는다. 값은 환경변수로만 받고 시작할 때 os.environ에서
+# 지워 하위 프로세스에 넘기지 않는다. 컨테이너 설정과 처음 받은 프로세스 환경(/proc/<pid>/environ)에는 남는다(같은 사용자·root는 읽는다)
+PROXY_SECRET_ENV = "LIVE_RECORDER_PROXY_SECRET"
+PROXY_SECRET_HEADER = "x-proxy-secret"
+PROXY_SECRET_MIN = 32
+PROXY_SECRET_LOG_EVERY = 600.0  # 맞지 않는 요청 경고는 이 초마다 한 번만
+# 이 가운데 하나라도 있을 때만 경고한다(무시할 것이 있을 때). 연동 프로그램의 직접 호출은 조용히 연결 주소로 본다
+FORWARDED_HEADERS = ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", PROXY_SECRET_HEADER)
+_mismatch_logged = {"at": None}
+
+
+def read_proxy_secret(environ: dict[str, str] | None = None) -> bytes | None:
+    """환경변수의 프록시 비밀 값. 없거나 비면 None. 짧거나 쓸 수 없는 글자가 있으면 ConfigError(뜨지 않는다)."""
+    from ..core.config import ConfigError
+
+    value = (os.environ if environ is None else environ).get(PROXY_SECRET_ENV, "").strip()
+    if not value:
+        return None
+    if len(value) < PROXY_SECRET_MIN or not all(33 <= ord(c) <= 126 for c in value):
+        raise ConfigError(f"{PROXY_SECRET_ENV}는 공백 없는 ASCII {PROXY_SECRET_MIN}자 이상이어야 합니다")
+    return value.encode("ascii")
+
+
+def _proxy_secret_ok(request: Request) -> bool:
+    app = request.scope.get("app")
+    secret = getattr(getattr(app, "state", None), "proxy_secret", None)
+    if secret is None:
+        return True
+    given = request.headers.get(PROXY_SECRET_HEADER, "").encode("latin-1", "replace")
+    if hmac.compare_digest(given, secret):
+        return True
+    if not any(name in request.headers for name in FORWARDED_HEADERS):
+        return False  # 무시한 전달 헤더가 없다. 같은 컴퓨터의 연동 프로그램이 직접 부르는 경우라 경고하지 않는다
+    now = time.monotonic()
+    last = _mismatch_logged["at"]
+    if last is None or now - last >= PROXY_SECRET_LOG_EVERY:
+        _mismatch_logged["at"] = now
+        # 값은 남기지 않는다. 헤더가 있었는지만 남긴다
+        log.warning("신뢰할 프록시 주소에서 온 요청에 프록시 비밀 헤더가 없거나 맞지 않아 전달 헤더를 무시했다",
+                    extra={"event": "proxy_secret_mismatch", "client": request.client.host if request.client else "?",
+                           "header_present": PROXY_SECRET_HEADER in request.headers})
+    return False
+
+
 def is_trusted_peer(request: Request, trusted: tuple[str, ...]) -> bool:
-    """연결의 상대 주소가 신뢰할 프록시 목록에 있는가."""
+    """연결의 상대 주소가 신뢰할 프록시 목록에 있는가. 프록시 비밀 값을 정했으면 헤더도 맞아야 한다."""
     if not trusted or not request.client:
         return False
     try:
         peer_ip = ipaddress.ip_address(request.client.host)
     except ValueError:
         return False
-    return any(peer_ip in ipaddress.ip_network(net) for net in trusted)
+    if not any(peer_ip in ipaddress.ip_network(net) for net in trusted):
+        return False
+    return _proxy_secret_ok(request)
 
 
 def client_address(request: Request, trusted: tuple[str, ...]) -> str:

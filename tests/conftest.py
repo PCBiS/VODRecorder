@@ -184,6 +184,8 @@ class FakeChzzk:
         self.extra_post = None  # POST가 끼어드는 자리(path, headers, body) -> (상태, [(머리글, 값)…], 본문) | None
         self.split: Path | None = None  # 영상·음성을 따로 두는 마스터(split_media 조각)
         self.audio_frozen: int | None = None  # 따로 두는 음성 재생목록을 이 조각 수에서 멈춘다
+        self.audio_head_trim = 0  # 따로 두는 음성 재생목록 앞쪽에서 이만큼 조각을 뺀다(영상 시작 조각이 음성 목록에 없는 경우)
+        self.split_delay = 0.0  # 따로 두는 마스터의 조각 응답마다 이만큼 늦춘다(초)
         # HEVC를 함께 내놓는 방송. hevc_dir이 없으면 예전 그대로다(코덱 표시가 없는 재생 정보)
         self.hevc_dir: Path | None = None
         self.hevc_offered = True  # 끄면 방송 정보와 재생목록에서 HEVC가 사라지고 HEVC 변형 주소는 404가 된다
@@ -348,6 +350,8 @@ class FakeChzzk:
             n = min(n, self.audio_frozen)
         window = self.live_window if kind == "live" else self.tm_window
         first = max(0, n - window)
+        if track == "a":
+            first = min(n, first + self.audio_head_trim)
         ext = "ts" if track == "v" else "aac"
         lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", f"#EXT-X-MEDIA-SEQUENCE:{first}"]
         for i in range(first, n):
@@ -471,6 +475,8 @@ class FakeChzzk:
                                 limit = min(limit, server.audio_frozen)
                             if not name.startswith(track) or int(name[1:6]) >= limit:
                                 return self._send(404, b"not yet", "text/plain")
+                            if server.split_delay:
+                                time.sleep(server.split_delay)
                             return self._send(200, (server.split / name).read_bytes(), "video/mp2t")
                         if parts[3] == "master.m3u8" and server.hevc_dir is not None:
                             return self._send(200, server.codec_master().encode(), "application/vnd.apple.mpegurl")

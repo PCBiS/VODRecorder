@@ -428,8 +428,10 @@ class Finalizer:
                 return "done", "이미 완성본이 있습니다", final
             return "skipped", "원본 파일이 없습니다", None
         audio = audio_part(part)
+        has_audio = _size(audio) > 0
         return await self.finalize_file(part, final, settings, expected=self._expected(session),
-                                        audio=audio if _size(audio) > 0 else None, scan_codecs=self._needs_scan(session))
+                                        audio=audio if has_audio else None, scan_codecs=self._needs_scan(session),
+                                        empty_audio=audio if not has_audio and audio.exists() else None)
 
     async def _refinalize(self, session: dict, settings) -> tuple[str, str, Path | None]:
         """남은 원본에서 다시 마무리한다. 실패하면 원본은 같은 이름으로 그대로 남는다."""
@@ -467,9 +469,19 @@ class Finalizer:
 
     async def finalize_file(self, part: Path, final: Path, settings, expected: float | None = None,
                             source_is_raw: bool = False, audio: Path | None = None,
-                            scan_codecs: bool = True) -> tuple[str, str, Path | None]:
+                            scan_codecs: bool = True, empty_audio: Path | None = None) -> tuple[str, str, Path | None]:
         """source_is_raw면 part는 이미 남겨 둔 원본(`.raw.*`)이다. 실패해도 이름을 바꾸지 않는다.
-        audio가 있으면 따로 받은 음성 원본이다. 다시 인코딩하지 않고 영상과 합친다."""
+        audio가 있으면 따로 받은 음성 원본이다. 다시 인코딩하지 않고 영상과 합친다.
+        empty_audio는 음성을 따로 받기로 했지만 한 조각도 받지 못한 빈 음성 원본이다. 영상만 마무리하고 기록에 경고를 남긴 뒤
+        지운다. 서버 종료로 미루면 다음 기동에 같은 판단을 하도록 남겨 둔다."""
+        def drop_empty_audio(done: bool) -> str:
+            if empty_audio is None:
+                return ""
+            empty_audio.unlink(missing_ok=True)
+            if not done:
+                return ""
+            log.warning("따로 받는 음성을 받지 못해 영상만 남겼다", extra={"event": "audio_missing"})
+            return ". 경고: 따로 받는 음성을 받지 못해 영상만 남겼습니다"
         size = part.stat().st_size
         if size == 0:
             if source_is_raw:
@@ -477,6 +489,7 @@ class Finalizer:
             part.unlink()
             if audio is not None:
                 audio.unlink(missing_ok=True)
+            drop_empty_audio(False)
             return "skipped", "빈 파일을 지웠습니다", None
         stem = os.path.splitext(final.name)[0]
         raw_ext = await asyncio.to_thread(sniff_container, part)
@@ -493,6 +506,7 @@ class Finalizer:
                 a_dst = free_name(part.with_name(f"{os.path.splitext(dst.name)[0]}.audio{audio_ext}"))
                 _link_exclusive(audio, a_dst)
                 kept_audio.append(a_dst)
+            drop_empty_audio(False)  # 원본을 `.part`에서 뺐으니 빈 음성은 다시 볼 일이 없다
             return dst
 
         def kept_text(kept: Path) -> str:
@@ -527,7 +541,7 @@ class Finalizer:
             # 변환을 끄면 원본 그대로 둔다. 확장자는 실제 컨테이너를 따른다.
             dst = free_name(final if target_ext == raw_ext else final.with_suffix(raw_ext))
             await asyncio.to_thread(_link_exclusive, part, dst)
-            return "done", "변환 없이 이름만 바꿨습니다", dst
+            return "done", "변환 없이 이름만 바꿨습니다" + await asyncio.to_thread(drop_empty_audio, True), dst
 
         tmp = Path(str(final) + REMUX_SUFFIX)
         if tmp.exists():
@@ -570,17 +584,20 @@ class Finalizer:
         if src.video_codec and out.video_codec and src.video_codec != out.video_codec:
             return await asyncio.to_thread(
                 fail, f"변환 결과의 영상 코덱이 원본과 다릅니다(원본 {codec_mod.label(src.video_codec)}, 결과 {codec_mod.label(out.video_codec)})")
-        ok = expected is not None and within_tolerance(out.duration, expected)
+        # 따로 받은 음성을 붙였으면 결과의 영상 길이로 잰다. 음성이 더 길면 파일 길이는 음성을 따르지만(뒤에 음성만 남음)
+        # 그것은 아래 길이 차 경고로 알린다. 따라잡는 도중 멈추면 음성이 한 번에 받는 상한만큼 앞설 수 있다
+        length = out.video_duration if audio is not None and out.video_duration else out.duration
+        ok = expected is not None and within_tolerance(length, expected)
         measured = None
         if not ok:
             measured = await self.scan_duration(part, size)
             if measured is None:
                 measured = src.duration
-            ok = measured is not None and within_tolerance(out.duration, measured)
+            ok = measured is not None and within_tolerance(length, measured)
         if not ok:
             want = measured if measured is not None else expected
             return await asyncio.to_thread(
-                fail, f"길이 불일치: 결과 {out.duration:.1f}초, 원본 {want:.1f}초" if want is not None
+                fail, f"길이 불일치: 결과 {length:.1f}초, 원본 {want:.1f}초" if want is not None
                 else "원본 길이를 잴 수 없습니다")
 
         warn = ""
@@ -593,6 +610,7 @@ class Finalizer:
         merged = ", 음성 합침" if audio is not None else ""
         dst = free_name(final)
         await asyncio.to_thread(_link_exclusive, tmp, dst)
+        warn += await asyncio.to_thread(drop_empty_audio, True)
         if settings.delete_original:
             await asyncio.to_thread(part.unlink)
             if audio is not None:

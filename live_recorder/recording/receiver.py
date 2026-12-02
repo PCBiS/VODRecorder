@@ -47,6 +47,13 @@ from ..core import httpread
 
 MAX_PLAYLIST = 4 * 1024 * 1024  # 재생목록 응답 상한
 MAX_SEGMENT = 64 * 1024 * 1024  # 조각 하나의 상한(실시간 조각은 보통 수 MB)
+# 음성을 따로 받을 때 재생목록을 한 번 읽고 받는 미디어 길이의 상한(초). 밀린 구간을 따라잡는 동안
+# 한쪽이 밀린 조각을 다 받을 때까지 다른 쪽이 기다리지 않도록 영상과 음성을 이만큼씩 번갈아 받는다
+CATCHUP_SLICE = 30.0
+# 음성을 따로 받을 때 되감기가 재생목록 맨 앞까지 닿으면 맨 앞에서 이만큼(초) 안쪽에서 시작한다. 영상은 음성이 기준을 정하고
+# 첫 묶음을 받은 뒤에 목록을 다시 읽어 받기 시작하므로, 맨 앞 조각은 그 사이 목록에서 빠져 두 트랙의 시작이 어긋날 수 있다
+HEAD_MARGIN = 10.0
+BUSY_SEGMENTS = 3  # 한 번에 이보다 많은 새 조각이 있으면 밀린 구간을 따라잡는 중으로 보고 쉬지 않는다
 
 from ..core.naming import audio_part
 from ..platforms import registry
@@ -299,6 +306,16 @@ def start_index(segments: list[Segment], *, rewind: float, start_after: datetime
     return max(0, len(segments) - max(1, live_edge))
 
 
+def head_margin_index(segments: list[Segment], margin: float) -> int:
+    """재생목록 맨 앞에서 margin초 안쪽에 있는 첫 조각."""
+    total = 0.0
+    for i, s in enumerate(segments):
+        if total >= margin:
+            return i
+        total += s.duration
+    return max(0, len(segments) - 1)
+
+
 def align_index(segments: list[Segment], *, seq: int | None, pdt: datetime | None) -> int | None:
     """음성 첫 조각을 영상 첫 조각(seq, pdt)에 맞춘다. 맞출 근거가 없으면 None.
 
@@ -343,6 +360,7 @@ class Track:
         self.first_seq: int | None = None  # 처음 받기로 정한 조각(음성 맞추기에 쓴다)
         self.first_pdt_planned: datetime | None = None
         self.anchored = False  # 시작 조각을 정했다
+        self.realign: tuple[int, datetime | None] | None = None  # 영상 시작을 음성 첫 조각(번호, 시각)에 다시 맞춘다
         self.last_new = time.monotonic()
         self.auth_failed_seq: int | None = None
         self.done = False  # ENDLIST까지 받았다
@@ -626,8 +644,17 @@ class Receiver:
                 idx = align_index(segs, seq=v.first_seq, pdt=v.first_pdt_planned)
                 if idx is None:
                     idx = start_index(segs, rewind=self.rewind, start_after=self.start_after, live_edge=self.live_edge)
+            elif track.realign is not None:
+                seq, pdt = track.realign
+                track.realign = None
+                idx = align_index(segs, seq=seq, pdt=pdt)
+                if idx is None:
+                    idx = start_index(segs, rewind=self.rewind, start_after=self.start_after, live_edge=self.live_edge)
             else:
                 idx = start_index(segs, rewind=self.rewind, start_after=self.start_after, live_edge=self.live_edge)
+                if self.audio is not None and self.start_after is None:
+                    live = start_index(segs, rewind=0, start_after=None, live_edge=self.live_edge)
+                    idx = max(idx, min(head_margin_index(segs, HEAD_MARGIN), live))  # 실시간 시작보다 뒤로는 밀지 않는다
             todo = segs[idx:]
             track.anchored = True
             if todo:
@@ -637,6 +664,8 @@ class Receiver:
                 track.first_seq, track.first_pdt_planned = None, None
             if segs and not todo:
                 track.last_seq = segs[-1].seq  # 이어받을 조각이 아직 없다. 다음 조각부터 받는다
+            if track.kind == "audio" and todo:
+                self._realign_video(todo[0])
             return todo
         if segs and segs[-1].seq < track.last_seq:
             # 번호가 뒤로 갔다. 시각이 앞으로 갔으면 목록이 새로 시작한 것이고, 아니면 묵은 응답이다.
@@ -649,6 +678,24 @@ class Receiver:
             self._gap(track, missing=missing)
             self.log(f"{track.label}조각 {missing}개가 재생목록에서 이미 빠졌습니다")
         return todo
+
+    def _realign_video(self, first: Segment) -> None:
+        """음성 재생목록에 영상 시작 시각의 조각이 이미 없으면(되감기가 재생목록 맨 앞에서 시작한 경우 등) 아직 받지 않은
+        영상의 시작을 음성 첫 조각에 맞춘다. 합칠 때 두 파일을 각자 0초부터로 맞추므로 시작이 다르면 그만큼 어긋난다."""
+        v = self.video
+        if first.pdt and v.first_pdt_planned:
+            late = (first.pdt - v.first_pdt_planned).total_seconds()
+        elif v.first_seq is not None:
+            late = (first.seq - v.first_seq) * first.duration
+        else:
+            return
+        if late <= 0.5:
+            return
+        if v.segments:
+            self.log(f"음성이 영상보다 {late:.1f}초 늦게 시작합니다(음성 재생목록에 영상 시작 조각이 없음)")
+            return
+        v.last_seq, v.realign = None, (first.seq, first.pdt)
+        self.log(f"음성 재생목록에 영상 시작 조각이 없어 영상 시작을 {late:.1f}초 늦춥니다")
 
     def _gap(self, track: Track, **data: Any) -> None:
         if track.kind == "audio":
@@ -676,10 +723,21 @@ class Receiver:
         if todo is None:
             track.last_new = time.monotonic()  # 영상이 시작 조각을 정하기 전에는 음성의 정지를 재지 않는다
             return "ok", (0, playlist.target_duration)
+        if track.kind == "video" and self.audio is not None and not self.audio.anchored and todo:
+            # 음성이 시작 조각을 정하기 전에는 영상을 받지 않는다. 받는 사이 영상 첫 조각이 음성 재생목록에서 빠지면
+            # 음성이 늦게 시작한다(YouTube는 재생목록이 3600초뿐이라 기본 되감기가 맨 앞 조각에서 시작한다)
+            if track.last_seq is None:
+                track.last_seq = todo[0].seq - 1  # 정한 시작 조각부터 잇는다
+            return "ok", (BUSY_SEGMENTS + 1, playlist.target_duration)
         auth_failed = False
+        sliced = 0.0
+        cut = False
         for seg in todo:
             if self.stop.is_set():
                 break
+            if self.audio is not None and sliced >= CATCHUP_SLICE:
+                cut = True
+                break  # 나머지는 다른 쪽을 받은 뒤 재생목록을 다시 읽어 잇는다(last_seq부터)
             try:
                 if seg.map_uri and seg.map_uri != track.last_map:
                     init = self._download(seg.map_uri, what=f"{track.label}초기화 조각")
@@ -712,6 +770,7 @@ class Receiver:
             if self.stop.is_set() and data is None:
                 break
             track.last_seq = seg.seq
+            sliced += seg.duration
             if data is None:
                 self.gaps += 1
                 self._gap(track, missing=1, seq=seg.seq)
@@ -749,14 +808,15 @@ class Receiver:
             return "again", 0.0
         if self.stop.is_set():
             return "stop", None
-        if playlist.endlist:
+        if playlist.endlist and not cut:
             track.done = True
         elif time.monotonic() - track.last_new > self.stream_timeout:
             # 따로 받는 음성이 멈춰도 녹화 전체가 멈춘 것으로 본다
             if track.kind == "audio":
                 self.log("음성 조각이 멈췄습니다")
             return "exit", self._exit(EXIT_STREAM_TIMEOUT, "stream_timeout")
-        return "ok", (len(todo), playlist.target_duration)
+        pending = len(todo) if not cut else max(len(todo), BUSY_SEGMENTS + 1)  # 잘라 남겼으면 쉬지 않고 잇는다
+        return "ok", (pending, playlist.target_duration)
 
     def _fresh_master(self) -> None:
         """마스터 주소를 열기 전에 플랫폼의 갱신 방법으로 새 주소를 받는다(갱신 횟수에는 세지 않는다).
@@ -813,7 +873,7 @@ class Receiver:
                     stopped = True
                     break
                 count, target = value
-                busy = busy or count > 3
+                busy = busy or count > BUSY_SEGMENTS
                 targets.append(target)
             if again is not None:
                 if again:

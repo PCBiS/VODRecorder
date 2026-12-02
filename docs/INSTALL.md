@@ -71,7 +71,7 @@ vod-recorder web            # 기본은 127.0.0.1:8080
 
 요청 본문은 1 MiB까지 받습니다(쿠키 파일 올리기는 2 MiB). 넘으면 413으로 거절합니다. 동시 연결은 200개까지 받고 넘으면 503입니다. `LIVE_RECORDER_MAX_CONNECTIONS`(20 이상)로 바꿀 수 있습니다.
 로그인 실패 제한은 주소마다 셉니다(IPv6는 /64 묶음 단위). 여러 곳에서 틀린 시도가 몰리면 로그인 확인을 조금 늦추고, 확인을 기다리는 요청이 16개를 넘으면 잠시 429로 돌려보냅니다.
-녹화·다운로드 하위 프로세스에는 필요한 환경변수만 넘깁니다. 나가는 프록시(`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`·`ALL_PROXY`)와 사설 인증서(`SSL_CERT_FILE`·`SSL_CERT_DIR`·`REQUESTS_CA_BUNDLE`) 설정은 넘깁니다. 역방향 프록시가 넘기는 `X-Forwarded-For`·`X-Forwarded-Proto`는 설정의 "신뢰할 프록시"(또는 `LIVE_RECORDER_TRUSTED_PROXIES`)에 적은 주소에서 온 요청일 때만 봅니다.
+녹화·다운로드 하위 프로세스에는 필요한 환경변수만 넘깁니다. 나가는 프록시(`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`·`ALL_PROXY`)와 사설 인증서(`SSL_CERT_FILE`·`SSL_CERT_DIR`·`REQUESTS_CA_BUNDLE`) 설정은 넘깁니다. 역방향 프록시가 넘기는 `X-Forwarded-For`·`X-Forwarded-Proto`는 설정의 "신뢰할 프록시"(또는 `LIVE_RECORDER_TRUSTED_PROXIES`)에 적은 주소에서 온 요청일 때만 봅니다. 프록시와 같은 컴퓨터의 다른 프로그램도 같은 주소로 붙을 수 있는 배치(예: Podman 포트 전달)라면 환경변수 `LIVE_RECORDER_PROXY_SECRET`에 공백 없는 32자 이상의 값을 정하고, 프록시가 같은 값을 `X-Proxy-Secret` 헤더로 넘기게 하십시오. 그러면 이 헤더가 맞는 요청만 프록시로 믿습니다.
 
 ### 자료 위치
 

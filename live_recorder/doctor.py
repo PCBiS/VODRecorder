@@ -21,8 +21,8 @@ MIN_PYTHON = (3, 13)
 MIN_FREE = 1024 ** 3  # 1 GiB 미만이면 알린다
 # 이 도구가 쓰는 FFmpeg 구성요소(수신·마무리·다시보기 받기)
 NEEDS = {
-    "protocols": ("https", "tls", "tcp", "file", "pipe"),
-    "demuxers": ("hls", "mov", "mpegts", "concat"),
+    "protocols": ("https", "tls", "tcp", "file", "pipe", "crypto"),
+    "demuxers": ("hls", "mov", "mpegts", "concat", "matroska"),  # matroska: 유튜브 WebM 영상 합치기
     "muxers": ("mp4", "mpegts"),
     "bsfs": ("aac_adtstoasc",),
     "decoders": ("aac",),

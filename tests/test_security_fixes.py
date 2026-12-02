@@ -386,6 +386,16 @@ def test_keys_rejected_without_account_and_revocable(tmp_path, server, tools, mo
         assert bare.get("/api/channels", headers=h).status_code == 401
 
 
+def test_password_form_revokes_keys_by_default():
+    """비밀번호 변경 화면의 "접근 키도 모두 폐기"는 기본으로 켜져 있다. API의 기본값은 그대로 끔이다."""
+    from conftest import ROOT
+    from live_recorder.web import auth
+
+    html = (ROOT / "live_recorder" / "webui" / "index.html").read_text(encoding="utf-8")
+    assert '<input name="revoke_keys" type="checkbox" checked>' in html
+    assert auth.PasswordBody.model_fields["revoke_keys"].default is False
+
+
 def test_password_change_keeps_keys_by_default(tmp_path, server, tools, monkeypatch):
     from live_recorder.core import apikeys
     from test_web import PASSWORD, Web

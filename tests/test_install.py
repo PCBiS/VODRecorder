@@ -266,6 +266,24 @@ def test_pyproject_pins_match_requirements():
     assert project["requires-python"] == ">=%d.%d" % doctor.MIN_PYTHON
 
 
+def test_lock_matches_requirements_and_has_hashes():
+    """이미지의 잠금 파일(requirements.lock): requirements.txt의 최상위 판을 같은 판으로 담고, 모든 묶음에 해시가 있다.
+    Dockerfile은 이 파일을 해시 검증(--require-hashes)과 --no-deps로 깔고 pip check로 빠진 의존을 본다."""
+    text = (ROOT / "requirements.lock").read_text(encoding="utf-8")
+    entries = re.findall(r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:    --hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)", text, re.M)
+    pins = {name.lower().replace("_", "-"): version for name, version, _ in entries}
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(("#", "--hash="))]
+    assert len(lines) == len(entries) > 0  # 판과 해시가 없는 줄은 없다
+    assert ";" not in text  # 운영체제·판 조건이 붙은 줄이 없다(모든 아키텍처에 같은 묶음)
+    top = dict(re.findall(r"^([a-z0-9-]+)==(\S+)$", (ROOT / "requirements.txt").read_text(encoding="utf-8"), re.M))
+    assert top and all(pins.get(name) == version for name, version in top.items())
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "--require-hashes -r /tmp/requirements.lock" in dockerfile and "--no-deps" in dockerfile
+    assert "pip check" in dockerfile
+    for arg in re.findall(r"^ARG (?:YTDLP|YTDLP_EJS|DENO)_SHA256\w*=([0-9a-f]{64})$", dockerfile, re.M):
+        assert arg in text  # Dockerfile에 적은 유튜브 도구 해시가 잠금 파일에도 있다
+
+
 # ---- 운영체제에 기대는 곳 ----
 def test_os_dependent_calls_have_a_macos_path():
     from live_recorder import files, lowprio
@@ -379,8 +397,8 @@ def test_third_party_notice_matches_the_dockerfile():
     notice = (ROOT / "docs" / "THIRD-PARTY.md").read_text(encoding="utf-8")
     version = re.search(r"^ARG FFMPEG_VERSION=(\S+)$", text, re.M).group(1)
     sha = re.search(r"^ARG FFMPEG_SHA256=([0-9a-f]{64})$", text, re.M).group(1)
-    configure = re.search(r"\./configure (.+?)\s*\\\n\s+(.+?)\s*\\\n", text, re.S)
-    flags = [f for f in (configure.group(1) + " " + configure.group(2)).split() if f.startswith("--") and not f.startswith("--prefix")]
+    configure = re.search(r"^RUN \./configure (.*?)\n \&\& make", text, re.S | re.M)  # 이어지는 줄 모두
+    flags = [f for f in configure.group(1).replace("\\\n", " ").split() if f.startswith("--") and not f.startswith("--prefix")]
     assert re.search(r"^\| 판 \| " + re.escape(version) + r" \|$", notice, re.M)
     assert f"ffmpeg-{version}.tar.xz" in notice
     assert re.search(r"^\| 소스 SHA-256 \| `" + sha + r"` \|$", notice, re.M)

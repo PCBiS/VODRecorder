@@ -88,6 +88,7 @@
 | `client` | 로그인·첫 설정을 한 접속 주소(IPv4·IPv6. 신뢰한 프록시 뒤면 전달된 주소) | `[주소]`(기본 수준에서도 늘 `[주소]`입니다) |
 | `fails` | 같은 채널의 연속 실패 횟수 | 남는다 |
 | `error_flag` | 연속 실패가 한도에 닿았으면 1, 아니면 0 | 남는다 |
+| `header_present` | 프록시 비밀 헤더가 요청에 있었는지(true/false). 값은 남기지 않는다 | 남는다 |
 | `source` | 녹화 수신 방식: `live`(일반), `timemachine`(타임머신) | 남는다 |
 | `pid` | 녹화 수신 프로세스 번호 | 남는다 |
 | `rewind` | 되감기 초(타임머신) | 남는다 |
@@ -176,6 +177,7 @@
 | receiver | (없음) | INFO | (틀 없음) | 녹화 수신 프로세스의 표준 오류 한 줄(최대 500자). 도구 메시지, 파일 경로가 들어 있을 수 있다. 주소는 수신 프로세스가 쓰기 전에 스킴과 호스트만 남긴다 | `channel_id`, `platform`, `session_id` |
 | finalize | `finalize` | INFO 또는 ERROR | `마무리 %s session=%s %s` | 결과, 세션 번호, 상세 문장(경로·예외 문장이 있을 수 있다) | `session_id`, `channel_id`, `platform`, `status` |
 | finalize | `av_length_mismatch` | WARNING | `영상과 음성 길이가 다르다: 영상 %.1f초, 음성 %.1f초` | 합친 파일의 영상·음성 길이(음성을 따로 받은 녹화만) | — |
+| finalize | `audio_missing` | WARNING | `따로 받는 음성을 받지 못해 영상만 남겼다` | — (음성을 따로 받기로 했지만 음성 원본이 빈 녹화. 뒤따르는 `finalize` 줄에 세션이 있다) | — |
 | finalize | `lowprio_failed` | WARNING | `변환 우선순위를 낮추지 못했다. 그대로 변환한다: %s` | 실행기 경고 문장 | — |
 | finalize | (없음) | WARNING | `길이 측정 실패 rc=%s %s` | ffprobe 종료코드, 오류 출력 끝 200자 | — |
 | finalize | (없음) | ERROR | `마무리 중 예외 session=%s` | 세션 번호 (`exc`에 traceback) | — |
@@ -189,6 +191,8 @@
 | web | `setup_locked` | WARNING | `첫 설정 잠금` | — | `client` |
 | web | `setup_code_failed` | WARNING | `첫 설정 코드 실패` | — | `client` |
 | web | `trusted_proxies_env` | INFO | `환경변수로 신뢰할 프록시를 정했다` | — | — |
+| web | `proxy_secret_on` | INFO | `프록시 비밀 헤더를 쓴다. 헤더가 맞는 요청만 신뢰할 프록시로 본다` | — (값은 찍지 않는다) | — |
+| web | `proxy_secret_mismatch` | WARNING | `신뢰할 프록시 주소에서 온 요청에 프록시 비밀 헤더가 없거나 맞지 않아 전달 헤더를 무시했다` | — (전달 헤더나 비밀 헤더가 있던 요청만, 10분에 한 번. 값은 찍지 않는다. 연동 프로그램의 직접 호출은 찍지 않는다) | `client`, `header_present` |
 | web | `login` | INFO | `로그인` | — | `client` |
 | web | `login_locked` | WARNING | `로그인 잠금` | — | `client` |
 | web | `login_failed`(로그인), `password_check_failed`(비밀번호 변경의 현재 비밀번호) | WARNING | `비밀번호 확인 실패` | — | `client` |
