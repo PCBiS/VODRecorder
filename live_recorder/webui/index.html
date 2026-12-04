@@ -24,6 +24,7 @@
     <button class="tab" data-view="settings" role="tab">설정</button>
   </nav>
   <div class="who">
+    <span id="app-version" class="app-version" title="프로그램 버전" hidden></span>
     <span id="disk" class="disk" title="녹화 디스크의 여유 공간"></span>
     <button id="theme" class="btn ghost small theme-btn" type="button" title="색: 자동" aria-label="색: 자동" data-state="auto">
       <!-- 색 구성 그림(글자색을 따른다): 어둡게는 달, 밝게는 해, 자동은 해 그림과 오른쪽 아래의 동그란 A 표지 -->
@@ -175,6 +176,7 @@
       <button class="subtab" id="stab-notify" type="button" role="tab" data-stab="notify" aria-controls="spanel-notify" aria-selected="false" tabindex="-1">알림</button>
       <button class="subtab" id="stab-account" type="button" role="tab" data-stab="account" aria-controls="spanel-account" aria-selected="false" tabindex="-1">계정·보안</button>
       <button class="subtab" id="stab-general" type="button" role="tab" data-stab="general" aria-controls="spanel-general" aria-selected="false" tabindex="-1">일반</button>
+      <button class="subtab" id="stab-about" type="button" role="tab" data-stab="about" aria-controls="spanel-about" aria-selected="false" tabindex="-1">정보</button>
     </div>
     <div id="spanel-record" class="subpanel" role="tabpanel" aria-labelledby="stab-record" tabindex="0" hidden>
     <form id="settings-form" class="panel" data-part="record" autocomplete="off">
@@ -333,18 +335,6 @@
         <span id="settings-general-result" class="muted" data-result></span>
       </div>
     </form>
-    <form id="export-form" class="panel" autocomplete="off">
-      <h2>로그 내려받기</h2>
-      <p class="muted">로그 파일, <!-- lr-slot:export-files -->진단 요약을 zip 하나로 묶어 내려받습니다. 서버에는 묶음을 남기지 않습니다.</p>
-      <div class="row export-row">
-        <label class="inline">기간<select id="export-range" name="range">
-          <option value="1">최근 1일</option><option value="3" selected>최근 3일</option><option value="7">최근 7일</option><option value="all">전체</option>
-        </select></label>
-        <label class="check"><input id="export-strict" name="strict" type="checkbox">더 가리기(채널·제목·파일 이름을 익명화합니다)</label>
-      </div>
-      <div class="row form-actions"><button class="btn primary" id="export-button" type="submit">로그 내려받기</button><span id="export-result" class="muted"></span></div>
-      <p id="export-info" class="muted field-note export-info">채널 이름·방송 제목·파일 이름이 들어갑니다. 쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다. 무엇이 들어가는지는 프로그램 저장소의 <code>docs/LOG-EXPORT.md</code> 문서에 있습니다. 공개된 곳에 올리면 누구나 볼 수 있으니, 꺼려지면 "더 가리기"를 켜거나 올리기 전에 zip을 직접 열어 확인하십시오.</p>
-    </form>
     <!-- 켜야 쓰는 플랫폼(예: 외부 도구가 필요한 플랫폼)의 켜기·끄기. 그런 플랫폼이 없으면 보이지 않는다 -->
     <div id="optin-group" hidden></div>
     <!-- 플랫폼 모듈이 쓰는 외부 도구(판·출처·갱신). 도구가 없으면 보이지 않는다 -->
@@ -358,6 +348,25 @@
         <div class="row form-actions"><button class="btn primary" type="submit">확장 설정 저장</button></div>
       </form>
     </section>
+    </div>
+    <!-- 정보: 주요 요소의 판과 로그 내려받기. 저장할 설정은 없다 -->
+    <div id="spanel-about" class="subpanel" role="tabpanel" aria-labelledby="stab-about" tabindex="0" hidden>
+    <section id="about-panel" class="panel">
+      <h2>정보</h2>
+      <div id="about-list" class="about-list"><p class="muted">불러오는 중…</p></div>
+    </section>
+    <form id="export-form" class="panel" autocomplete="off">
+      <h2>로그 내려받기</h2>
+      <p class="muted">로그 파일, <!-- lr-slot:export-files -->진단 요약을 zip 하나로 묶어 내려받습니다. 서버에는 묶음을 남기지 않습니다.</p>
+      <div class="row export-row">
+        <label class="inline">기간<select id="export-range" name="range">
+          <option value="1">최근 1일</option><option value="3" selected>최근 3일</option><option value="7">최근 7일</option><option value="all">전체</option>
+        </select></label>
+        <label class="check"><input id="export-strict" name="strict" type="checkbox">더 가리기(채널·제목·파일 이름을 익명화합니다)</label>
+      </div>
+      <div class="row form-actions"><button class="btn primary" id="export-button" type="submit">로그 내려받기</button><span id="export-result" class="muted"></span></div>
+      <p id="export-info" class="muted field-note export-info">채널 이름·방송 제목·파일 이름이 들어갑니다. 쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다. 무엇이 들어가는지는 프로그램 저장소의 <code>docs/LOG-EXPORT.md</code> 문서에 있습니다. 공개된 곳에 올리면 누구나 볼 수 있으니, 꺼려지면 "더 가리기"를 켜거나 올리기 전에 zip을 직접 열어 확인하십시오.</p>
+    </form>
     </div>
   </section>
 </main>

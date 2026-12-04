@@ -21,8 +21,9 @@ from test_web import PASSWORD, USER
 from webui_files import index_html, all_js
 
 UI = Path(web.UI_DIR)
-PARTS = ["record", "replay", "notify", "account", "general"]
+PARTS = ["record", "replay", "notify", "account", "general"]  # 저장할 설정이 있는 탭
 LABELS = ["녹화", "다시보기", "알림", "계정·보안", "일반"]
+TABS = PARTS + ["about"]  # 정보 탭은 저장할 설정이 없고 맨 끝에 있다
 FORMS = {"record": "settings-form", "replay": "settings-replay-form", "notify": "settings-notify-form",
          "account": "settings-account-form", "general": "settings-general-form"}
 # 탭마다 들어가야 하는 설정 칸(묶음)
@@ -43,7 +44,8 @@ WORK = Path(os.environ.get("LIVE_RECORDER_TEST_WORK", "/nonexistent"))  # 브라
 
 def panel(html, part):
     start = html.index(f'<div id="spanel-{part}"')
-    end = html.index('<div id="spanel-', start + 10) if part != PARTS[-1] else html.index("</section>", start)
+    end = html.find('<div id="spanel-', start + 10)
+    end = end if end >= 0 else html.index("</section>\n</main>", start)
     return html[start:end]
 
 
@@ -55,7 +57,7 @@ def test_markup_groups_and_roles():
     tabs = re.findall(r'<button class="subtab" id="stab-([a-z]+)" type="button" role="tab" data-stab="\1" aria-controls="spanel-\1"'
                       r' aria-selected="false" tabindex="-1">([^<]+)</button>', tablist)
     # 후처리 확장의 하위 탭(작업기 설정이 있을 때만 켜진다)은 다시보기 다음 자리에 들어간다. 칸 검사는 중심부 탭만 한다
-    expected = list(zip(PARTS, LABELS))
+    expected = list(zip(PARTS, LABELS)) + [("about", "정보")]
     expected.insert(PARTS.index("replay") + 1, ("postprocess", "후처리"))
     assert tabs == expected
     for part in PARTS:
@@ -69,7 +71,9 @@ def test_markup_groups_and_roles():
                 if other != part:
                     assert f'name="{name}"' not in panel(html, other), (name, other)
     assert 'id="event-list"' in panel(html, "notify") and 'id="telegram-form"' in panel(html, "notify")
-    assert 'id="password-form"' in panel(html, "account") and 'id="export-form"' in panel(html, "general")
+    assert 'id="password-form"' in panel(html, "account") and 'id="export-form"' in panel(html, "about")  # 로그 내려받기는 정보 탭
+    about = panel(html, "about")
+    assert 'role="tabpanel" aria-labelledby="stab-about"' in about and 'id="about-list"' in about and "이 탭 저장" not in about
     assert 'id="window-rules"' in panel(html, "replay")
     js = all_js()
     keys = {KEY_OF.get(n, n) for names in FIELDS.values() for n in names} | {"replay_window_rules"}
@@ -176,11 +180,11 @@ def until(page, expr, timeout=10.0):
 
 
 def visible_part(page):
-    shown = [p for p in PARTS if page.is_visible(f"#spanel-{p}")]
+    shown = [p for p in TABS if page.is_visible(f"#spanel-{p}")]
     assert len(shown) == 1, shown
-    selected = [p for p in PARTS if page.get_attribute(f"#stab-{p}", "aria-selected") == "true"]
+    selected = [p for p in TABS if page.get_attribute(f"#stab-{p}", "aria-selected") == "true"]
     assert selected == shown
-    assert [p for p in PARTS if page.get_attribute(f"#stab-{p}", "tabindex") == "0"] == shown
+    assert [p for p in TABS if page.get_attribute(f"#stab-{p}", "tabindex") == "0"] == shown
     return shown[0]
 
 
@@ -214,11 +218,11 @@ def test_one_tab_hash_deep_link_reload_and_keys(browser_site):
     page.keyboard.press("ArrowRight")
     assert visible_part(page) == "replay" and page.evaluate("document.activeElement.id") == "stab-replay"
     page.keyboard.press("End")
-    assert visible_part(page) == "general"
+    assert visible_part(page) == "about"
     page.keyboard.press("ArrowRight")
     assert visible_part(page) == "record"  # 끝에서 처음으로 돈다
     page.keyboard.press("ArrowLeft")
-    assert visible_part(page) == "general"
+    assert visible_part(page) == "about"
     page.keyboard.press("Home")
     assert visible_part(page) == "record" and hash_of(page) == "#settings/record"
     assert page.errors == [] and page.dialogs == []
@@ -323,7 +327,7 @@ def test_unsaved_changes_are_confirmed(browser_site):
 def test_narrow_screen_all_tabs_reachable(browser_site):
     page = open_page(browser_site, width=390, hash_="#settings/record")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-    for part in PARTS:
+    for part in TABS:
         box = page.locator(f"#stab-{part}").bounding_box()
         assert box["x"] >= 0 and box["x"] + box["width"] <= 390, part
         page.click(f"#stab-{part}")
@@ -333,7 +337,7 @@ def test_narrow_screen_all_tabs_reachable(browser_site):
 
 def test_export_strict_confirmation_and_notice(browser_site):
     """"더 가리기"는 기본 꺼짐. 켤 때 한 번 묻고 취소하면 꺼진 채로 둔다. 끌 때는 묻지 않는다. 무엇이 들어가는지 늘 보인다."""
-    page = open_page(browser_site, hash_="#settings/general")
+    page = open_page(browser_site, hash_="#settings/about")
     info = page.inner_text("#export-info")
     assert page.is_visible("#export-info")
     for text in ("채널 이름·방송 제목·파일 이름이 들어갑니다", "쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다", "docs/LOG-EXPORT.md"):
@@ -457,4 +461,36 @@ def test_theme_button_shows_icons(browser_site, scheme):
     assert page.evaluate("localStorage.getItem('lr-theme')") is None  # 어둡게 다음은 다시 자동(저장을 지운다)
     box = page.locator("#theme .theme-icon[data-icon=auto]").bounding_box()
     assert box and box["width"] >= 16 and box["height"] >= 16
+    assert page.errors == []
+
+
+def test_about_tab_versions_and_header_version(browser_site):
+    """머리글의 "여유" 왼쪽에 판(v…)이 보인다. 정보 탭은 주요 요소의 판을 보이고, 저장할 것이 없어 오가도 묻지 않는다."""
+    from live_recorder import __version__
+
+    page = open_page(browser_site, hash_="#settings/record")
+    version = page.locator("#app-version")
+    assert version.is_visible() and version.inner_text() == f"v{__version__}"
+    vbox, dbox = version.bounding_box(), page.locator("#disk").bounding_box()
+    assert vbox["x"] + vbox["width"] <= dbox["x"]  # 여유 공간 표시의 왼쪽
+    page.click("#stab-about")
+    assert visible_part(page) == "about" and hash_of(page) == "#settings/about"
+    until(page, "document.querySelectorAll('#about-list dt').length > 0")
+    rows = dict(zip(page.locator("#about-list dt").all_inner_texts(), page.locator("#about-list dd").all_inner_texts()))
+    assert rows["Python"] and rows["SQLite"] and rows["FFmpeg"] and rows["fastapi"]
+    assert __version__ in rows.values()
+    assert [t for t in page.locator("#about-list h3").all_inner_texts()][:3] == ["프로그램", "실행 환경", "영상 도구"]
+    assert "켜진 확장" in page.locator("#about-list h3").all_inner_texts()  # 시험 서버는 다운로드 확장을 켠다
+    assert page.is_visible("#export-form")  # 로그 내려받기는 정보 탭으로 옮겼다
+    page.click("#stab-general")
+    page.click("#stab-about")
+    page.click(".tab[data-view=channels]")
+    assert page.dialogs == [] and page.errors == []
+
+
+def test_about_tab_narrow_screen(browser_site):
+    page = open_page(browser_site, width=390, hash_="#settings/about")
+    until(page, "document.querySelectorAll('#about-list dt').length > 0")
+    assert page.is_visible("#app-version")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.errors == []

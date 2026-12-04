@@ -18,6 +18,9 @@ WORKER_FFMPEG = "/opt/reencode/bin/ffmpeg"  # 명령 미리 보기에 쓰는 작
 
 STATIC = Path(__file__).resolve().parent / "static"
 
+# 설정 > 정보에 보이는 작업기 상태
+WORKER_STATE_TEXT = {"ok": "연결됨", "stale": "소식이 끊김", "absent": "소식 없음", "unconfigured": "설정 없음"}
+
 class Reencode(Extension):
     name = "reencode"
     title = "후처리"
@@ -93,6 +96,11 @@ class Reencode(Extension):
 
     def file_annotations(self, ctx, root_path, dir_rel, entries):  # 파일 탭 목록에 붙일 것
         return self.manager.annotate(root_path, dir_rel, entries)
+
+    def about(self, ctx):  # 설정 > 정보: 작업기 연결 상태
+        # 작업기 FFmpeg 판은 작업기가 알리지 않는다(능력 표의 ffmpeg는 실행 파일 경로라 정보 탭에 내지 않는다)
+        state = self.manager.worker_status().get("state")
+        return [("작업기", WORKER_STATE_TEXT.get(state, str(state)))]
 
     def routes(self, ctx):
         r = APIRouter()

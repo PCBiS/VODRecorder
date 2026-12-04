@@ -148,6 +148,115 @@ function bytes(n) {
   return `${v.toFixed(i ? 1 : 0)} ${units[i]}`;
 }
 
+// ---- 줄 메뉴 ----
+// 표의 줄을 오른쪽 클릭(휴대폰은 길게 누르기)해 여는 메뉴. 파일 탭과 다운로드 탭이 화면마다 하나씩 만든다.
+//   const menu = createRowMenu("fm-menu");
+//   menu.bindRow(tr, (x, y) => …)  // 오른쪽 클릭·길게 누르기. 단추·링크·입력 칸 위에서는 열지 않는다
+//   menu.open(x, y, { title, items: [{ id, label, icon, sub, danger, disabled: "까닭"|false, run, group }], anchor: tr })
+//   menu.close() / menu.isOpen() / menu.pressedRecently(): 길게 눌러 연 직후(그 뒤 따라오는 click·contextmenu를 무시한다)
+const rowMenuPhone = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 640px)") : { matches: false };
+
+function createRowMenu(id) {
+  const node = el("div", { id, class: "fm-menu", role: "menu", hidden: true });
+  let back = null;
+  let anchor = null;
+  let pressedAt = 0;
+  let shownAt = 0; // 연 직후 늦게 도착한 스크롤 사건(관성 스크롤·줄을 화면에 맞춘 스크롤)으로 닫지 않게
+  let ready = false;
+
+  function close() {
+    if (node.hidden) return;
+    node.hidden = true;
+    if (back) back.hidden = true;
+    if (anchor) anchor.classList.remove("ctx");
+    anchor = null;
+  }
+
+  function setup() {
+    if (ready) return;
+    ready = true;
+    back = el("div", { class: "fm-sheetbg", hidden: true, onclick: close });
+    document.body.append(back, node);
+    document.addEventListener("mousedown", (ev) => { if (!node.hidden && !node.contains(ev.target)) close(); }, true);
+    document.addEventListener("keydown", (ev) => {
+      if (node.hidden) return;
+      if (ev.key === "Escape") { close(); return; }
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const list = [...node.querySelectorAll("button:not(:disabled)")];
+        const i = list.indexOf(document.activeElement);
+        const next = list[(i + (ev.key === "ArrowDown" ? 1 : list.length - 1)) % list.length];
+        if (next) next.focus();
+      }
+    });
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", (ev) => {
+      if (rowMenuPhone.matches || Date.now() - shownAt < 500 || (ev.target instanceof Element && ev.target.closest("dialog, .fm-menu"))) return;
+      close();
+    }, true);
+  }
+
+  function open(x, y, { title, items, anchor: tr }) {
+    setup();
+    close();
+    if (!items || !items.length) return;
+    const kids = title ? [el("div", { class: "hd", text: title })] : [];
+    let group = null;
+    for (const a of items) {
+      if (group !== null && (a.group ?? 1) !== group) kids.push(el("hr"));
+      group = a.group ?? 1;
+      const off = a.disabled ? String(a.disabled) : "";
+      const sub = off || a.sub || "";
+      const b = el("button", { type: "button", role: "menuitem", class: a.danger ? "danger" : "", dataset: { action: a.id || "" } },
+        el("span", { class: "ic", "aria-hidden": "true", text: a.icon || "" }), el("span", { text: a.label }), sub ? el("span", { class: "sub", text: sub }) : null);
+      b.disabled = Boolean(off);
+      b.addEventListener("click", () => { close(); a.run(); });
+      kids.push(b);
+    }
+    node.replaceChildren(...kids);
+    const phone = rowMenuPhone.matches;
+    node.classList.toggle("sheet", phone);
+    back.hidden = !phone;
+    node.hidden = false;
+    shownAt = Date.now();
+    anchor = tr || null;
+    if (anchor) anchor.classList.add("ctx");
+    if (!phone) {
+      const w = node.offsetWidth, h = node.offsetHeight;
+      node.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
+      node.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
+    } else { node.style.left = ""; node.style.top = ""; }
+    const first = node.querySelector("button:not(:disabled)");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function bindRow(tr, onOpen) {
+    tr.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      if (Date.now() - pressedAt < 700) return; // 길게 누르기로 이미 열었다(안드로이드는 contextmenu도 낸다)
+      onOpen(ev.clientX, ev.clientY);
+    });
+    // 휴대폰: 길게 누르면 메뉴(iOS는 contextmenu를 내지 않는다)
+    let press = null;
+    tr.addEventListener("touchstart", (ev) => {
+      if (ev.touches.length !== 1 || ev.target.closest("button, a, input, select, textarea")) return;
+      const t = ev.touches[0];
+      const x = t.clientX, y = t.clientY;
+      press = setTimeout(() => {
+        press = null;
+        onOpen(x, y);
+        pressedAt = Date.now();
+      }, 550);
+    }, { passive: true });
+    const stop = () => { if (press) { clearTimeout(press); press = null; } };
+    tr.addEventListener("touchmove", stop, { passive: true });
+    tr.addEventListener("touchend", stop);
+    tr.addEventListener("touchcancel", stop);
+  }
+
+  return { open, close, bindRow, isOpen: () => !node.hidden, pressedRecently: () => Date.now() - pressedAt < 700, node };
+}
+
 // ---- 화면 등록 ----
 // 화면별 파일(views/*.js, 켜진 확장의 파일)이 불러와질 때 자기 화면을 등록한다. 뼈대는 이 표로만 화면을 안다.
 //   registerView(이름, { load, tick, bind, leave, enter, hash, fromHash, ownsDisk, viewOnly })
@@ -289,6 +398,7 @@ async function boot() {
   const session = await api("GET", "/api/session");
   csrf = session.csrf;
   $("who").textContent = session.username;
+  if (session.version) { $("app-version").textContent = `v${session.version}`; $("app-version").hidden = false; } //
   const info = await api("GET", "/api/platforms");
   platforms = Array.isArray(info.platforms) ? info.platforms : [];
   defaultPlatform = info.default || (platforms[0] && platforms[0].id) || null;

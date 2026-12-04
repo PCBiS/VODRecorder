@@ -251,6 +251,7 @@ function videoDate(v) {
 }
 
 function renderVideos() {
+  vlMenu.close(); // 줄을 다시 만들면 메뉴가 가리키던 줄이 사라진다
   const query = searching();
   const rows = [];
   let month = null;
@@ -283,7 +284,7 @@ function videoRow(v) {
   const thumb = v.thumbnail ? el("img", { class: "vl-thumb", src: v.thumbnail, alt: "", loading: "lazy", referrerpolicy: "no-referrer" })
     : el("div", { class: "vl-thumb-empty", text: v.adult ? "성인" : "" });
   const state = VL_STATES[v.state];
-  return el("tr", { dataset: { video: v.video_no } },
+  const tr = el("tr", { dataset: { video: v.video_no } },
     el("td", { class: "check-col" }, pick),
     el("td", {}, el("div", { class: "vl-video" }, thumb, el("div", {}, el("div", { text: v.title || `영상 ${v.video_no}` }),
       v.adult ? el("span", { class: "badge bad", text: "성인" }) : null))),
@@ -292,6 +293,33 @@ function videoRow(v) {
     el("td", { text: v.video_type === "replay" ? "다시보기" : "일반 업로드" }),
     el("td", {}, state ? el("span", { class: `badge ${state[1]}`, text: state[0] }) : null),
     el("td", {}, el("button", { class: "btn small", type: "button", text: "옵션", onclick: () => videoOptions(v) })));
+  vlMenu.bindRow(tr, (x, y) => openVideoMenu(v, tr, x, y));
+  return tr;
+}
+
+// 줄 메뉴(오른쪽 클릭, 휴대폰은 길게 누르기): 고르기·이 영상 받기·고른 영상 받기·화질 정해 받기.
+// 고른 줄(체크)은 바꾸지 않는다. 고른 줄은 달을 옮겨도 남고 최대 VL_MAX개라 메뉴를 열 때마다 고른 것을 다시 짜면 안 된다
+const vlMenu = createRowMenu("vl-menu");
+const VL_BUSY = { queued: "이미 대기열에 있습니다", running: "받는 중입니다" };
+
+function openVideoMenu(v, tr, x, y) {
+  const picked = vl.selected.has(vlPick(v));
+  const n = vl.selected.size;
+  const items = [
+    { id: "pick", icon: picked ? "☑" : "☐", label: picked ? "고르기 해제" : "고르기",
+      disabled: !picked && n >= VL_MAX ? `한 번에 ${VL_MAX}개까지 고를 수 있습니다` : false,
+      run: () => { toggleVideo(v, !picked); renderVideos(); } },
+    { id: "download", icon: "↓", label: "이 영상 받기", sub: "기본 화질", group: 2, disabled: VL_BUSY[v.state] || false,
+      run: () => {
+        if (v.adult) toast("연령 제한 영상입니다. 그 플랫폼의 쿠키가 없으면 받을 수 없습니다"); //
+        downloadVideos([vlItem(v)], `"${v.title || `영상 ${v.video_no}`}"을(를) 기본 화질로 받을까요?`, false);
+      } },
+  ];
+  if (n && !(n === 1 && picked)) {
+    items.push({ id: "download-selected", icon: "↓", label: `고른 ${n}개 받기`, sub: "기본 화질", group: 2, run: downloadSelected });
+  }
+  items.push({ id: "options", icon: "✎", label: "화질·구간 정해서 받기…", group: 2, run: () => videoOptions(v) });
+  vlMenu.open(x, y, { title: v.title || `영상 ${v.video_no}`, items, anchor: tr });
 }
 
 // 고른 줄은 채널을 옮겨도 남는다. 열쇠는 플랫폼과 영상 번호, 값은 받을 때 보낼 것
@@ -299,12 +327,16 @@ function vlPick(v) {
   return `${vl.platform}/${v.video_no}`;
 }
 
+function vlItem(v) {
+  return { video_no: v.video_no, title: v.title, platform: vl.platform, channel_id: vl.channel };
+}
+
 function toggleVideo(v, on) {
   const key = vlPick(v);
   if (on && !vl.selected.has(key) && vl.selected.size >= VL_MAX) { toast(`한 번에 ${VL_MAX}개까지 고를 수 있습니다`, true); return false; }
   // 연령 제한 영상은 쿠키가 없으면 받을 수 없다는 점을 고를 때 알린다
   if (on && v.adult && !vl.selected.has(key)) toast("연령 제한 영상입니다. 그 플랫폼의 쿠키가 없으면 받을 수 없습니다");
-  if (on) vl.selected.set(key, { video_no: v.video_no, title: v.title, platform: vl.platform, channel_id: vl.channel });
+  if (on) vl.selected.set(key, vlItem(v));
   else vl.selected.delete(key);
   return true;
 }
@@ -320,10 +352,15 @@ function videoOptions(v) {
 async function downloadSelected() {
   const items = [...vl.selected.values()];
   if (!items.length) { toast("받을 영상을 고르십시오", true); return; }
-  if (!confirm(`고른 ${items.length}개를 기본 화질로 받을까요?`)) return;
+  await downloadVideos(items, `고른 ${items.length}개를 기본 화질로 받을까요?`, true);
+}
+
+// clearPicked: 고른 것 전체를 받았으면 고른 표시를 비운다. 줄 메뉴에서 한 개만 받을 때는 고른 것을 그대로 둔다
+async function downloadVideos(items, question, clearPicked) {
+  if (!confirm(question)) return;
   const res = await withDuplicateConfirm((confirmed) => api("POST", "/api/replay/select",
     { items, ...(confirmed ? { confirm: true } : {}) }), (r) => `${r.queued}개를 대기열에 넣었습니다`);
-  if (res) { vl.selected.clear(); loadVideos(); loadJobs(); loadReplayState(); }
+  if (res) { if (clearPicked) vl.selected.clear(); loadVideos(); loadJobs(); loadReplayState(); }
 }
 
 // 새 영상 확인·전체 다시 수집·수집 취소

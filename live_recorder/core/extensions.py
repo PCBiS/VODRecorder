@@ -193,6 +193,11 @@ class Extension:
     def channel_info(self, ctx: ExtensionContext, channel: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
+    def about(self, ctx: ExtensionContext) -> list[tuple[str, str]]:
+        """설정 > 정보에 보일 줄: [(이름, 값)]. 비밀값·경로는 넣지 않는다.
+        스레드에서 불린다. 가볍게(외부 프로그램을 부르지 않게) 한다."""
+        return []
+
 
 # ---- 등록 ----
 # 제품에 들어 있는 확장(이름 → 모듈, 이 순서로 켠다). 중심부는 이 표로만 안다(이름으로 불러 쓰지 않는다)
@@ -556,6 +561,18 @@ class ExtensionHost:
             for e in entries:
                 if e["path"] in notes:
                     e.setdefault("ext", {})[ext.name] = notes[e["path"]]
+
+    def about(self) -> list[dict[str, Any]]:
+        """켜진 확장마다 이름·판과 확장이 밝힌 줄. 한 확장의 오류가 정보 탭을 막지 않는다."""
+        out: list[dict[str, Any]] = []
+        for ext in self.active:
+            try:
+                rows = [{"label": str(k)[:60], "value": str(v)[:200]} for k, v in (ext.about(self.ctx(ext)) or [])]
+            except Exception:  # noqa: BLE001
+                log.exception("확장 정보 조회 오류", extra={"event": "extension_failed", "extension": ext.name})
+                rows = []
+            out.append({"name": ext.name, "title": ext.title or ext.name, "version": ext.version, "rows": rows})
+        return out
 
     def channel_info(self, channel: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}

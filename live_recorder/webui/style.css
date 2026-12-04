@@ -222,6 +222,7 @@ input[type=checkbox] { width: auto; }
 /* ---- 상단 ---- */
 .disk { font-variant-numeric: tabular-nums; white-space: nowrap; padding: .15rem .55rem; border-radius: 999px; background: var(--idle-bg); }
 .disk.low { background: var(--rec-bg); color: var(--danger); font-weight: 600; }
+.app-version { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); font-size: .85rem; } /* 위쪽의 프로그램 판 */
 .push-left { margin-right: auto; }
 
 /* ---- 채널 카드 격자 ---- */
@@ -343,6 +344,11 @@ input[type=checkbox] { width: auto; }
 .vl-thumb { width: 96px; height: 54px; object-fit: cover; border-radius: 6px; background: var(--thumb-bg); display: block; }
 .vl-thumb-empty { width: 96px; height: 54px; border-radius: 6px; background: var(--thumb-bg); color: var(--thumb-ink); display: flex; align-items: center; justify-content: center; font-size: .8rem; }
 .vl-video { display: flex; gap: .6rem; align-items: center; }
+/* 줄 메뉴: 길게 누를 때 브라우저의 글자 선택·이미지 저장 창 대신 메뉴가 뜨게 한다(제목 글자는 고를 수 있다). 메뉴를 연 줄은 테두리로 보인다 */
+.vl-table tbody tr { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.vl-table .vl-video > div { -webkit-user-select: text; user-select: text; }
+.vl-table img { -webkit-user-drag: none; }
+.vl-table tbody tr.ctx td { box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
 .month-row td { background: var(--idle-bg); color: var(--muted); font-weight: 600; font-size: .85rem; }
 /* 수집 상태와 년·월 단추. */
 .collect-row { margin-top: .6rem; }
@@ -814,3 +820,10 @@ label.check input, .switch input { flex: 0 0 auto; } /* 글이 길어 줄이 넘
   .fm-more-col { width: 2rem; }
   .fm-more { padding: .2rem .3rem; }
 }
+
+/* 설정 > 정보: 이름과 판을 두 칸으로 */
+.about-group h3:first-child { margin-top: 0; }
+.about-rows { display: grid; grid-template-columns: minmax(7rem, max-content) minmax(0, 1fr); gap: .35rem 1rem; margin: 0 0 1rem; }
+.about-rows dt { color: var(--muted); }
+.about-rows dd { margin: 0; font-family: var(--font-mono); font-size: .9rem; overflow-wrap: anywhere; }
+.about-error { color: var(--danger); }

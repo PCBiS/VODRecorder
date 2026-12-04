@@ -1,5 +1,5 @@
 "use strict";
-// 설정 화면. 하위 탭, 파일 이름 토큰, 시간대 규칙, 로그 내려받기, 확장 켜고 끄기. 뼈대(app.js)의 공통 함수를 쓰고 registerView로 자기 화면을 등록한다.
+// 설정 화면. 하위 탭, 파일 이름 토큰, 시간대 규칙, 정보·로그 내려받기, 확장 켜고 끄기. 뼈대(app.js)의 공통 함수를 쓰고 registerView로 자기 화면을 등록한다.
 
 let settingsLoaded = null;
 
@@ -7,6 +7,7 @@ let settingsLoaded = null;
 // ---- 설정 (하위 탭. 탭마다 그 탭의 설정 키만 저장한다) ----
 // 하위 탭은 화면에 있는 것(중심부 넷과 켜진 확장이 넣은 것)을 순서대로 쓴다. 시작할 때 채운다
 const SETTINGS_PARTS = [];
+// 저장할 설정이 없는 탭(정보)은 여기에 없다. 그런 탭은 저장하지 않은 변경이 생기지 않는다
 const PART_FORMS = { record: "settings-form", notify: "settings-notify-form",
   account: "settings-account-form", general: "settings-general-form" };
 // 확장이 넣은 하위 탭(예: downloads의 "다시보기"): { form, values(f), fill(f, s), load(), bind() }
@@ -66,6 +67,7 @@ function partValues(part) {
 }
 
 function fillPart(part, s) {
+  if (!PART_FORMS[part]) return;
   partBase[part] = s;
   const f = $(PART_FORMS[part]);
   if (SETTINGS_EXT_PARTS[part]) {
@@ -189,7 +191,7 @@ function collectSettings(part) {
 const PART_SECRET_FORMS = { notify: "telegram-form", account: "password-form" };
 
 function partDirty(part) {
-  if (!settingsLoaded) return false;
+  if (!settingsLoaded || !PART_FORMS[part]) return false;
   if (Object.keys(collectSettings(part)).length) return true;
   const secret = PART_SECRET_FORMS[part];
   return Boolean(secret && [...$(secret).querySelectorAll("input")].some((i) => (i.type === "checkbox" ? i.checked !== i.defaultChecked : i.value)));
@@ -226,6 +228,7 @@ function selectSettingsPart(part, opts) {
     tab.setAttribute("tabindex", name === part ? "0" : "-1");
     $(`spanel-${name}`).hidden = name !== part;
   }
+  if (part === "about") loadAbout();
   if (currentView === "settings") history.replaceState(null, "", location.pathname + settingsHash());
   if (focus) $(`stab-${part}`).focus();
   return true;
@@ -250,6 +253,7 @@ function bindSettingsTabs() {
     selectSettingsPart(SETTINGS_PARTS[(next + SETTINGS_PARTS.length) % SETTINGS_PARTS.length], { focus: true });
   });
   for (const part of SETTINGS_PARTS) {
+    if (!PART_FORMS[part]) continue;
     $(PART_FORMS[part]).addEventListener("submit", async (event) => {
       event.preventDefault();
       const changes = collectSettings(part);
@@ -323,6 +327,35 @@ function copyApiKey() {
   let ok = false;
   try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
   if (ok) toast("복사했습니다"); else toast("값을 골라 두었습니다. 직접 복사해 주십시오", true);
+}
+
+// ---- 정보 ----
+// 이 서버를 돌리는 주요 요소의 판. 탭을 열 때마다 다시 읽는다(외부 도구는 돌고 있는 동안 갱신될 수 있다)
+let aboutLoading = null;
+
+function aboutGroup(title, rows) {
+  return el("section", { class: "about-group" }, el("h3", { text: title }),
+    el("dl", { class: "about-rows" }, ...rows.flatMap((r) => [el("dt", { text: r.label }), el("dd", { text: r.value })])));
+}
+
+function loadAbout() {
+  if (aboutLoading) return aboutLoading;
+  aboutLoading = (async () => {
+    try {
+      const info = await api("GET", "/api/about");
+      const groups = info.groups.map((g) => aboutGroup(g.title, g.rows));
+      // 켜진 확장: 이름·판과 확장이 밝힌 줄
+      const extRows = (info.extensions || []).flatMap((x) => [{ label: x.title, value: `판 ${x.version}` },
+        ...x.rows.map((r) => ({ label: `${x.title} · ${r.label}`, value: r.value }))]);
+      if (extRows.length) groups.push(aboutGroup("켜진 확장", extRows));
+      $("about-list").replaceChildren(...groups);
+    } catch (e) {
+      $("about-list").replaceChildren(el("p", { class: "about-error", text: `판 정보를 읽지 못했습니다: ${e.message}` }));
+    } finally {
+      aboutLoading = null;
+    }
+  })();
+  return aboutLoading;
 }
 
 // ---- 로그 내려받기 ----

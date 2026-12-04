@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import StrictStr
 
-from ... import notify
+from ... import about as about_info, notify
 from ...platforms import registry
 from ...core import extensions, naming, secretstore
 from ...core.config import ConfigError, Settings
@@ -209,6 +209,14 @@ def build(ctx: "WebContext") -> APIRouter:
             if name in platform.tool_names and engine.platform_on(platform.id):  # 꺼진 플랫폼의 도구는 없다
                 return platform
         raise HTTPException(404, "모르는 도구입니다")
+
+    # ---- 정보. 주요 요소의 판. FFmpeg·외부 도구를 실행하므로 스레드에서 읽는다 ----
+    @r.get("/api/about")
+    async def about():
+        enabled = await ctx.db(engine.store.enabled_platforms)
+        data = await asyncio.to_thread(about_info.collect, cfg, enabled)
+        data["extensions"] = await asyncio.to_thread(ctx.extensions.about)
+        return data
 
     @r.get("/api/tools")
     async def tools():

@@ -108,6 +108,15 @@ def test_listed_and_usable_with_worker_settings(tmp_path, server, tools, fresh_p
         assert r.status_code == 400  # 작업기가 MKV를 알리지 않았다
         for sub in ("requests", "state", "control", "worker", "cancel"):
             assert (q / sub).is_dir()
+        # 설정 > 정보: 작업기 연결 상태(아직 작업기가 없다)
+        about = {x["name"]: x["rows"] for x in site.client.get("/api/about").json()["extensions"]}
+        assert about["reencode"] == [{"label": "작업기", "value": "소식 없음"}]
+        # 작업기가 능력 표를 보낸 뒤에도 그 안의 경로(ffmpeg 실행 파일)는 정보 탭에 나오지 않는다
+        ext = next(x for x in site.app.state.extensions.active if x.name == "reencode")
+        ext.manager.caps = {"ffmpeg": "/opt/reencode/bin/ffmpeg", "rows": [], "devices": [], "cpu_count": 4, "checked_at": 1.0}
+        r = site.client.get("/api/about")
+        assert {x["name"]: x["rows"] for x in r.json()["extensions"]}["reencode"] == [{"label": "작업기", "value": "소식 없음"}]
+        assert "/opt/reencode" not in r.text
 
 
 def _encoder_ffmpeg() -> tuple[str, str] | None:

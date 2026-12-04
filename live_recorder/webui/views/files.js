@@ -12,8 +12,6 @@ let fmRoot = null;
 let fmPath = "";
 let fmEntries = [];
 let fmAnchor = null; // Shift로 범위를 고를 때의 시작
-let fmMenuAt = 0;
-let fmMenuOpenedAt = 0; // 연 직후 늦게 도착한 스크롤 사건(관성 스크롤·행을 화면에 맞춘 스크롤)으로 닫지 않게
 const fmSel = new Set(); // 고른 항목의 path
 const fmRows = new Map(); // path → { tr, entry, cells, extra }
 const FM_ACTIONS = [];
@@ -24,7 +22,8 @@ const FM_VIEW = [];
 const FM_DELETE_NOTES = [];
 const FM_LOCKED = "녹화·마무리·다운로드 등으로 쓰는 중인 파일이나 그 파일이 든 폴더입니다";
 // 좁은 화면(휴대폰)인지. matchMedia가 없는 환경(화면 시작 시험)에서는 넓은 화면으로 본다
-const fmPhone = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 640px)") : { matches: false };
+const fmPhone = rowMenuPhone; // 줄 메뉴와 같은 기준(app.js)
+const fmMenu = createRowMenu("fm-menu");
 
 function fileBody(op, values) {
   const body = {};
@@ -128,7 +127,7 @@ function fmRow(e) {
     el("td", { class: "num fm-wide", text: formatWhen(e.mtime * 1000) }),
     el("td", { class: "fm-more-col" }, more));
   tr.addEventListener("click", (ev) => {
-    if (ev.target.closest("button, a, input") || Date.now() - fmMenuAt < 700) return;
+    if (ev.target.closest("button, a, input") || fmMenu.pressedRecently()) return;
     if (ev.shiftKey && fmAnchor) {
       const a = fmEntries.findIndex((x) => x.path === fmAnchor);
       const b = fmEntries.findIndex((x) => x.path === e.path);
@@ -138,29 +137,11 @@ function fmRow(e) {
     fmPickOnly(e.path);
   });
   tr.addEventListener("dblclick", (ev) => { if (e.type === "dir" && !ev.target.closest("input")) fmGo(e.path); });
-  tr.addEventListener("contextmenu", (ev) => {
-    ev.preventDefault();
-    if (Date.now() - fmMenuAt < 700) return; // 길게 누르기로 이미 열었다(안드로이드는 contextmenu도 낸다)
+  // 오른쪽 클릭·길게 누르기(app.js의 줄 메뉴). 고르지 않은 줄이면 그 줄만 고른 뒤 연다
+  fmMenu.bindRow(tr, (x, y) => {
     if (!fmSel.has(e.path)) fmPickOnly(e.path);
-    openFileMenu(ev.clientX, ev.clientY, e.path);
+    openFileMenu(x, y, e.path);
   });
-  // 휴대폰: 길게 누르면 메뉴(iOS는 contextmenu를 내지 않는다)
-  let press = null;
-  tr.addEventListener("touchstart", (ev) => {
-    if (ev.touches.length !== 1 || ev.target.closest("button, a, input")) return;
-    const t = ev.touches[0];
-    const x = t.clientX, y = t.clientY;
-    press = setTimeout(() => {
-      press = null;
-      if (!fmSel.has(e.path)) fmPickOnly(e.path);
-      openFileMenu(x, y, e.path);
-      fmMenuAt = Date.now();
-    }, 550);
-  }, { passive: true });
-  const stop = () => { if (press) { clearTimeout(press); press = null; } };
-  tr.addEventListener("touchmove", stop, { passive: true });
-  tr.addEventListener("touchend", stop);
-  tr.addEventListener("touchcancel", stop);
   const row = { tr, entry: e, cells, extra, box };
   fmRows.set(e.path, row);
   fmDecorate(row);
@@ -220,55 +201,30 @@ function fmCoreActions() {
   ];
 }
 
-let fmMenu = null;
-let fmSheetBg = null;
-
 function openFileMenu(x, y, anchorPath) {
-  closeFileMenu();
+  fmMenu.close();
   const items = fmSelected();
   if (!items.length) return;
   const ctx = fmContext();
   const actions = [...FM_ACTIONS, ...fmCoreActions()]
     .filter((a) => !a.visible || fmTry(a.visible, items, ctx))
     .sort((a, b) => (a.group ?? 1) - (b.group ?? 1) || (a.order ?? 50) - (b.order ?? 50));
-  const kids = [el("div", { class: "hd", text: items.length === 1 ? items[0].name + (items[0].type === "dir" ? "/" : "") : `${items.length}개 고름` })];
-  let group = null;
-  for (const a of actions) {
-    if (group !== null && (a.group ?? 1) !== group) kids.push(el("hr"));
-    group = a.group ?? 1;
+  const rows = actions.map((a) => {
     let state = a.write && !fmWritable() ? "읽기 전용입니다" : a.enabled ? fmTry(a.enabled, items, ctx) : true;
     if (state == null) state = "쓸 수 없습니다";
     const on = state === true;
-    const label = typeof a.label === "function" ? fmTry(a.label, items, ctx) : a.label;
-    const sub = on ? (a.sub ? fmTry(a.sub, items, ctx) : "") : String(state);
-    const b = el("button", { type: "button", role: "menuitem", class: a.danger ? "danger" : "", dataset: { action: a.id } },
-      el("span", { class: "ic", "aria-hidden": "true", text: a.icon || "" }), el("span", { text: label }), sub ? el("span", { class: "sub", text: sub }) : null);
-    b.disabled = !on;
-    b.addEventListener("click", () => { closeFileMenu(); fmTry(a.run, items, ctx); });
-    kids.push(b);
-  }
-  fmMenu.replaceChildren(...kids);
-  const phone = fmPhone.matches;
-  fmMenu.classList.toggle("sheet", phone);
-  fmSheetBg.hidden = !phone;
-  fmMenu.hidden = false;
-  fmMenuOpenedAt = Date.now();
+    return { id: a.id, icon: a.icon, danger: a.danger, group: a.group ?? 1,
+      label: typeof a.label === "function" ? fmTry(a.label, items, ctx) : a.label,
+      sub: on && a.sub ? fmTry(a.sub, items, ctx) : "", disabled: on ? false : String(state),
+      run: () => fmTry(a.run, items, ctx) };
+  });
   const row = fmRows.get(anchorPath);
-  if (row) row.tr.classList.add("ctx");
-  if (!phone) {
-    const w = fmMenu.offsetWidth, h = fmMenu.offsetHeight;
-    fmMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
-    fmMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
-  } else { fmMenu.style.left = ""; fmMenu.style.top = ""; }
-  const first = fmMenu.querySelector("button:not(:disabled)");
-  if (first) first.focus({ preventScroll: true });
+  fmMenu.open(x, y, { title: items.length === 1 ? items[0].name + (items[0].type === "dir" ? "/" : "") : `${items.length}개 고름`,
+    items: rows, anchor: row ? row.tr : null });
 }
 
 function closeFileMenu() {
-  if (!fmMenu || fmMenu.hidden) return;
-  fmMenu.hidden = true;
-  fmSheetBg.hidden = true;
-  for (const t of document.querySelectorAll("#fm-body tr.ctx")) t.classList.remove("ctx");
+  fmMenu.close();
 }
 
 // ---- 창 ----
@@ -432,26 +388,6 @@ function fmMkdirDialog() {
 }
 
 function bindFiles() {
-  fmMenu = el("div", { id: "fm-menu", class: "fm-menu", role: "menu", hidden: true });
-  fmSheetBg = el("div", { class: "fm-sheetbg", hidden: true, onclick: closeFileMenu });
-  document.body.append(fmSheetBg, fmMenu);
-  document.addEventListener("mousedown", (ev) => { if (!fmMenu.hidden && !fmMenu.contains(ev.target)) closeFileMenu(); }, true);
-  document.addEventListener("keydown", (ev) => {
-    if (fmMenu.hidden) return;
-    if (ev.key === "Escape") { closeFileMenu(); return; }
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-      ev.preventDefault();
-      const list = [...fmMenu.querySelectorAll("button:not(:disabled)")];
-      const i = list.indexOf(document.activeElement);
-      const next = list[(i + (ev.key === "ArrowDown" ? 1 : list.length - 1)) % list.length];
-      if (next) next.focus();
-    }
-  });
-  window.addEventListener("resize", closeFileMenu);
-  window.addEventListener("scroll", (ev) => {
-    if (fmPhone.matches || Date.now() - fmMenuOpenedAt < 500 || (ev.target instanceof Element && ev.target.closest("dialog, #fm-menu"))) return;
-    closeFileMenu();
-  }, true);
   $("fm-root").addEventListener("change", (e) => { fmRoot = e.target.value; fmPath = ""; fmSel.clear(); listFiles(); });
   $("fm-up").addEventListener("click", () => fmGo(fmPath.split("/").slice(0, -1).join("/")));
   $("fm-all").addEventListener("change", (e) => {

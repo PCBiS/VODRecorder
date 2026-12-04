@@ -88,6 +88,7 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/api/cookies/check", KEY_NONE),
     ("GET", "/api/logs", KEY_NONE),
     ("POST", "/api/logs/export", KEY_NONE),
+    ("GET", "/api/about", KEY_NONE),  # 설정 > 정보(사람이 화면에서만)
     ("PUT", "/api/platforms/{platform_id}/gate", KEY_NONE),
     ("POST", "/api/platforms/{platform_id}/enable", KEY_NONE),
     ("POST", "/api/platforms/{platform_id}/disable", KEY_NONE),

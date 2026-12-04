@@ -236,7 +236,10 @@ function reWorkerText(w) {
     else if (w.stop === "requested") facts.push("정지 요청을 보냄(작업기 확인 기다림)");
     else if (w.stop === "resuming") facts.push("다시 시작 중");
     else if (w.paused) facts.push(`멈춤: ${w.pause_reason}`);
-    else if (w.running) facts.push("처리 중"); else facts.push("쉬는 중");
+    else if (w.running) facts.push("처리 중");
+    // 처음 뜰 때·다시 찾을 때의 시험 인코딩. 첫 시험이 끝나기 전에는 녹화기에 인코더 목록이 없어 작업을 넣을 수 없다(쉬는 중으로 보이지 않게)
+    else if (w.discovering) facts.push("인코더 시험 중");
+    else facts.push("쉬는 중");
     if (w.cpu_weight) facts.push(`CPU 가중치 ${w.cpu_weight}`);
   } else if (w.stop === "requested") facts.push("정지 요청이 남아 있음");
   return facts.join(" · ");

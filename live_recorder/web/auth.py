@@ -22,7 +22,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, StringConstraints
 
-from .. import NAME_SLOT, PROGRAM_NAME
+from .. import NAME_SLOT, PROGRAM_NAME, __version__
 from ..core import secretstore
 
 if TYPE_CHECKING:
@@ -490,7 +490,8 @@ def build(ctx: "WebContext", render_index) -> APIRouter:
     @r.get("/api/session")
     async def session_info(request: Request):
         s = request.state.session
-        return {"username": s["username"], "csrf": s["csrf"]}
+        # 로그인한 화면만 판을 받는다(/status·/api/mode에는 넣지 않는다)
+        return {"username": s["username"], "csrf": s["csrf"], "version": __version__}
 
     @r.post("/api/logout")
     async def logout(request: Request):
