@@ -2,6 +2,7 @@
 #   mkdir -p data logs recordings && docker compose up -d
 #   docker compose logs vodrecorder   # 첫 설정 코드가 찍힙니다
 # 직접 빌드했다면 image 대신 `build: .`를 씁니다.
+# 후처리(재인코딩)를 쓰려면 작업기 컨테이너를 더합니다: docs/INSTALL.md의 "후처리(재인코딩) 작업기".
 # 컨테이너 안의 실행 사용자는 10001입니다. 볼륨 폴더를 그 사용자가 쓸 수 있게 해 주십시오
 # (예: sudo chown -R 10001:10001 data logs recordings).
 services:

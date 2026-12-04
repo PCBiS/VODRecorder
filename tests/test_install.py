@@ -43,6 +43,8 @@ def installed(tmp_path_factory):
     base = tmp_path_factory.mktemp("install")
     src = base / "src"
     shutil.copytree(PKG, src / "live_recorder", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # 후처리 확장이 쓰는 작업 폴더 규약·검사 모듈도 설치 꾸러미에 들어간다
+    shutil.copytree(ROOT / "reencode_worker", src / "reencode_worker", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy(ROOT / "pyproject.toml", src / "pyproject.toml")
     shutil.copy(ROOT / "LICENSE", src / "LICENSE")
     (src / "docs").mkdir()

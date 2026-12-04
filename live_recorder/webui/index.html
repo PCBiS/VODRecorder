@@ -91,7 +91,8 @@
 
   <section id="view-files" class="view" data-boot-hide hidden>
     <div class="section-head"><h1>파일</h1><span id="files-note" class="muted"></span></div>
-    <div class="panel">
+    <!-- lr-slot:files-top -->
+    <div class="panel" id="fm-panel">
       <div class="row">
         <label class="inline">허용 루트<select id="fm-root"></select></label>
         <span id="fm-usage" class="muted"></span>
@@ -100,14 +101,11 @@
       <div class="row fm-actions">
         <button class="btn small" id="fm-up">위로</button>
         <button class="btn small" id="fm-mkdir" data-write>새 폴더</button>
-        <button class="btn small" id="fm-rename" data-write>이름 변경</button>
-        <button class="btn small" id="fm-move" data-write>이동</button>
-        <button class="btn small danger" id="fm-delete" data-write>삭제</button>
-        <span id="fm-delete-mode" class="muted"></span>
+        <span id="fm-selinfo" class="muted"></span>
       </div>
     </div>
-    <div class="table-wrap"><table class="table">
-      <thead><tr><th class="check-col"><input type="checkbox" id="fm-all" aria-label="모두 선택"></th><th>이름</th><th>크기</th><th>수정</th><th></th></tr></thead>
+    <div class="table-wrap" id="fm-tablewrap"><table class="table fm-table">
+      <thead><tr id="fm-headrow"><th class="check-col"><input type="checkbox" id="fm-all" aria-label="모두 선택"></th><th>이름</th><th>크기</th><th class="fm-wide">수정</th><th class="fm-more-col" aria-label="메뉴"></th></tr></thead>
       <tbody id="fm-body"></tbody>
     </table></div>
   </section>

@@ -100,6 +100,8 @@ COPY --from=ffmpeg /src/COPYING.LGPLv2.1 /src/LICENSE.md /usr/share/licenses/ffm
 COPY LICENSE docs/THIRD-PARTY.md /usr/share/licenses/vodrecorder/
 COPY --from=deps /opt/venv /opt/venv
 COPY live_recorder /app/live_recorder
+# 후처리 확장이 쓰는 작업 폴더 규약·검사 모듈. 인코더는 넣지 않는다(작업기 이미지 Dockerfile.worker에만 있다)
+COPY reencode_worker /app/reencode_worker
 # 소스 파일의 원래 권한(예: 0600)이 따라와도 실행 사용자 10001이 읽을 수 있게 한다(0600 파일이면 기동하지 못한다).
 # 쓰기는 root만 남긴다. COPY --chmod는 폴더에도 같은 값을 주므로 쓰지 않는다
 RUN chmod -R u=rwX,go=rX /app \

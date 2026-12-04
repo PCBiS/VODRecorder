@@ -1,0 +1,76 @@
+# syntax=docker/dockerfile:1.7
+# 후처리 작업기 이미지. 녹화기와는 작업 폴더로만 주고받는다. 앱 코드(live_recorder)·비밀값·네트워크가 없다.
+#
+# 버전 고정(녹화기 Dockerfile과 같은 방식):
+#   - Python 이미지는 녹화기(Dockerfile)와 같은 태그·다이제스트다.
+#   - FFmpeg는 녹화기와 같은 9.0.3 공식 원본을 SHA-256으로 확인해 빌드한다. 인코더 라이브러리(x264·x265·SVT-AV1·libva·libvpl)는
+#     Debian 저장소의 서명된 묶음을 쓴다(빌드에는 -dev, 실행에는 그 라이브러리. 실행 묶음 목록은 빌드 결과의 ldd로 정한다).
+#   - x264·x265를 쓰므로 결과물은 GPL 2 이상이다. 고지는 /usr/share/licenses/ffmpeg/와 docs/THIRD-PARTY.md에 있다.
+ARG PYTHON_IMAGE=python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+ARG FFMPEG_VERSION=9.0.3
+ARG FFMPEG_SHA256=ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da
+
+# ---- FFmpeg(인코더 포함) ----
+FROM ${PYTHON_IMAGE} AS ffmpeg
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+ARG TARGETARCH
+# 인텔 Quick Sync(libvpl)는 amd64에만 있다
+RUN apt-get update \
+ && apt-get install --no-install-recommends -y build-essential nasm pkg-config xz-utils curl ca-certificates \
+      zlib1g-dev libx264-dev libx265-dev libsvtav1enc-dev libva-dev libdrm-dev libffmpeg-nvenc-dev \
+      $( [ "${TARGETARCH:-amd64}" = amd64 ] && echo libvpl-dev ) \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+ && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
+ && tar xJf ffmpeg.tar.xz --strip-components=1 \
+ && rm ffmpeg.tar.xz
+# 자동 탐지를 끄고 쓰는 외부 라이브러리만 켠다. 작업기는 네트워크가 없으므로 네트워크 프로토콜도 넣지 않는다(--disable-network).
+# 디코더·필터(ssim·scale·hwupload 등)·먹서는 FFmpeg 자체 구성요소 기본값을 둔다(작업기가 원본을 풀고 결과를 견준다).
+# NVENC는 헤더(nv-codec-headers)만 넣는다. 실제 드라이버는 실행할 때 호스트가 넘겨줄 때만 쓰인다
+RUN ./configure --prefix=/opt/reencode --disable-autodetect --disable-doc --disable-debug --disable-ffplay --disable-network \
+      --enable-gpl --enable-libx264 --enable-libx265 --enable-libsvtav1 \
+      --enable-vaapi --enable-libdrm --enable-ffnvcodec --enable-nvenc \
+      $( [ "${TARGETARCH:-amd64}" = amd64 ] && echo --enable-libvpl ) \
+      --enable-zlib --enable-pthreads \
+ && make -j"$(nproc)" \
+ && make install \
+ && strip /opt/reencode/bin/ffmpeg /opt/reencode/bin/ffprobe \
+ && /opt/reencode/bin/ffmpeg -hide_banner -version | head -1 \
+ && for e in libx264 libx265 libsvtav1 h264_vaapi hevc_vaapi h264_nvenc hevc_nvenc; do \
+      /opt/reencode/bin/ffmpeg -hide_banner -encoders | grep -q " $e " || { echo "인코더 없음: $e" >&2; exit 1; }; done \
+ && ldd /opt/reencode/bin/ffmpeg /opt/reencode/bin/ffprobe | awk '$3 ~ /^\// {print $3}' | xargs -r realpath | sort -u \
+      | xargs -r dpkg -S | cut -d: -f1 | sort -u > /opt/reencode/runtime-packages.txt \
+ && cat /opt/reencode/runtime-packages.txt \
+ && grep -q '^libx265' /opt/reencode/runtime-packages.txt && ! grep -q -- '-dev$' /opt/reencode/runtime-packages.txt
+
+# ---- 실행 이미지 ----
+FROM ${PYTHON_IMAGE}
+ARG TARGETARCH
+COPY --from=ffmpeg /opt/reencode/runtime-packages.txt /tmp/runtime-packages.txt
+# 위에서 ldd로 정한 라이브러리와 GPU 드라이버(실행 중에 libva·libvpl이 고른다)
+#   mesa-va-drivers AMD VAAPI · intel-media-va-driver 인텔 VAAPI · libmfx-gen1.2 인텔 Quick Sync(amd64만)
+RUN apt-get update \
+ && apt-get install --no-install-recommends -y $(cat /tmp/runtime-packages.txt) mesa-va-drivers \
+      $( [ "${TARGETARCH:-amd64}" = amd64 ] && echo intel-media-va-driver libmfx-gen1.2 ) \
+ && apt-get upgrade -y \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-packages.txt
+COPY --from=ffmpeg /opt/reencode/bin/ffmpeg /opt/reencode/bin/ffprobe /opt/reencode/bin/
+COPY --from=ffmpeg /src/COPYING.GPLv2 /src/LICENSE.md /usr/share/licenses/ffmpeg/
+COPY LICENSE docs/THIRD-PARTY.md /usr/share/licenses/vodrecorder/
+COPY reencode_worker /opt/reencode/lib/reencode_worker
+# 실행 사용자는 읽기만 한다. 작업기 이미지에는 녹화기 코드가 없어야 한다
+RUN chmod -R u=rwX,go=rX /opt/reencode /usr/share/licenses/ffmpeg /usr/share/licenses/vodrecorder \
+ && /opt/reencode/bin/ffmpeg -hide_banner -version | head -1 \
+ && PYTHONPATH=/opt/reencode/lib python -c "import reencode_worker.worker" \
+ && ! python -c "import live_recorder" 2>/dev/null
+ENV PYTHONPATH=/opt/reencode/lib \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp
+USER 10001:10001
+# 상태 검사(Podman의 기본 OCI 형식은 HEALTHCHECK를 버리므로 compose에도 적는다): python -m reencode_worker.health
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+  CMD ["python", "-m", "reencode_worker.health"]
+ENTRYPOINT ["python", "-m", "reencode_worker"]

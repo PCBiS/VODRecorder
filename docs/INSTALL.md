@@ -119,6 +119,61 @@ pipx uninstall vod-recorder          # 프로그램만 지웁니다. 자료·로
 
 서비스로 등록했다면 갱신한 뒤 `systemctl --user restart vod-recorder`(macOS는 bootout 뒤 bootstrap)로 다시 시작합니다. 유튜브용 yt-dlp는 설정 화면에서 더 새 판으로 바꿔 쓸 수 있고, 되돌리면 설치된 기본 판을 씁니다.
 
+## 후처리(재인코딩) 작업기 (선택)
+
+녹화가 끝난 파일을 HEVC 같은 다른 코덱으로 다시 인코딩하려면 작업기 컨테이너를 하나 더 띄웁니다. 작업기가 없으면 "후처리"는 설정·확장 목록에 나오지 않습니다. 인코딩은 CPU(또는 GPU)를 많이 쓰므로 녹화와 같은 서버에서 돌린다면 "녹화 중 동작"을 "멈춤"(기본)으로 두십시오.
+
+작업기 이미지는 저장소의 `Dockerfile.worker`로 만듭니다. 인코더가 든 FFmpeg를 소스에서 빌드하므로 처음 빌드는 오래 걸립니다. 작업기 이미지의 FFmpeg는 GPL 2 이상입니다([다른 소프트웨어 고지](THIRD-PARTY.md)).
+
+```sh
+docker build -t vodrecorder-reencode -f Dockerfile.worker .
+mkdir -p recordings/.reencode-staging reencode-queue
+```
+
+compose에 넣을 것(녹화기 서비스에 두 줄, 작업기 서비스 하나):
+
+```yaml
+services:
+  vodrecorder:
+    # ... 기존 설정에 더한다
+    environment:
+      REENCODE_WORKER_QUEUE: /queue          # 녹화기가 작업기에 일을 넘기는 폴더
+    volumes:
+      - ./reencode-queue:/queue
+
+  reencode:
+    image: vodrecorder-reencode
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none                       # 작업기는 네트워크가 필요 없습니다
+    cpu_shares: 128                          # 녹화기에 CPU를 먼저 내어 줍니다
+    volumes:
+      - ./recordings:/recordings:ro          # 원본은 읽기만
+      - ./recordings/.reencode-staging:/recordings/.reencode-staging   # 결과를 만드는 곳
+      - ./reencode-queue:/queue
+    # GPU를 쓸 때(인텔·AMD): 쓸 render 노드 하나만 넘깁니다
+    # devices: ["/dev/dri/renderD128"]
+    # group_add: ["<render 그룹 번호>"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "reencode_worker.health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    stop_grace_period: 30s
+```
+
+- 두 컨테이너가 같은 `recordings` 폴더와 `reencode-queue` 폴더를 씁니다. 녹화기는 결과를 같은 파일 시스템 안에서 옮기므로 `.reencode-staging`은 녹화 폴더 안에 두어야 합니다.
+- SELinux를 쓰는 rootless Podman에서는 두 컨테이너가 함께 쓰는 폴더에 `:z`(공유)를 붙입니다. `:Z`는 한 컨테이너만 쓰게 해서 다른 쪽이 읽지 못합니다.
+- 작업기는 뜰 때 쓸 수 있는 인코더와 장치를 짧은 시험 인코딩으로 찾습니다. 설정 > 후처리에서 결과를 볼 수 있습니다.
+- 직접 적은 FFmpeg 인자(고급)는 녹화기에 `REENCODE_ALLOW_CUSTOM: "1"`, 작업기에 `REENCODE_WORKER_ALLOW_CUSTOM: "1"`을 둘 다 넣어야 쓸 수 있습니다.
+
 ## 3. 윈도우
 
 윈도우는 직접 지원하지 않습니다. 실행하면 안내를 보이고 끝납니다. WSL(Windows Subsystem for Linux)에 리눅스를 설치해 그 안에서 위의 리눅스 방법을 따르거나, Docker Desktop으로 컨테이너 이미지를 쓰십시오.

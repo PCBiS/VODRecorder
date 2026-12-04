@@ -139,6 +139,11 @@ class Extension:
     settings: dict[str, SettingSpec] = {}
     log_fields: dict[str, str] = {}  # 로그 줄 필드 → 가리기 규칙(logmask.FIELDS와 같은 값)
 
+    def available(self, cfg) -> bool:
+        """이 서버에서 쓸 수 있는가. False면 확장 목록·켜기·화면에 나오지 않고 켜지지 않는다.
+        컨테이너가 도는 동안 바뀌지 않는 것(환경변수·마운트)만 본다."""
+        return True
+
     def routes(self, ctx: ExtensionContext):  # -> fastapi.APIRouter | None
         return None
 
@@ -180,6 +185,11 @@ class Extension:
     def lock_targets(self, ctx: ExtensionContext) -> list[Path]:
         return []
 
+    def file_annotations(self, ctx: ExtensionContext, root_path: str, dir_rel: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        """파일 탭 목록에 붙일 것: {항목 path: 값}. 값은 entry["ext"][확장 이름]에 들어간다.
+        파일 관리자 스레드에서 불린다. 가볍게(파일을 열어 읽지 않게) 한다."""
+        return {}
+
     def channel_info(self, ctx: ExtensionContext, channel: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
@@ -192,6 +202,7 @@ BUILTIN: dict[str, str] = {
     "clips": "live_recorder.ext.clips.extension",
     "youtube_video": "live_recorder.ext.youtube_video.extension",
     "cime_media": "live_recorder.ext.cime_media.extension",
+    "reencode": "live_recorder.ext.reencode.extension",
 }
 _known: dict[str, Extension] = {}
 
@@ -219,6 +230,19 @@ def known() -> list[Extension]:
 
 def find(name: str) -> Extension | None:
     return next((e for e in known() if e.name == name), None)
+
+
+def is_available(ext: Extension, cfg) -> bool:
+    try:
+        return bool(ext.available(cfg))
+    except Exception:  # noqa: BLE001 - 판단 오류면 쓸 수 없는 것으로 본다
+        log.exception("확장 사용 가능 판단 오류", extra={"event": "extension_failed", "extension": ext.name})
+        return False
+
+
+def usable(cfg) -> list[Extension]:
+    """이 서버에서 쓸 수 있는 확장(known 가운데 available). 확장 목록과 켜기에 쓴다."""
+    return [e for e in known() if is_available(e, cfg)]
 
 
 # ---- 켜고 끄기(설정 표) ----
@@ -397,6 +421,10 @@ class ExtensionHost:
         for ext in known():
             if ext.name not in wanted:
                 continue
+            if not is_available(ext, cfg):
+                log.info("이 서버에서 쓸 수 없는 확장이라 켜지 않았다: %s", ext.name,
+                         extra={"event": "extension_skipped", "extension": ext.name})
+                continue
             missing = [r for r in ext.requires if r not in wanted or find(r) is None]
             if missing:
                 log.warning("필요한 확장이 꺼져 있어 켜지 않았다: %s", ext.name,
@@ -517,6 +545,17 @@ class ExtensionHost:
             except Exception:  # noqa: BLE001
                 log.exception("확장 잠금 대상 조회 오류", extra={"event": "extension_failed", "extension": ext.name})
         return out
+
+    def file_annotations(self, root_path: str, dir_rel: str, entries: list[dict[str, Any]]) -> None:
+        for ext in self.active:
+            try:
+                notes = ext.file_annotations(self.ctx(ext), root_path, dir_rel, entries) or {}
+            except Exception:  # noqa: BLE001 - 한 확장의 오류로 목록을 못 보게 하지 않는다
+                log.exception("확장 파일 목록 덧붙임 오류", extra={"event": "extension_failed", "extension": ext.name})
+                continue
+            for e in entries:
+                if e["path"] in notes:
+                    e.setdefault("ext", {})[ext.name] = notes[e["path"]]
 
     def channel_info(self, channel: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}

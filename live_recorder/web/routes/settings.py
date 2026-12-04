@@ -145,14 +145,15 @@ def build(ctx: "WebContext") -> APIRouter:
     def extensions_payload() -> dict[str, Any]:
         enabled = extensions.enabled_names(engine.store)
         active = [e.name for e in ctx.extensions.active]
-        known = extensions.known()
+        known = extensions.usable(ctx.extensions.cfg)
+        hidden = {e.name for e in extensions.known()} - {e.name for e in known}  # 쓸 수 없어 숨긴 확장
         return {"extensions": [{"name": e.name, "title": e.title or e.name, "description": e.description, "version": e.version,
                                 "requires": list(e.requires),
                                 # 켜져 있어야 하는 플랫폼의 이름
                                 "requires_platforms": [getattr(registry.find(p), "name", p) for p in getattr(e, "requires_platforms", ())],
                                 "required_by": [x.name for x in known if e.name in x.requires],  # 끌 때 함께 꺼진다
                                 "enabled": e.name in enabled, "active": e.name in active} for e in known],
-                "restart_needed": sorted(enabled) != sorted(active), "note": RESTART_NOTE,
+                "restart_needed": sorted(n for n in enabled if n not in hidden) != sorted(active), "note": RESTART_NOTE,
                 "ui": ctx.extensions.ui_manifest()}
 
     @r.get("/api/extensions")
@@ -161,7 +162,14 @@ def build(ctx: "WebContext") -> APIRouter:
 
     @r.put("/api/extensions")
     async def extensions_put(body: ExtensionsBody):
+        usable_names = {e.name for e in extensions.usable(ctx.extensions.cfg)}
+        for name in body.enabled:
+            if extensions.find(name) is not None and name not in usable_names:
+                raise ConfigError(f"이 서버에서 쓸 수 없는 확장입니다: {name}")
         clean = extensions.validate_enabled(list(body.enabled))
+        # 쓸 수 없어 숨긴 확장의 저장된 켜짐은 그대로 둔다(설정을 되살리면 다시 켜진다)
+        stored = await ctx.db(extensions.enabled_names, engine.store)
+        clean += [n for n in stored if n not in clean and extensions.find(n) is not None and n not in usable_names]
         for name in clean:  # 켜져 있어야 하는 플랫폼이 꺼져 있으면 그 확장을 켤 수 없다
             ext = extensions.find(name)
             for pid in getattr(ext, "requires_platforms", ()) if ext else ():

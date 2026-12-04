@@ -1,0 +1,79 @@
+/* 후처리 확장. 녹화기 토큰만 쓴다 */
+.re-st { display: inline-block; padding: .1rem .55rem; border-radius: 999px; font-size: .8rem; font-weight: 600; white-space: nowrap; background: var(--idle-bg); color: var(--muted); }
+.re-st.ok, .re-st.done { background: var(--live-bg); color: var(--live); }
+.re-st.running, .re-st.verifying { background: var(--ok-bg); color: var(--accent); }
+.re-st.queued, .re-st.waiting, .re-st.paused { background: var(--warn-bg); color: var(--warn); }
+.re-st.failed { background: var(--err-bg); color: var(--danger); }
+.re-st.missing, .re-st.canceled { background: var(--idle-bg); color: var(--muted); }
+.re-st.mock { background: var(--idle-bg); color: var(--ink); }
+.re-st.result { background: var(--idle-bg); color: var(--ink); }
+.re-st.chk { margin: 0 .25rem .2rem 0; }
+.re-bar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; min-width: 6rem; margin-top: .35rem; }
+.re-bar > i, .re-rowbar > i { display: block; height: 100%; background: var(--bar); border-radius: 4px; }
+.re-rowbar { height: 5px; border-radius: 3px; background: var(--track); overflow: hidden; flex-basis: 100%; max-width: 18rem; }
+.re-scroll { overflow-x: auto; max-width: 100%; }
+.re-video { font-size: .84rem; color: var(--muted); white-space: nowrap; }
+.small { font-size: .86rem; }
+
+/* 파일 탭 위쪽 요약 */
+.re-files { margin-bottom: 1rem; }
+.re-files[hidden] { display: none; }
+.re-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; }
+.re-head h2 { margin: 0; font-size: 1rem; }
+.re-head .re-st { white-space: normal; }
+.re-head .grow { flex: 1; }
+.re-now { display: grid; grid-template-columns: minmax(0, 1fr) minmax(8rem, 16rem); gap: .3rem 1rem; align-items: center; margin-top: .8rem; }
+.re-now .re-bar { margin-top: 0; }
+.re-now-name { overflow-wrap: anywhere; font-size: .92rem; }
+.re-now-facts { grid-column: 1 / -1; font-size: .84rem; font-variant-numeric: tabular-nums; }
+.re-now-none { margin: .7rem 0 0; }
+.re-rec { margin: .6rem 0 0; color: var(--warn); }
+.re-list { margin-top: .8rem; border-top: 1px solid var(--line); padding-top: .6rem; }
+.re-list summary { cursor: pointer; font-size: .92rem; }
+.re-jobtable { margin-top: .5rem; }
+.re-jobtable td.file { min-width: 12rem; }
+.re-jobtable details.cmd summary { cursor: pointer; }
+.re-jobtable details.cmd code { display: block; white-space: pre-wrap; word-break: break-all; font-size: .85em; margin-top: 4px; }
+.re-list-foot { align-items: flex-start; justify-content: space-between; gap: .5rem 1rem; }
+.re-note { margin: .6rem 0 0; flex: 1 1 20rem; }
+
+/* 후처리 창 */
+.re-choice { border: 0; padding: 0; margin: .6rem 0; display: grid; gap: .2rem; }
+.re-choice label.check { flex-wrap: wrap; margin-bottom: .3rem; }
+.re-once { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; padding: .2rem 0 .2rem 1.6rem; }
+.re-once[hidden], .re-once-note[hidden] { display: none; }
+.re-once label { margin: 0; }
+.re-once-note { margin: 0 0 .3rem 1.6rem; }
+.re-args-short { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82rem; overflow-wrap: anywhere; }
+.re-keepwarn { margin: 0 0 .4rem; }
+.re-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem 1rem; margin: .8rem 0 1rem; padding: .8rem 1rem; background: var(--surface-2); border-radius: 12px; font-size: .88rem; }
+.re-facts dt { color: var(--muted); }
+.re-facts dd { margin: 0; overflow-wrap: anywhere; }
+.re-many summary { cursor: pointer; font-weight: 600; }
+
+/* 설정 > 후처리 */
+#spanel-postprocess .re-banner { border-left: 4px solid var(--warn); padding: 8px 12px; margin-bottom: 12px; }
+#spanel-postprocess .re-moved { margin: 0 0 1rem; }
+#spanel-postprocess .re-moved .linklike { border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; padding: 0; }
+#spanel-postprocess table.re { width: 100%; border-collapse: collapse; font-size: 0.92em; }
+#spanel-postprocess table.re th, #spanel-postprocess table.re td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+#spanel-postprocess .st { display: inline-block; padding: .1rem .55rem; border-radius: 999px; font-size: .8rem; font-weight: 600; white-space: nowrap; }
+#spanel-postprocess .st.ok { background: var(--live-bg); color: var(--live); }
+#spanel-postprocess .st.failed { background: var(--err-bg); color: var(--danger); }
+#spanel-postprocess .st.missing { background: var(--idle-bg); color: var(--muted); }
+#spanel-postprocess .st.mock { background: var(--idle-bg); color: var(--ink); }
+#spanel-postprocess .re-adv { margin: .8rem 0; padding-top: .8rem; border-top: 1px solid var(--line); }
+#spanel-postprocess .re-adv > summary { cursor: pointer; font-weight: 600; margin-bottom: .5rem; }
+#spanel-postprocess .re-wide { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+#spanel-postprocess .re-args { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+#spanel-postprocess .re-check { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; }
+#spanel-postprocess .re-risk summary { cursor: pointer; }
+#spanel-postprocess .re-risk ul { margin: 4px 0 0 18px; padding: 0; }
+
+@media (max-width: 640px) {
+  .re-now { grid-template-columns: minmax(0, 1fr); }
+  .re-once { grid-template-columns: minmax(0, 1fr); }
+  .re-extra .re-st, .fm-extra .re-st { white-space: normal; }
+}
+.re-settings label[hidden], #postprocess-root label[hidden] { display: none; }
+.re-name-note { overflow-wrap: anywhere; }

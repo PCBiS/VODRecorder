@@ -54,7 +54,10 @@ def test_markup_groups_and_roles():
     assert 'role="tablist"' in tablist
     tabs = re.findall(r'<button class="subtab" id="stab-([a-z]+)" type="button" role="tab" data-stab="\1" aria-controls="spanel-\1"'
                       r' aria-selected="false" tabindex="-1">([^<]+)</button>', tablist)
-    assert tabs == list(zip(PARTS, LABELS))
+    # 후처리 확장의 하위 탭(작업기 설정이 있을 때만 켜진다)은 다시보기 다음 자리에 들어간다. 칸 검사는 중심부 탭만 한다
+    expected = list(zip(PARTS, LABELS))
+    expected.insert(PARTS.index("replay") + 1, ("postprocess", "후처리"))
+    assert tabs == expected
     for part in PARTS:
         body = panel(html, part)
         assert f'role="tabpanel" aria-labelledby="stab-{part}"' in body and " hidden>" in body.split("\n")[0]

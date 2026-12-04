@@ -226,10 +226,12 @@ def test_disabled_fake_extension_leaves_no_trace(tmp_path, server, tools, fake_e
 
 def test_extensions_group_lists_the_builtin_extensions(site_plain):
     """설정 > 일반의 "확장" 묶음에 들어 있는 세 확장이 이름·설명·필요한 확장과 함께 나온다. 처음 설치는 모두 꺼짐."""
-    # 유튜브 영상(youtube_video)이 넷째로, 씨미 다시보기·클립(cime_media)이 다섯째로 더해졌다
-    assert list(extensions.BUILTIN) == ["downloads", "replay", "clips", "youtube_video", "cime_media"]
+    # 유튜브 영상(youtube_video)이 넷째로, 씨미 다시보기·클립(cime_media)이 다섯째로 더해졌다.
+    # 후처리(reencode)가 여섯째다. 작업기 설정이 없는 이 시험에서는 목록에 나오지 않는다
+    assert list(extensions.BUILTIN) == ["downloads", "replay", "clips", "youtube_video", "cime_media", "reencode"]
     info = site_plain.client.get("/api/extensions").json()
     rows = {x["name"]: x for x in info["extensions"]}
+    assert "reencode" not in rows
     assert [rows[n]["enabled"] for n in ("downloads", "replay", "clips", "youtube_video", "cime_media")] == [False] * 5
     assert rows["replay"]["requires"] == ["downloads"] and rows["clips"]["requires"] == ["downloads"]
     assert rows["youtube_video"]["requires"] == ["downloads"] and rows["cime_media"]["requires"] == ["downloads"]

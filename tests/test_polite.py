@@ -45,5 +45,7 @@ def test_questions_use_kkayo():
     asks = re.findall(r"confirm\(([^;]+)\)\) ", js)
     assert len(asks) >= 8
     for text in ("버리고 옮길까요?", "그래도 넣을까요?", "기본 화질로 받을까요?", "다시 수집할까요?", "채널을 지울까요?",
-                 "모두 취소할까요?", "저장한 쿠키를 지울까요?", "완전히 지울까요?", "그래도 켤까요?"):
+                 "모두 취소할까요?", "저장한 쿠키를 지울까요?", "그래도 켤까요?"):
         assert text in js, text
+    # 파일 삭제는 confirm 대신 확인 창(fmDialog)에서 지울 방식을 알리고 체크를 받는다
+    assert "다음 항목을 완전히 지웁니다. 휴지통을 거치지 않아 되돌릴 수 없습니다." in js

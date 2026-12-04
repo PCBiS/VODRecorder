@@ -22,6 +22,24 @@
 - **라이선스 전문**: 이미지 안의 `/usr/share/licenses/ffmpeg/`에 FFmpeg가 배포하는 `COPYING.LGPLv2.1`과 `LICENSE.md`가 들어 있습니다. VOD Recorder의 라이선스와 이 문서는 `/usr/share/licenses/vodrecorder/`에 있습니다.
 - **바꿔 쓰기**: 다른 FFmpeg를 쓰려면 이미지 안의 두 파일을 바꾸거나, 환경변수 `LIVE_RECORDER_FFMPEG`·`LIVE_RECORDER_FFPROBE`에 다른 경로를 적습니다.
 
+## 후처리 작업기 이미지 (GPL 2 이상)
+
+후처리(재인코딩)를 쓸 때만 함께 띄우는 작업기 이미지(`Dockerfile.worker`)에는 인코더가 든 FFmpeg가 따로 들어 있습니다. 녹화기 이미지에는 들어가지 않습니다.
+
+| 항목 | 값 |
+|---|---|
+| 판 | 9.0.3 (녹화기와 같은 공식 소스, 같은 SHA-256) |
+| 위치 | 작업기 이미지의 `/opt/reencode/bin/ffmpeg`, `/opt/reencode/bin/ffprobe` |
+| 고친 곳 | 없음. 공식 소스를 그대로 빌드합니다 |
+| 빌드 옵션 | `--disable-autodetect --disable-doc --disable-debug --disable-ffplay --disable-network --enable-gpl --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-vaapi --enable-libdrm --enable-ffnvcodec --enable-nvenc --enable-libvpl --enable-zlib --enable-pthreads` (`--enable-libvpl`은 amd64만) |
+| 외부 라이브러리 | x264(GPL 2 이상), x265(GPL 2 이상), SVT-AV1(BSD-3-Clause-Clear), libva·libdrm(MIT), libvpl(MIT), nv-codec-headers(MIT, 빌드 때 헤더만). 모두 Debian 13 저장소의 묶음입니다 |
+| GPU 드라이버 | Mesa VA-API 드라이버(MIT), Intel Media Driver(MIT·BSD-3-Clause), Intel oneVPL GPU 런타임(MIT, amd64만) |
+
+- x264·x265를 쓰므로 작업기 이미지의 FFmpeg는 **GPL 2 이상**입니다(`--enable-gpl`). 작업기 이미지를 다시 배포할 때는 GPL이 정한 대로 소스를 함께 내어 주어야 합니다.
+- **소스를 받는 방법**: FFmpeg 소스는 위 녹화기 절과 같은 묶음입니다. 외부 라이브러리와 드라이버의 소스는 Debian이 제공합니다(<https://sources.debian.org>, 작업기 이미지 안에서 `dpkg -l`로 판을 볼 수 있습니다).
+- **라이선스 전문**: 작업기 이미지 안의 `/usr/share/licenses/ffmpeg/`에 `COPYING.GPLv2`와 `LICENSE.md`가, `/usr/share/doc/<패키지>/copyright`에 각 라이브러리의 고지가 있습니다.
+- 작업기는 녹화기와 별도 프로그램(별도 컨테이너)이며 녹화기 코드와 섞이지 않습니다. VOD Recorder 자체의 라이선스(Unlicense)는 바뀌지 않습니다.
+
 ## 기반 이미지 (Debian, Python)
 
 이미지는 Docker 공식 이미지 `python:3.15.2-slim-trixie`를 바탕으로 합니다. 여기에는 Debian 13의 기본 패키지(GNU C 라이브러리, coreutils, bash, OpenSSL, zlib 등)와 CPython이 들어 있습니다. 이미지를 만들 때 `apt-get upgrade`로 그 시점까지 나온 Debian 보안 갱신을 받습니다.

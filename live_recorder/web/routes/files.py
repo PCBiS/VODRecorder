@@ -91,7 +91,13 @@ def build(ctx: "WebContext") -> APIRouter:
 
     @fm.get("/list")
     async def files_list(root: str, path: str = "", settings: Settings = Depends(require_files)):
-        return await ctx.db(file_manager.list_dir, root, path, settings.fm_show_hidden)
+        data = await ctx.db(file_manager.list_dir, root, path, settings.fm_show_hidden)
+        try:  # 켜진 확장이 항목에 덧붙인다. 루트의 실제 경로는 화면에 보내지 않는다
+            owner = await ctx.db(file_manager.get_root, data["root"])
+            await ctx.db(ctx.extensions.file_annotations, owner.path, data["path"], data["entries"])
+        except files.FileError:
+            pass
+        return data
 
     @fm.get("/download")
     async def files_download(root: str, path: str):
