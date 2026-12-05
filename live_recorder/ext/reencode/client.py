@@ -1,6 +1,7 @@
 """녹화기 쪽 후처리 대기열. 인코딩은 작업기 컨테이너가 하고, 녹화기는 작업 폴더로 요청·제어만 한다.
 
-녹화기가 하는 일: 설정, 작업 요청 쓰기, 취소·정지·다시 시작·다시 찾기 요청, 녹화 중 여부 알리기(busy.json, 순번이 심장박동),
+녹화기가 하는 일: 설정, 작업 요청 쓰기, 취소·정지·다시 시작·일시정지·이어서 하기·다시 찾기 요청,
+녹화 중 여부와 사용자 일시정지 알리기(busy.json, 순번이 심장박동),
 작업기가 쓴 상태 읽기, 결과를 다시 보고(자기 ffprobe) 원본 옆으로 옮기기, 원본 지우기.
 작업기가 쓴 파일은 믿지 않는다: 규약 모듈로 형·범위·토큰을 맞추고, 결과는 링크 수 1인 일반 파일만 받고, 덮어쓰지 않는다.
 """
@@ -103,6 +104,7 @@ class Client:
         self.queue, self.problem = queue, problem
         self.state_path, self.config_path, self.caps_path = data_dir / "jobs.json", data_dir / "config.json", data_dir / "caps.json"
         self.speeds_path = data_dir / "speeds.json"  # 끝난 작업의 속도(목록에서 빠져도 걸리는 시간 어림에 쓴다)
+        self.hold_path = data_dir / "hold.json"  # 사용자 일시정지(녹화기가 다시 떠도 유지한다)
         self.next_id_path = data_dir / "next_id.json"  # 목록에서 뺀 작업의 번호를 다시 쓰지 않게(jobs.json은 옛 판도 읽게 목록 그대로)
         self.config = dict(DEFAULT_CONFIG)
         try:
@@ -133,6 +135,10 @@ class Client:
         except (OSError, ValueError):
             self.speeds = []
         self._probe_sem: asyncio.Semaphore | None = None
+        try:
+            self.user_paused = json.loads(self.hold_path.read_text(encoding="utf-8")).get("paused") is True
+        except (OSError, ValueError, AttributeError):
+            self.user_paused = False
         self._load()
         # 녹화 중 판단(다운로드의 녹화 중 멈춤과 같은 기준): 세션 단위 사건 + 저장소의 열린·마무리 전 세션
         self.recording: set[tuple] = set()
@@ -242,10 +248,11 @@ class Client:
     # ---- 작업기 ----
     def worker_status(self) -> dict[str, Any]:
         if self.queue is None:
-            return {"state": "unconfigured", "detail": self.problem, "stop": "none"}
+            return {"state": "unconfigured", "detail": self.problem, "stop": "none", "user_paused": False}
         h = self.hello
         if h is None:
-            return {"state": "absent", "detail": "작업기 소식이 아직 없습니다", "stop": "requested" if self.stop_nonce else "none"}
+            return {"state": "absent", "detail": "작업기 소식이 아직 없습니다", "stop": "requested" if self.stop_nonce else "none",
+                    "user_paused": self.user_paused}
         age = self.hello_hb.age()
         stop = "none"
         if self.stop_nonce:
@@ -255,7 +262,7 @@ class Client:
         return {"state": "stale" if age > HELLO_STALE else "ok", "age": round(age, 1) if age != float("inf") else None, "stop": stop,
                 "paused": h["paused"], "pause_reason": h["pause_reason"], "running": h["running"], "custom_allowed": h["custom_allowed"],
                 "cpu_weight": h["cpu_weight"], "discovering": h["discovering"], "started_at": h["started_at"],
-                "rescan_pending": bool(self.rescan_nonce and h["rescan_ack"] != self.rescan_nonce),
+                "rescan_pending": bool(self.rescan_nonce and h["rescan_ack"] != self.rescan_nonce), "user_paused": self.user_paused,
                 "detail": "" if age <= HELLO_STALE else f"작업기가 {int(age)}초째 응답하지 않습니다"}
 
     def containers(self) -> list[str]:
@@ -284,6 +291,29 @@ class Client:
         self.stop_nonce = None
         self.log.info("후처리 작업기를 다시 시작했다")
         return self.worker_status()
+
+    def pause(self) -> dict:
+        """사용자 일시정지(작업기 전체): 돌던 작업의 FFmpeg를 멈추고(만들던 파일은 그대로) 새 작업도 시작하지 않는다.
+        busy.json으로 알린다(busy=true·mode=pause도 함께 적어 user_hold를 모르는 옛 작업기도 멈춘다)."""
+        if self.queue is None:
+            raise JobError("작업기 설정이 없습니다: " + self.problem)
+        self._set_hold(True)
+        self.log.info("후처리를 일시정지했다")
+        return self.worker_status()
+
+    def unpause(self) -> dict:
+        if self.queue is None:
+            raise JobError("작업기 설정이 없습니다: " + self.problem)
+        self._set_hold(False)
+        self.log.info("후처리를 이어서 하게 했다")
+        return self.worker_status()
+
+    def _set_hold(self, on: bool) -> None:
+        tmp = self.hold_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"paused": on, "at": time.time()}), encoding="utf-8")
+        os.replace(tmp, self.hold_path)
+        self.user_paused = on
+        self._write_busy()  # 다음 1초 돌기를 기다리지 않고 바로 알린다
 
     async def capabilities(self, refresh: bool = False) -> dict:
         if refresh and self.queue is not None:
@@ -506,11 +536,16 @@ class Client:
                 raise JobError(f"직접 적은 인자로 처리할 수 없습니다. {custom.DISABLED_TEXT}")
             if self.hello is not None and not self.hello["custom_allowed"]:
                 raise JobError(f"작업기에서 직접 적은 인자를 허용하지 않았습니다(환경변수 {custom.WORKER_ALLOW_ENV}=1)")
-            line = str(self.config.get("custom_args") or "")
+            once_args = None if auto else body.get("custom_args")  # 이번만 직접 적은 인자(저장한 인자는 바꾸지 않는다)
+            if once_args is not None and (not isinstance(once_args, str) or not once_args.strip() or len(once_args) > 4000):
+                raise JobError("이번만 적은 인자가 비었거나 너무 깁니다(4000자까지)")
+            line = once_args.strip() if once_args is not None else str(self.config.get("custom_args") or "")
             try:
                 tokens = custom.parse(line)
             except custom.ArgsError as e:
-                raise JobError(f"저장한 직접 인자가 틀립니다: {e}") from None
+                raise JobError(f"{'이번만 적은' if once_args is not None else '저장한'} 직접 인자가 틀립니다: {e}") from None
+            if once_args is not None:
+                self.log.info("후처리 작업을 이번만 적은 직접 인자로 넣었다: %s", line)
             extra = {"codec": "custom", "method": "custom", "device": None, "encoder": custom.video_encoder(tokens) or "?", "device_label": "",
                      "quality": None, "speed": "", "custom_args": line, "expected_codec": custom.expected_codec(tokens, info["codec"])}
             request = {"kind": "custom", "args": line}
@@ -637,8 +672,9 @@ class Client:
             return
         self.busy_seq += 1
         try:
-            write_json(self.queue / "control" / "busy.json", {"busy": self.busy(), "mode": self.config["while_recording"],
-                                                              "seq": self.busy_seq, "at": time.time()})
+            hold = self.user_paused
+            write_json(self.queue / "control" / "busy.json", {"busy": self.busy() or hold, "mode": "pause" if hold else self.config["while_recording"],
+                                                              "user_hold": hold, "seq": self.busy_seq, "at": time.time()})
         except OSError as e:
             self._once("busy", "busy.json 쓰기 실패: %s", e)
 

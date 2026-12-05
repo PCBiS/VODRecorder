@@ -43,3 +43,6 @@ def test_idle_only_after_encoder_test():
                              {**base, "discovering": True, "paused": True, "pause_reason": "녹화 중"}])
     assert "정지됨" in stopped and "인코더 시험 중" not in stopped
     assert "멈춤: 녹화 중" in paused
+    # 사용자 일시정지는 작업기가 적은 멈춤 까닭(옛 작업기는 "녹화 중")보다 먼저다
+    held, = texts([{**base, "running": "1-" + "a" * 32, "paused": True, "pause_reason": "녹화·마무리 중이라 멈춰 두었습니다", "user_paused": True}])
+    assert "일시정지됨" in held and "녹화" not in held

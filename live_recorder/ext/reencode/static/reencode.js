@@ -235,6 +235,7 @@ function reWorkerText(w) {
     if (w.stop === "stopped") facts.push("정지됨");
     else if (w.stop === "requested") facts.push("정지 요청을 보냄(작업기 확인 기다림)");
     else if (w.stop === "resuming") facts.push("다시 시작 중");
+    else if (w.user_paused) facts.push("일시정지됨");
     else if (w.paused) facts.push(`멈춤: ${w.pause_reason}`);
     else if (w.running) facts.push("처리 중");
     // 처음 뜰 때·다시 찾을 때의 시험 인코딩. 첫 시험이 끝나기 전에는 녹화기에 인코더 목록이 없어 작업을 넣을 수 없다(쉬는 중으로 보이지 않게)
@@ -256,16 +257,37 @@ function reRender() {
   root.replaceChildren(...[
     reCaps.worker && reCaps.worker.state === "unconfigured"
       ? el("div", { class: "panel re-banner" }, el("strong", { text: "작업기 설정이 없습니다" }), el("span", { text: ` — ${reCaps.worker.detail}. compose에 작업기 컨테이너와 작업 폴더를 넣어야 쓸 수 있습니다.` })) : null,
-    el("p", { class: "muted re-moved" }, "작업 목록과 지금 처리, 이미 있는 녹화본 처리는 ", go, "에 있습니다(파일을 오른쪽 클릭 → 후처리). 여기에는 설정만 둡니다."),
+    reNowLine(go),
+    el("p", { class: "muted re-moved" }, "작업 목록과 지금 처리, 이미 있는 녹화본 처리는 ", go.cloneNode(true), "에 있습니다(파일을 오른쪽 클릭 → 후처리). 여기에는 설정만 둡니다."),
     reConfigPanel()].filter(Boolean));
+  root.querySelectorAll(".re-moved .linklike").forEach((b) => b.addEventListener("click", () => show("files")));
+}
+
+// 설정 화면 위쪽 한 줄: 작업기가 지금 무엇을 하는지(일시정지·취소는 파일 탭에서)
+let reWorkerNow = null;
+function reNowLine(go) {
+  const w = reWorkerNow;
+  if (!w || w.state === "unconfigured") return null;
+  const c = w.current;
+  let text;
+  if (c) {
+    const st = RE_JOB[c.state] || c.state;
+    text = `지금 ${reName(c.source)} → ${reName(c.output)} (${c.codec === "custom" ? "직접 인자" : (c.codec || "?").toUpperCase()}, ${c.encoder || "?"}) · ${st} ${Math.round((c.progress || 0) * 100)}%`
+      + (c.eta != null && c.state === "running" ? ` · 남은 시간 ${reDur(c.eta)}` : "") + (w.waiting > 0 ? ` · 기다리는 작업 ${w.waiting}개` : "");
+  } else text = w.waiting > 0 ? `기다리는 작업 ${w.waiting}개` : "지금 처리하는 작업이 없습니다";
+  if (w.user_paused) text += " · 일시정지됨";
+  return el("div", { class: "panel re-nowline" }, el("span", { text: `${text}. ` }),
+    c || w.waiting > 0 ? el("span", { class: "muted" }, "일시정지·취소는 ", go, "에서 합니다.") : null);
 }
 
 async function reLoad() {
   const root = $("postprocess-root");
   if (!root) return;
   if (!reLoaded) root.replaceChildren(el("div", { class: "panel" }, el("p", { class: "muted", text: "불러오는 중입니다…" })));
-  const [caps, cfg] = await Promise.all([act(() => api("GET", "/api/reencode/caps")), act(() => api("GET", "/api/reencode/config"))]);
+  const [caps, cfg, now] = await Promise.all([act(() => api("GET", "/api/reencode/caps")), act(() => api("GET", "/api/reencode/config")),
+    api("GET", "/api/reencode/worker").catch(() => null)]);
   if (!caps || !cfg) return;
+  reWorkerNow = now;
   reCaps = caps; reConfig = cfg; reCfgCache = cfg;
   reLoaded = true;
   reRender();
@@ -281,6 +303,19 @@ registerSettingsPart("postprocess", { form: "postprocess-form", values: () => ({
   if (!panel) return;
   new MutationObserver(() => { if (!panel.hidden) reLoad(); }).observe(panel, { attributes: true, attributeFilter: ["hidden"] });
   if (!panel.hidden) reLoad();
+  setInterval(async () => {
+    if (panel.hidden || document.hidden || !reLoaded) return;
+    const now = await api("GET", "/api/reencode/worker").catch(() => null);
+    const root = $("postprocess-root");
+    if (!now || !root) return;
+    reWorkerNow = now;
+    const go = el("button", { class: "linklike", type: "button", text: "파일 탭" });
+    go.addEventListener("click", () => show("files"));
+    const line = reNowLine(go), old = root.querySelector(".re-nowline");
+    if (old && line) old.replaceWith(line);
+    else if (old) old.remove();
+    else if (line) root.prepend(line);
+  }, 3000);
 })();
 
 // ==== 파일 탭 ====
@@ -314,11 +349,19 @@ function reHow(c) {
   const q = ["vbr", "cbr"].includes(c.rate) ? `${(c.rate || "").toUpperCase()} ${c.bitrate}kbps` : `${(c.rate || "CRF").toUpperCase()} ${c.quality}`;
   return `${(c.codec || "").toUpperCase()} · ${c.method} · ${q} · ${{ fast: "빠르게", balanced: "균형", quality: "느리게" }[c.speed] || c.speed} · ${(c.container || "mp4").toUpperCase()}`;
 }
+function reUserPaused() { return Boolean(reJobsData && reJobsData.user_paused); }
+// 멈춘 까닭. 사용자 일시정지는 녹화기가 알고 있으므로 작업기가 적은 글(옛 작업기는 "녹화·마무리 중")보다 먼저다
+function rePauseText(j) {
+  if (j.state !== "paused") return "";
+  if (reUserPaused()) return "일시정지했습니다. '이어서 하기'를 누르면 멈춘 곳부터 합니다";
+  return j.detail || "녹화·마무리가 끝나면 이어서 합니다";
+}
 function reJobFacts(j) {
   const pct = Math.round((j.progress || 0) * 100);
   const facts = [];
-  if (j.state === "running" || j.state === "paused") facts.push(`${pct}%`, j.fps ? `${Math.round(j.fps)}fps` : "", j.speed_x ? `실시간의 ${j.speed_x}배` : "", j.eta != null ? `남은 시간 ${reDur(j.eta)}` : "");
-  if (j.state === "paused") facts.push("녹화·마무리가 끝나면 이어서 합니다");
+  if (j.state === "running") facts.push(`${pct}%`, j.fps ? `${Math.round(j.fps)}fps` : "", j.speed_x ? `실시간의 ${j.speed_x}배` : "", j.eta != null ? `남은 시간 ${reDur(j.eta)}` : "");
+  if (j.state === "paused") facts.push(`${pct}%에서 멈춤`); // 멈춘 동안 속도·남은 시간은 바뀌지 않으므로 보이지 않는다
+  if (j.state === "verifying") facts.push("인코딩은 끝났고 결과를 끝까지 풀어 원본과 견주는 중입니다");
   if (j.encode_seconds != null && j.state === "done") facts.push(`인코딩 ${reDur(j.encode_seconds)}`, j.source_info.duration && j.encode_seconds ? `실시간의 ${(j.source_info.duration / j.encode_seconds).toFixed(1)}배` : "");
   if (j.output_bytes) facts.push(`${bytes(j.source_bytes)} → ${bytes(j.output_bytes)} (${Math.round(100 * j.output_bytes / j.source_bytes)}%)`);
   return facts.filter(Boolean).join(" · ");
@@ -326,6 +369,14 @@ function reJobFacts(j) {
 function reKeepLive(j, bar, facts) {
   if (!reLive.has(j.id)) reLive.set(j.id, []);
   reLive.get(j.id).push({ bar, facts });
+}
+
+// 무엇을 하는 작업인지 한 줄: 원본 영상 → 바꿀 코덱, 인코더·품질·속도·형식, 자동·수동
+function reConvText(j) {
+  const si = j.source_info || {};
+  const src = `${(si.codec || "?").toUpperCase()}${si.height ? ` ${si.height}p` : ""}${si.fps ? Math.round(si.fps) : ""}`;
+  if (j.method === "custom") return `${src} → 직접 적은 인자 · 인코더 ${j.encoder || "?"} · ${(j.container || "mp4").toUpperCase()} · ${j.auto ? "자동" : "수동"}`;
+  return `${src} → ${reHow(j)} · 인코더 ${j.encoder || "?"}${j.device_label ? ` (${j.device_label})` : ""} · ${j.auto ? "자동" : "수동"}${j.keep_original === false ? " · 끝나면 원본 삭제" : ""}`;
 }
 
 // ---- 요약 카드 ----
@@ -357,7 +408,7 @@ function reJobRow(j) {
         ? `${j.auto ? "자동" : "수동"} · 직접 적은 인자 · 인코더 ${j.encoder}${j.keep_original === false ? " · 원본 삭제(검사를 모두 마쳤을 때만)" : ""}`
         : `${j.auto ? "자동" : "수동"} · ${j.encoder} · ${j.device_label || "-"} · ${["vbr", "cbr"].includes(j.rate) ? `${(j.rate || "").toUpperCase()} ${j.bitrate}kbps` : `${(j.rate || "").toUpperCase()} ${j.quality}`} · ${j.speed}${j.keep_original === false ? " · 원본 삭제" : ""}` })),
     el("td", {}, reTag(j.state, RE_JOB[j.state] || j.state), bar),
-    el("td", {}, facts, j.detail ? el("div", { class: "small muted", text: j.detail }) : null, checks, cmd),
+    el("td", {}, facts, (j.state === "paused" ? rePauseText(j) : j.detail) ? el("div", { class: "small muted", text: j.state === "paused" ? rePauseText(j) : j.detail }) : null, checks, cmd),
     el("td", {}, action));
 }
 
@@ -370,18 +421,42 @@ function reRenderCard(data) {
   const n = (states) => jobs.filter((j) => states.includes(j.state)).length;
   const wait = n(["queued", "waiting"]), done = n(["done"]), failed = n(["failed"]), canceled = n(["canceled"]);
   const stopped = w.stop === "stopped" || w.stop === "requested";
-  const btn = el("button", { class: "btn small", type: "button", text: stopped ? "다시 시작" : "정지" });
+  const held = Boolean(data.user_paused);
+  const btn = el("button", { class: "btn small", type: "button", text: stopped ? "다시 시작" : "정지",
+    title: stopped ? "작업기를 다시 시작합니다" : "작업기를 세웁니다. 만들던 파일은 지우고 다시 시작하면 처음부터 합니다" });
   btn.disabled = w.state === "unconfigured" || w.stop === "resuming";
   btn.addEventListener("click", async () => {
     if (stopped) { await act(() => api("POST", "/api/reencode/worker/resume"), "작업기를 다시 시작했습니다"); reFilesPoll(); return; }
     reStopDialog();
+  });
+  const hold = el("button", { class: "btn small", type: "button", text: held ? "이어서 하기" : "일시정지",
+    title: held ? "멈춘 곳부터 이어서 합니다" : "지금 작업을 멈춰 둡니다. 만들던 파일은 그대로 두고, 멈춘 동안 새 작업도 시작하지 않습니다" });
+  hold.disabled = w.state === "unconfigured";
+  hold.addEventListener("click", async () => {
+    if (held) await act(() => api("POST", "/api/reencode/unpause"), "이어서 합니다");
+    else await act(() => api("POST", "/api/reencode/pause"), "일시정지했습니다. 만들던 파일은 그대로 두고 멈춘 곳부터 이어서 합니다");
+    reFilesPoll();
   });
   let now;
   if (cur) {
     const bar = reBar(Math.round((cur.progress || 0) * 100));
     const facts = el("div", { class: "re-now-facts muted", text: reJobFacts(cur) });
     reKeepLive(cur, bar, facts);
-    now = el("div", { class: "re-now" }, el("div", { class: "re-now-name" }, el("span", { class: "muted", text: "지금 " }), reName(cur.source)), bar, facts);
+    const cancel = el("button", { class: "btn small", type: "button", text: "취소", title: "이 작업만 취소합니다. 만들던 파일은 지웁니다" });
+    cancel.addEventListener("click", () => reCancelDialog(cur));
+    const why = rePauseText(cur);
+    const cmd = cur.command ? el("details", { class: "cmd small re-now-cmd" }, el("summary", { text: "실행 중인 명령" }), el("code", { text: cur.command })) : null;
+    if (cmd) { cmd.open = reCmdOpen.has(cur.id); cmd.addEventListener("toggle", () => { if (cmd.open) reCmdOpen.add(cur.id); else reCmdOpen.delete(cur.id); }); }
+    now = el("div", { class: "re-now" },
+      el("div", { class: "re-now-name" }, el("span", { class: "muted", text: `지금 #${cur.id} ` }), reName(cur.source),
+        el("span", { class: "muted", text: ` → ${reName(cur.output)}` })),
+      el("div", { class: "re-now-act" }, reTag(cur.state, RE_JOB[cur.state] || cur.state), cancel),
+      el("div", { class: "re-now-conv small", text: reConvText(cur) }),
+      bar, facts,
+      why ? el("div", { class: "re-now-why small", text: why }) : null,
+      cmd);
+  } else if (held && wait) {
+    now = el("p", { class: "small re-now-none re-rec", text: `일시정지 중입니다. 기다리는 작업 ${wait}개는 '이어서 하기'를 누르면 차례대로 시작합니다.` });
   } else {
     now = el("p", { class: "muted small re-now-none", text: wait ? `기다리는 작업 ${wait}개` : "지금 처리하는 작업이 없습니다. 아래 파일을 오른쪽 클릭(휴대폰은 길게 누르기·⋯)해 후처리를 넣을 수 있습니다." });
   }
@@ -398,9 +473,10 @@ function reRenderCard(data) {
     el("div", { class: "row re-list-foot" }, el("p", { class: "muted small re-note", text:
       `완료·취소한 작업은 끝난 뒤 ${data.keep_finished_minutes || 30}분이 지나면 이 목록에서 저절로 빠지고 녹화기 로그에만 남습니다. 실패한 작업은 남겨 둡니다. '목록에서 빼기'는 기록만 지우고 파일(결과·.failed·원본)은 그대로 둡니다.` }), clear));
   box.replaceChildren(...[
-    el("div", { class: "re-head" }, el("h2", { text: "후처리" }), reTag(w.state === "ok" ? "ok" : "failed", reWorkerText(w)), el("span", { class: "grow" }), btn),
+    el("div", { class: "re-head" }, el("h2", { text: "후처리" }), reTag(w.state === "ok" ? (held ? "paused" : "ok") : "failed", reWorkerText(w)), el("span", { class: "grow" }), hold, btn),
     now,
-    data.recording ? el("p", { class: "re-rec small", text: data.while_recording === "pause"
+    held && cur ? el("p", { class: "muted small re-note", text: "멈춘 동안에도 인코더(FFmpeg)는 쓰던 메모리를 그대로 차지합니다. 멈춘 사이 작업기 컨테이너가 다시 뜨면 만들던 파일은 지우고 그 작업을 처음부터 합니다." }) : null,
+    data.recording && !held ? el("p", { class: "re-rec small", text: data.while_recording === "pause"
       ? "지금 녹화·마무리 중입니다. 인코딩은 멈춰 두었고 끝난 뒤 이어서 합니다."
       : `지금 녹화·마무리 중이지만 설정(${RE_WHILE[data.while_recording]})에 따라 인코딩을 계속합니다.` }) : null,
     list].filter(Boolean));
@@ -424,7 +500,7 @@ async function reFilesPoll(full) {
   if (cfg) reCfgCache = cfg;
   if (!data) return;
   reJobsData = data;
-  const sig = JSON.stringify([data.jobs.map((j) => [j.id, j.state, j.detail, j.output_bytes, Boolean(j.command), Boolean(j.verify)]), data.worker, data.recording, data.while_recording, data.keep_finished_minutes]);
+  const sig = JSON.stringify([data.jobs.map((j) => [j.id, j.state, j.detail, j.output_bytes, Boolean(j.command), Boolean(j.verify)]), data.worker, data.recording, data.while_recording, data.keep_finished_minutes, data.user_paused]);
   if (sig !== reJobsSig) { reJobsSig = sig; reRenderCard(data); } else reUpdateLive(data);
   // 끝나지 않은 작업이 바뀌면(새로 넣음·끝남) 파일 목록을 다시 읽는다: 잠김과 새 결과 파일이 보이게
   const active = data.jobs.filter((j) => RE_ACTIVE.includes(j.state)).map((j) => j.id).join(",");
@@ -498,7 +574,8 @@ function reRemoveFinishedDialog(c) {
 // ---- 후처리 창 ----
 function reMedian(xs) { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; }
 
-async function rePostDialog(items) {
+// mode: "saved"(저장한 설정이 먼저 골라짐) · "once"(다른 설정으로: 입력 칸이 펼쳐진 채로 연다)
+async function rePostDialog(items, mode) {
   if (!items.length) return;
   const [cfg, caps, jobs] = await Promise.all([act(() => api("GET", "/api/reencode/config")), act(() => api("GET", "/api/reencode/caps")),
     api("GET", "/api/reencode/jobs").catch(() => null)]);
@@ -508,18 +585,49 @@ async function rePostDialog(items) {
   const okRows = caps.rows.filter((r) => r.state === "ok");
   const many = items.length > 1;
   const radio = (value, checked) => { const r = el("input", { type: "radio", name: "re-how", value }); r.checked = checked; return r; };
-  const rSaved = radio("saved", true), rOnce = radio("once", false);
+  const rSaved = radio("saved", mode !== "once"), rOnce = radio("once", mode === "once");
   const canCustom = cfg.custom_allowed && Boolean(cfg.custom_args);
   const rCustom = canCustom ? radio("custom", false) : null;
+  // 이번만 직접 적는 FFmpeg 인자(녹화기·작업기가 둘 다 허용할 때만). 저장한 인자는 바꾸지 않는다
+  const rArgs = cfg.custom_allowed ? radio("args", false) : null;
   const codecs = [...new Set(okRows.map((r) => r.codec))];
   const codec = reSel("codec", codecs.map((c) => [c, { hevc: "HEVC", h264: "H.264", av1: "AV1" }[c] || c]), codecs.includes(cfg.codec) ? cfg.codec : codecs[0]);
+  const enc = el("select", { name: "encoder" });
+  const rateSel = el("select", { name: "rate" });
   const quality = el("input", { type: "number", min: "10", max: "45", value: String(cfg.quality || 26) });
+  const bitrate = el("input", { type: "number", min: "300", max: "100000", step: "100", value: String(cfg.bitrate || 6000) });
   const speed = reSel("speed", [["fast", "빠르게"], ["balanced", "균형"], ["quality", "느리게"]], cfg.speed);
   const cons = cfg.containers || ["mp4"];
   const container = reSel("container", RE_CONTAINERS.filter(([v]) => cons.includes(v)), cons.includes(cfg.container) ? cfg.container : "mp4");
-  const once = el("div", { class: "re-once" }, el("label", {}, "코덱", codec), el("label", {}, "품질", quality), el("label", {}, "속도", speed),
-    el("label", {}, "형식", container));
+  const qLabel = el("label", {}, "품질(작을수록 좋음)", quality), bLabel = el("label", {}, "비트레이트(kbps)", bitrate);
+  const once = el("div", { class: "re-once" }, el("label", {}, "코덱", codec), el("label", { class: "re-wide2" }, "인코더·장치", enc),
+    el("label", { class: "re-rate" }, "품질 방식", rateSel), qLabel, bLabel, el("label", {}, "속도", speed), el("label", {}, "형식", container));
   const onceNote = el("p", { class: "muted small re-once-note" });
+  const rowsOf = () => okRows.filter((r) => r.codec === codec.value);
+  function fillEnc(keepIdx) {
+    const rows = rowsOf();
+    const prev = keepIdx ? enc.value : "";
+    enc.replaceChildren(...rows.map((r) => el("option", { value: String(okRows.indexOf(r)), text: `${r.method_label}${r.device_label ? ` · ${r.device_label}` : ""} (${r.encoder})` })));
+    const pref = rows.find((r) => r.method === cfg.method && (r.device || null) === (cfg.device || null)) || rows[0];
+    enc.value = prev && rows.some((r) => String(okRows.indexOf(r)) === prev) ? prev : pref ? String(okRows.indexOf(pref)) : "";
+  }
+  function fillRates() {
+    const row = okRows[Number(enc.value)];
+    const rates = row ? (row.rates || []).filter((x) => x.ok) : [];
+    const prev = rateSel.value;
+    rateSel.replaceChildren(...rates.map((x) => el("option", { value: x.rate, text: x.label || x.rate.toUpperCase() })));
+    const want = rates.some((x) => x.rate === prev) ? prev : rates.some((x) => x.rate === cfg.rate) ? cfg.rate : (row && row.default_rate) || (rates[0] || {}).rate || "";
+    rateSel.value = want;
+  }
+  fillEnc(false); fillRates();
+  codec.addEventListener("change", () => { fillEnc(false); fillRates(); });
+  enc.addEventListener("change", fillRates);
+  const args = el("textarea", { class: "re-args", rows: "3", spellcheck: "false", placeholder: "-i {input} -c:v libx265 -crf 24 -preset slow -c:a copy {output}" });
+  args.value = cfg.custom_args || "";
+  const argsNote = el("p", { class: "muted small re-check" });
+  const fillArgs = el("button", { class: "btn small ghost", type: "button", text: "위 선택으로 채우기" });
+  const checkArgs = el("button", { class: "btn small ghost", type: "button", text: "검사" });
+  const argsBox = el("div", { class: "re-once re-argsbox" }, args, el("div", { class: "row" }, fillArgs, checkArgs), argsNote);
   const keep = el("input", { type: "checkbox" });
   keep.checked = cfg.keep_original === false;
   const keepWarn = el("p", { class: "small re-keepwarn" });
@@ -528,17 +636,15 @@ async function rePostDialog(items) {
   const w = (jobs || {}).worker || {};
   let dlg = null;
 
-  function onceRow() {
-    return okRows.find((r) => r.codec === codec.value && r.method === cfg.method && (r.device || null) === (cfg.device || null))
-      || okRows.find((r) => r.codec === codec.value);
-  }
+  function onceRow() { return okRows[Number(enc.value)] || null; }
   function choice() {
     if (rCustom && rCustom.checked) return { kind: "custom", codec: "custom", method: "custom", container: cfg.container || "mp4" };
+    if (rArgs && rArgs.checked) return args.value.trim() ? { kind: "args", codec: "custom", method: "custom", container: cfg.container || "mp4", args: args.value.trim() } : null;
     if (rOnce.checked) {
       const row = onceRow();
-      if (!row) return null;
-      const rate = row.codec === cfg.codec && row.method === cfg.method && cfg.rate && (row.rates || []).some((x) => x.rate === cfg.rate && x.ok) ? cfg.rate : row.default_rate;
-      return { kind: "once", codec: row.codec, method: row.method, device: row.device || null, rate, quality: Number(quality.value), speed: speed.value, bitrate: cfg.bitrate, encoder: row.encoder, container: container.value };
+      const q = Number(quality.value), br = Number(bitrate.value);
+      if (!row || !rateSel.value || !(q >= 10 && q <= 45) || !(br >= 300 && br <= 100000)) return null;
+      return { kind: "once", codec: row.codec, method: row.method, device: row.device || null, rate: rateSel.value, quality: q, speed: speed.value, bitrate: br, encoder: row.encoder, container: container.value };
     }
     return { kind: "saved", codec: cfg.codec, method: cfg.method, rate: cfg.rate, quality: cfg.quality, speed: cfg.speed, bitrate: cfg.bitrate, container: cfg.container || "mp4" };
   }
@@ -553,10 +659,15 @@ async function rePostDialog(items) {
   function update() {
     once.hidden = !rOnce.checked;
     onceNote.hidden = !rOnce.checked;
+    argsBox.hidden = !(rArgs && rArgs.checked);
+    const byRate = ["vbr", "cbr"].includes(rateSel.value);
+    qLabel.hidden = byRate; bLabel.hidden = !byRate;
     const c = choice();
     if (rOnce.checked) {
       const row = onceRow();
-      onceNote.textContent = row ? `인코더 ${row.encoder}${row.device_label ? ` · ${row.device_label}` : ""}${c && ["vbr", "cbr"].includes(c.rate) ? ` · 이 방식은 품질 대신 비트레이트 ${c.bitrate}kbps를 씁니다` : ""}` : "쓸 수 있는 인코더가 없습니다";
+      onceNote.textContent = !row ? "쓸 수 있는 인코더가 없습니다"
+        : !c ? "품질은 10~45, 비트레이트는 300~100000kbps로 적습니다"
+          : `${RE_RATE_HELP[rateSel.value] || ""} 저장한 설정은 바뀌지 않습니다.`;
     }
     if (!c) { dlg.setOkEnabled(false); return; }
     const clash = items.filter((e) => clashOf(e, c));
@@ -576,6 +687,7 @@ async function rePostDialog(items) {
         : `약 ${reDur(dur / x)}${unknownDur ? "(길이를 모르는 파일 빼고)" : ""} — 끝난 작업 ${speeds.length}개의 가운데 속도(실시간의 ${x.toFixed(2)}배) 기준`;
     const ahead = reActiveJobs().length;
     factQueue.textContent = (w.stop === "stopped" || w.stop === "requested") ? `작업기가 정지되어 있습니다. 다시 시작할 때까지 기다립니다(앞에 작업 ${ahead}개)`
+      : w.user_paused ? `후처리를 일시정지해 두었습니다. '이어서 하기'를 누를 때까지 시작하지 않습니다(앞에 작업 ${ahead}개)`
       : ahead ? `앞에 작업 ${ahead}개가 있습니다. 차례가 되면 시작합니다` : "작업기가 쉬고 있으면 바로 시작합니다";
     keepWarn.textContent = keep.checked
       ? (many ? `검증을 모두 통과하면 고른 원본 ${items.length - clash.length}개를 모두 지웁니다. 되돌릴 수 없습니다.` : "검증을 모두 통과하면 원본을 지웁니다. 되돌릴 수 없습니다. 검사 하나라도 하지 못하면 남깁니다.")
@@ -594,8 +706,9 @@ async function rePostDialog(items) {
       el("fieldset", { class: "re-choice" },
         el("legend", { class: "muted small", text: "설정" }),
         el("label", { class: "check" }, rSaved, "저장한 설정 ", el("span", { class: "muted", text: reHow(cfg) })),
-        el("label", { class: "check" }, rOnce, "이번만 다르게"), once, onceNote,
-        rCustom ? el("label", { class: "check" }, rCustom, "직접 적은 인자 ", el("span", { class: "muted re-args-short", text: cfg.custom_args.length > 60 ? `${cfg.custom_args.slice(0, 60)}…` : cfg.custom_args })) : null),
+        el("label", { class: "check" }, rOnce, "이번만 다른 설정으로(코덱·인코더·품질 등을 직접 고름)"), once, onceNote,
+        rCustom ? el("label", { class: "check" }, rCustom, "저장한 직접 인자 ", el("span", { class: "muted re-args-short", text: cfg.custom_args.length > 60 ? `${cfg.custom_args.slice(0, 60)}…` : cfg.custom_args })) : null,
+        rArgs ? el("label", { class: "check" }, rArgs, "FFmpeg 인자를 이번만 직접 적기(고급)") : null, rArgs ? argsBox : null),
       el("label", { class: "check" }, keep, many ? `검증을 통과하면 원본 지우기(고른 ${items.length}개 모두)` : "검증을 통과하면 원본 지우기"),
       keepWarn,
       el("dl", { class: "re-facts" }, el("dt", { text: "결과" }), factOut, el("dt", { text: "걸리는 시간" }), factEta,
@@ -609,7 +722,8 @@ async function rePostDialog(items) {
         if (clashOf(e, c)) continue;
         const body = { path: reAnn(e).src, keep_original: !keep.checked };
         if (c.kind === "custom") body.custom = true;
-        if (c.kind === "once") Object.assign(body, { codec: c.codec, method: c.method, device: c.device, rate: c.rate, quality: c.quality, speed: c.speed, container: c.container });
+        if (c.kind === "args") Object.assign(body, { custom: true, custom_args: c.args });
+        if (c.kind === "once") Object.assign(body, { codec: c.codec, method: c.method, device: c.device, rate: c.rate, quality: c.quality, speed: c.speed, bitrate: c.bitrate, container: c.container });
         try { await api("POST", "/api/reencode/jobs", body); ok += 1; } catch (err) { errors.push(`${e.name}: ${err.message}`); }
       }
       if (!ok) return errors[0] || "넣은 작업이 없습니다";
@@ -619,7 +733,21 @@ async function rePostDialog(items) {
     },
   });
   dlg = window.lrFiles.dialog.current;
-  for (const x of [rSaved, rOnce, rCustom, codec, quality, speed, container, keep]) if (x) x.addEventListener(x.tagName === "INPUT" && x.type === "number" ? "input" : "change", update);
+  for (const x of [rSaved, rOnce, rCustom, rArgs, codec, enc, rateSel, quality, bitrate, speed, container, keep]) if (x) x.addEventListener(x.tagName === "INPUT" && x.type === "number" ? "input" : "change", update);
+  args.addEventListener("input", () => { argsNote.textContent = ""; update(); });
+  fillArgs.addEventListener("click", async () => {
+    const row = onceRow();
+    if (!row) return;
+    const q = new URLSearchParams({ codec: row.codec, method: row.method, speed: speed.value, quality: String(quality.value || 26), device: row.device || "",
+      rate: rateSel.value || "", bitrate: String(bitrate.value || 6000) });
+    const r = await act(() => api("GET", `/api/reencode/custom/template?${q}`));
+    if (r) { args.value = r.args; argsNote.textContent = ""; update(); }
+  });
+  checkArgs.addEventListener("click", async () => {
+    const r = await act(() => api("POST", "/api/reencode/custom/check", { args: args.value }));
+    if (r) argsNote.textContent = r.ok ? `통과. 실제로 돌릴 명령: ${r.command}` : `고칠 곳: ${r.error}`;
+    argsNote.classList.toggle("bad-text", Boolean(r && !r.ok));
+  });
   update();
   return p;
 }
@@ -642,7 +770,7 @@ if (window.lrFiles) {
     if (j && RE_ACTIVE.includes(j.state)) {
       const pct = Math.round((j.progress || 0) * 100);
       if (j.state === "queued" || j.state === "waiting") { const n = reAhead(j); tags.push(reTag("queued", n ? `후처리 대기(앞에 ${n}개)` : "후처리 대기(다음 차례)")); }
-      else if (j.state === "paused") tags.push(reTag("queued", `후처리 멈춤 ${pct}%`));
+      else if (j.state === "paused") tags.push(reTag("queued", `후처리 멈춤 ${pct}%`, rePauseText(j)));
       else if (j.state === "verifying") tags.push(reTag("running", "후처리 검증 중"));
       else { tags.push(reTag("running", `후처리 중 ${pct}%`)); if (j.eta != null) tags.push(el("span", { class: "muted small", text: `남은 약 ${reDur(j.eta)}` })); }
       if (RE_MAKING.includes(j.state)) tags.push(reBar(pct, "re-rowbar"));
@@ -672,6 +800,13 @@ if (window.lrFiles) {
       return reCfgCache ? reHow(reCfgCache) : "";
     },
     run: (items) => rePostDialog(reRunnable(items)) });
+  // 저장한 설정 말고 이번만 다른 옵션으로: 입력 칸이 펼쳐진 창을 바로 연다
+  F.registerAction({ id: "re-run-once", group: 0, order: 3, icon: "✎",
+    visible: (items) => items.some((e) => e.type === "file") && !(items.length === 1 && reActiveFor(items[0])),
+    label: (items) => (items.length > 1 ? `다른 설정으로 후처리 (${reRunnable(items).length}개)` : "다른 설정으로 후처리…"),
+    enabled: (items) => (reRunnable(items).length ? true : "후처리할 수 있는 영상이 없습니다"),
+    sub: () => "코덱·인코더·품질 방식·품질을 이번만 정합니다",
+    run: (items) => rePostDialog(reRunnable(items), "once") });
   F.onView(() => { reStartFilesTimer(); reFilesPoll(true); });
   // 아직 읽지 않은 영상 정보는 나눠서 묻는다(목록은 바로 보이고 영상 열이 나중에 찬다)
   F.onListed(async (ctx) => {

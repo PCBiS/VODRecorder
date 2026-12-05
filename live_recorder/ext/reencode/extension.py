@@ -34,6 +34,7 @@ class Reencode(Extension):
         AccessRule("GET", "/api/reencode/custom/template", LOGIN), AccessRule("POST", "/api/reencode/custom/check", LOGIN),
         AccessRule("GET", "/api/reencode/worker", LOGIN), AccessRule("POST", "/api/reencode/worker/stop", LOGIN),
         AccessRule("POST", "/api/reencode/worker/resume", LOGIN),
+        AccessRule("POST", "/api/reencode/pause", LOGIN), AccessRule("POST", "/api/reencode/unpause", LOGIN),
         AccessRule("POST", "/api/reencode/jobs/{job_id}/remove", LOGIN), AccessRule("POST", "/api/reencode/jobs/remove-finished", LOGIN),
         AccessRule("POST", "/api/reencode/probe", LOGIN),
     )
@@ -120,7 +121,7 @@ class Reencode(Extension):
             return {"jobs": list(reversed(self.manager.jobs[-50:])), "recording": self.manager.busy(),
                     "while_recording": self.manager.config.get("while_recording", "pause"), "worker": self.manager.worker_status(),
                     "caps_checked_at": (self.manager.caps or {}).get("checked_at"), "keep_finished_minutes": self.manager.keep_finished // 60,
-                    "speeds": self.manager.speeds}
+                    "speeds": self.manager.speeds, "user_paused": self.manager.user_paused}
 
         @r.post("/api/reencode/jobs/{job_id}/remove")
         async def remove(job_id: int):
@@ -149,7 +150,9 @@ class Reencode(Extension):
             running = next((j for j in self.manager.jobs if j.get("key") and j["key"] == (self.manager.hello or {}).get("running")), None)
             return {**self.manager.worker_status(), "waiting": queued - (1 if running else 0),
                     "current": None if running is None else {"id": running["id"], "source": running["source"], "output": running["output"],
-                                                             "progress": running["progress"], "state": running["state"]}}
+                                                             "progress": running["progress"], "state": running["state"],
+                                                             "codec": running.get("codec"), "encoder": running.get("encoder"),
+                                                             "eta": running.get("eta")}}
 
         @r.post("/api/reencode/worker/stop")
         async def worker_stop():
@@ -162,6 +165,21 @@ class Reencode(Extension):
         async def worker_resume():
             try:
                 return self.manager.resume()
+            except JobError as e:
+                raise HTTPException(409, str(e)) from None
+
+        # 일시정지·이어서 하기(작업기 전체). 정지(worker/stop)와 달리 만들던 파일을 지우지 않고 멈춘 곳부터 잇는다
+        @r.post("/api/reencode/pause")
+        async def pause():
+            try:
+                return self.manager.pause()
+            except JobError as e:
+                raise HTTPException(409, str(e)) from None
+
+        @r.post("/api/reencode/unpause")
+        async def unpause():
+            try:
+                return self.manager.unpause()
             except JobError as e:
                 raise HTTPException(409, str(e)) from None
 

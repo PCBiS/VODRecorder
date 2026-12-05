@@ -3,7 +3,8 @@
 /queue/
   requests/<키>.json   녹화기가 쓴다: 작업 요청
   cancel/<키>          녹화기가 쓴다: 작업 하나 취소
-  control/busy.json    녹화기가 쓴다: 녹화·마무리 중인지, 녹화 중 동작, 순번(심장박동)
+  control/busy.json    녹화기가 쓴다: 녹화·마무리 중인지, 녹화 중 동작, 사용자 일시정지(user_hold), 순번(심장박동).
+                       사용자 일시정지 중이면 busy=true·mode=pause도 함께 적는다(user_hold를 모르는 옛 작업기도 멈추게)
   control/stop.json    녹화기가 쓴다: 사용자가 누른 정지. 다시 시작하면 지운다
   control/rescan.json  녹화기가 쓴다: 장치 다시 찾기
   state/<키>.json      작업기가 쓴다: 진행률·결과·검사
@@ -273,7 +274,7 @@ def check_hello(data: dict[str, Any]) -> dict[str, Any]:
 
 def check_busy(data: dict[str, Any]) -> dict[str, Any]:
     return {"busy": data.get("busy") is True, "mode": data.get("mode") if data.get("mode") in MODES else "pause",
-            "seq": integer(data.get("seq"), 0, 10**12) or 0}
+            "user_hold": data.get("user_hold") is True, "seq": integer(data.get("seq"), 0, 10**12) or 0}
 
 
 def check_nonce(data: dict[str, Any]) -> str:

@@ -6,6 +6,7 @@
   그런 FFmpeg가 없으면 건너뛴다(REENCODE_TEST_FFMPEG·REENCODE_TEST_FFPROBE로 지정한다. 작업기 이미지의 /opt/reencode/bin이 기본)
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -108,6 +109,16 @@ def test_listed_and_usable_with_worker_settings(tmp_path, server, tools, fresh_p
         assert r.status_code == 400  # 작업기가 MKV를 알리지 않았다
         for sub in ("requests", "state", "control", "worker", "cancel"):
             assert (q / sub).is_dir()
+        # 일시정지·이어서 하기(작업기 전체). 작업 목록·작업기 상태에 보이고 busy.json으로 작업기에 알린다
+        assert site.client.get("/api/reencode/jobs").json()["user_paused"] is False
+        r = site.call("POST", "/api/reencode/pause")
+        assert r.status_code == 200 and r.json()["user_paused"] is True
+        assert site.client.get("/api/reencode/jobs").json()["user_paused"] is True
+        assert site.client.get("/api/reencode/worker").json()["user_paused"] is True
+        assert json.loads((q / "control" / "busy.json").read_text())["user_hold"] is True
+        r = site.call("POST", "/api/reencode/unpause")
+        assert r.status_code == 200 and r.json()["user_paused"] is False
+        assert json.loads((q / "control" / "busy.json").read_text())["user_hold"] is False
         # 설정 > 정보: 작업기 연결 상태(아직 작업기가 없다)
         about = {x["name"]: x["rows"] for x in site.client.get("/api/about").json()["extensions"]}
         assert about["reencode"] == [{"label": "작업기", "value": "소식 없음"}]

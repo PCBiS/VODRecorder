@@ -111,6 +111,22 @@ async def main() -> None:
     check("다시 시작 → resuming, stop.json 없음", c.worker_status()["stop"] == "resuming" and not (Q / "control" / "stop.json").exists())
     hello(3)
     c._read_hello()
+    # 사용자 일시정지: busy.json에 user_hold와 함께 busy=true·mode=pause(옛 작업기도 멈추게), 다시 떠도 유지, 풀면 원래대로
+    st = c.pause()
+    b = read_json(Q / "control" / "busy.json")
+    check("일시정지: busy.json user_hold·busy·pause", b["user_hold"] is True and b["busy"] is True and b["mode"] == "pause" and st["user_paused"] is True, str(b))
+    check("일시정지: 녹화 중 판단(busy())은 그대로", c.busy() is False)
+    c_again = Client(cfg, DATA, log, Q)
+    check("일시정지: 녹화기가 다시 떠도 유지", c_again.user_paused is True)
+    c.unpause()
+    b = read_json(Q / "control" / "busy.json")
+    check("이어서 하기: busy.json 원래대로", b["user_hold"] is False and b["busy"] is False and b["mode"] == "continue", str(b))
+    check("이어서 하기: 다시 떠도 풀림", Client(cfg, DATA, log, Q).user_paused is False)
+    try:
+        Client(cfg, DATA, log, None, "없음").pause()
+        check("작업기 설정 없으면 일시정지 거부", False)
+    except JobError:
+        check("작업기 설정 없으면 일시정지 거부", True)
     # 깨진 hello: 이전 값을 유지하고 죽지 않는다
     (Q / "worker" / "hello.json").write_text("{not json")
     c._read_hello()
@@ -267,6 +283,28 @@ async def main() -> None:
     req = read_json(Q / "requests" / f"{new[0]['key']}.json") if new else {}
     check("자동 직접 인자: 둘 다 허용하면 직접 인자 작업", len(new) == 1 and new[0]["method"] == "custom" and req.get("kind") == "custom"
           and new[0]["expected_codec"] == "h264", str([(j["method"], j.get("expected_codec")) for j in new]))
+    # 이번만 적은 직접 인자(다른 설정으로 후처리 창): 요청에 그 인자, 저장한 인자는 그대로, 틀리거나 빈 인자는 거부
+    for n in ("once1", "once2"):
+        shutil.copy(REC / "ch" / "a.mp4", REC / "ch" / f"{n}.mp4")
+    saved_args = c.config["custom_args"]
+    once_line = "-i {input} -c:v libx265 -preset ultrafast -crf 33 -c:a copy {output}"
+    jo = await c.create({"path": "ch/once1.mp4", "custom": True, "custom_args": once_line})
+    req = read_json(Q / "requests" / f"{jo['key']}.json")
+    check("이번만 직접 인자: 요청에 그 인자, 저장한 인자 그대로", req.get("args") == once_line and jo["custom_args"] == once_line
+          and jo["expected_codec"] == "hevc" and c.config["custom_args"] == saved_args, str(req.get("args")))
+    for bad in ("", "   ", "-i {input} -f lavfi {output}", "x" * 4001, 5):
+        try:
+            await c.create({"path": "ch/once2.mp4", "custom": True, "custom_args": bad})
+            check(f"이번만 직접 인자 거부: {str(bad)[:20]!r}", False)
+        except JobError as e:
+            check(f"이번만 직접 인자 거부: {str(bad)[:20]!r}", True, str(e)[:60])
+    c.cancel(jo["id"])
+    # 이번만 다른 설정: 비트레이트·품질 방식이 요청에 들어간다
+    jg = await c.create({"path": "ch/once2.mp4", "codec": "hevc", "method": "software", "rate": "crf", "quality": 31, "speed": "fast", "bitrate": 4500})
+    req = read_json(Q / "requests" / f"{jg['key']}.json")
+    check("이번만 다른 설정: 요청에 품질·속도·비트레이트", req.get("quality") == 31 and req.get("speed") == "fast" and req.get("bitrate") == 4500
+          and c.config["quality"] == 30, str(req))
+    c.cancel(jg["id"])
     c.config.update(enabled=False, custom_enabled=False)
 
     # 11) 사건으로 녹화·마무리 중 알리기(저장소 없이)

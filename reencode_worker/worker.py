@@ -1,7 +1,8 @@
 """후처리 작업기. 녹화기와는 작업 폴더로만 주고받는다. 비밀값·네트워크·Podman 소켓 없이 돈다.
 
 - 한 번에 한 작업. 요청 번호 순서이되 정지로 중단돼 다시 넣은 작업이 먼저다.
-- 녹화 중 일시정지: 녹화기가 쓰는 busy.json을 읽어 스스로 하위 프로세스에 SIGSTOP·SIGCONT를 보낸다.
+- 녹화 중·사용자 일시정지: 녹화기가 쓰는 busy.json을 읽어 스스로 하위 프로세스에 SIGSTOP·SIGCONT를 보낸다.
+  사용자 일시정지(user_hold)는 돌던 작업을 멈추고 새 작업도 시작하지 않는다. 만들던 파일은 그대로 두고 이어서 한다.
   busy.json의 순번이 STALE초 넘게 바뀌지 않으면(녹화기 소식 없음) 일시정지한다. 이것은 일시정지일 뿐 파일을 지우지 않는다.
 - 정지: stop.json(새 요청 번호)이 있으면 돌던 작업을 끝내고 만들던 파일을 지운 뒤 대기열에 처음부터 다시로 돌려 놓는다.
   stop.json이 없어질 때까지 새 작업을 시작하지 않는다. 확인한 요청 번호를 hello에 적는다.
@@ -48,7 +49,7 @@ class Worker:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self.busy = Heartbeat()
-        self.busy_state = {"busy": False, "mode": "pause"}
+        self.busy_state = {"busy": False, "mode": "pause", "user_hold": False}
         self.stop_nonce: str | None = None  # 지금 stop.json의 요청 번호
         self.stop_ack: str | None = None  # 확인한(적용을 마친) 요청 번호
         self.rescan_ack: str | None = None
@@ -196,6 +197,8 @@ class Worker:
     def _hold_reason(self) -> str:
         if self.busy.age() > self.STALE:
             return "녹화기 소식이 없어 멈춰 두었습니다(녹화를 방해하지 않으려고)"
+        if self.busy_state.get("user_hold"):
+            return "일시정지해 두었습니다. 이어서 하기를 누르면 멈춘 곳부터 합니다"
         if self.busy_state["busy"] and self.busy_state["mode"] == "pause":
             return "녹화·마무리 중이라 멈춰 두었습니다"
         return ""

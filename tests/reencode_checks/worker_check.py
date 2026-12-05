@@ -57,13 +57,13 @@ class Recorder:
     """녹화기 흉내: busy.json 순번을 올린다."""
 
     def __init__(self) -> None:
-        self.busy, self.mode, self.frozen, self.seq = False, "pause", False, 0
+        self.busy, self.mode, self.frozen, self.seq, self.hold = False, "pause", False, 0, False
 
     async def run(self) -> None:
         while True:
             if not self.frozen:
                 self.seq += 1
-                write_json(Q / "control" / "busy.json", {"busy": self.busy, "mode": self.mode, "seq": self.seq, "at": time.time()})
+                write_json(Q / "control" / "busy.json", {"busy": self.busy, "mode": self.mode, "user_hold": self.hold, "seq": self.seq, "at": time.time()})
             await asyncio.sleep(0.3)
 
 
@@ -207,6 +207,29 @@ async def main() -> None:
     check("녹화 중(계속): 다시 진행", st.get("state") == "running", st.get("detail", ""))
     rec.busy, rec.mode = False, "pause"
 
+    # 3-1) 사용자 일시정지(user_hold): 녹화 중이 아니어도 멈추고, 만들던 파일은 그대로, 풀면 멈춘 곳부터 잇는다
+    await wait(k, lambda s: s.get("progress", 0) > 0.03, 60)
+    rec.hold = True
+    st = await wait(k, lambda s: s["state"] == "paused", 10)
+    part = STAGE / f"{k}.mp4.part"
+    p1, size1 = st.get("progress"), part.stat().st_size if part.is_file() else -1
+    await asyncio.sleep(3)
+    p2, size2 = state(k).get("progress"), part.stat().st_size if part.is_file() else -2
+    check("사용자 일시정지: 멈추고 진행·파일 크기 그대로", st.get("state") == "paused" and p1 == p2 and size1 == size2 and size1 >= 0,
+          f"{st.get('detail')} {p1}→{p2} {size1}→{size2}")
+    check("사용자 일시정지: 까닭 글자", "일시정지" in st.get("detail", ""), st.get("detail", ""))
+    rec.busy = True  # 멈춘 채로 녹화가 시작돼도 사용자 일시정지가 먼저
+    await asyncio.sleep(1.5)
+    check("사용자 일시정지 중 녹화 시작: 까닭은 일시정지", "일시정지" in state(k).get("detail", ""), state(k).get("detail", ""))
+    rec.hold = False
+    await asyncio.sleep(1.5)
+    st = state(k)
+    check("일시정지를 풀어도 녹화 중(멈춤)이면 계속 멈춤", st.get("state") == "paused" and "녹화" in st.get("detail", ""), st.get("detail", ""))
+    rec.busy = False
+    st = await wait(k, lambda s: s["state"] == "running" and s.get("progress", 0) > p1, 20)
+    check("이어서 하기: 멈춘 곳부터 진행(처음부터가 아님)", st.get("state") == "running" and st.get("progress", 0) > p1 and not st.get("requeued"),
+          f"{p1}→{st.get('progress')}")
+
     # 4) 녹화기 소식 없음: 일시정지만 하고 지우지 않음
     rec.frozen = True
     st = await wait(k, lambda s: s["state"] == "paused", 15)
@@ -285,6 +308,29 @@ async def main() -> None:
     (Q / "cancel" / k3).touch()
     await wait(k3, lambda s: s["state"] == "canceled", 20)
     clean(k3)
+
+    # 10-1) 사용자 일시정지 중에는 새 작업을 시작하지 않는다. 풀면 시작한다
+    rec.hold = True
+    await asyncio.sleep(1)
+    k5 = submit("short.mp4")
+    await asyncio.sleep(3)
+    h = hello()
+    check("일시정지 중: 새 작업 시작 안 함", state(k5).get("state") == "queued" and h.get("running") is None, f"{state(k5).get('state')} {h.get('running')}")
+    rec.hold = False
+    st = await wait(k5, lambda s: s["state"] in ("done", "failed"), 60)
+    check("일시정지 풀면 기다리던 작업 진행", st.get("state") == "done", st.get("detail", ""))
+    clean(k5)
+
+    # 10-2) 일시정지한 채로 취소: 멈춘 프로세스도 끝내고 파일 지움
+    k6 = submit("long.mp4", speed="quality")
+    await wait(k6, lambda s: s["state"] == "running" and s.get("progress", 0) > 0.02, 60)
+    rec.hold = True
+    await wait(k6, lambda s: s["state"] == "paused", 10)
+    (Q / "cancel" / k6).touch()
+    st = await wait(k6, lambda s: s["state"] == "canceled", 20)
+    check("일시정지 중 취소: canceled·파일 지움", st.get("state") == "canceled" and not (STAGE / f"{k6}.mp4.part").exists(), f"{st.get('detail')} {parts()}")
+    clean(k6)
+    rec.hold = False
 
     # 11) 다시 뜬 뒤 정상 작업
     k4 = submit("short.mp4")
