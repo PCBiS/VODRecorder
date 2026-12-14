@@ -42,7 +42,7 @@ def test_no_plain_form_remains_in_user_facing_text():
 
 def test_questions_use_kkayo():
     js = all_js()
-    asks = re.findall(r"confirm\(([^;]+)\)\) ", js)
+    asks = re.findall(r"inlineConfirm\(([^;]+)", js)
     assert len(asks) >= 8
     for text in ("버리고 옮길까요?", "그래도 넣을까요?", "기본 화질로 받을까요?", "다시 수집할까요?", "채널을 지울까요?",
                  "모두 취소할까요?", "저장한 쿠키를 지울까요?", "그래도 켤까요?"):

@@ -197,6 +197,8 @@ class Platform(Protocol):
     min_check_interval: float  # 0이면 전역 확인 주기만 따른다
     # 켜야 쓰는 플랫폼(외부 도구가 필요하다). 처음에는 꺼져 있고 관리자가 고지를 읽고 켠 뒤에만 쓴다
     opt_in: bool
+    # 기본은 켜져 있고 끌 수 있음(끈 기록으로 저장). opt_in과 동시에 참이지 않는다
+    opt_out: bool
     tool_names: tuple[str, ...]  # 이 플랫폼이 쓰는 외부 도구 이름. 비어 있으면 tool_versions를 부르지 않는다
     url_refresh_max: float  # 0이면 전역 설정만 따른다
 

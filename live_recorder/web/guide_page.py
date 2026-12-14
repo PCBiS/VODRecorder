@@ -165,7 +165,7 @@ def render(markdown: str, program_name: str) -> str:
 </head>
 <body class="wiki-body">
 <header class="topbar wiki-top">
-  <a class="brand" href="/"><span class="brand-dot"></span>{name}</a>
+  <a class="brand" href="/"><span class="brand-dot"></span><span class="brand-name">{name}</span></a>
   <span class="wiki-crumb">문서 · API 안내</span>
   <span class="wiki-links"><a class="btn small" href="/api/guide?format=md">원문(마크다운)</a>
     <a class="btn small" href="/api/openapi.json">OpenAPI</a><a class="btn small" href="/">화면으로</a></span>

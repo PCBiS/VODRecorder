@@ -92,3 +92,9 @@
 }
 .re-settings label[hidden], #postprocess-root label[hidden] { display: none; }
 .re-name-note { overflow-wrap: anywhere; }
+
+/* 설정 > 후처리 > 변환: 넓은 창에서는 한 줄에 3칸. 안내 글과 이름 규칙은 줄 전체를 쓴다 */
+@media (min-width: 900px) {
+  .re-conv-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .re-conv-grid > .span2, .re-conv-grid > .field-note { grid-column: 1 / -1; }
+}

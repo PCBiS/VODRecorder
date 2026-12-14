@@ -38,6 +38,10 @@ function partValues(part) {
       rewind_seconds: Number(f.rewind_seconds.value),
       remux_enabled: f.remux_enabled.checked,
       delete_original: f.delete_original.checked,
+      merge_auto: f.merge_auto.checked,
+      merge_pause_mode: f.merge_pause_mode.value,
+      merge_fragment_auto_delete: f.merge_fragment_auto_delete.checked,
+      merge_fragment_delete_days: Number(f.merge_fragment_delete_days.value),
       filename_pattern: f.filename_pattern.value,
       filename_date_format: f.filename_date_format.value,
       filename_time_format: f.filename_time_format.value,
@@ -62,6 +66,8 @@ function partValues(part) {
     fm_readonly: f.fm_readonly.checked,
     fm_trash: f.fm_trash.checked,
     fm_show_hidden: f.fm_show_hidden.checked,
+    dotdir_quarantine_enabled: f.dotdir_quarantine_enabled.checked,
+    fm_zip_max_gib: Number(f.fm_zip_max_gib.value),
     fm_roots: lines(f.fm_roots.value),
   };
 }
@@ -78,6 +84,10 @@ function fillPart(part, s) {
     f.rewind_seconds.value = s.rewind_seconds;
     f.remux_enabled.checked = s.remux_enabled;
     f.delete_original.checked = s.delete_original;
+    f.merge_auto.checked = Boolean(s.merge_auto);
+    f.merge_pause_mode.value = s.merge_pause_mode || "global";
+    f.merge_fragment_auto_delete.checked = Boolean(s.merge_fragment_auto_delete);
+    f.merge_fragment_delete_days.value = s.merge_fragment_delete_days ?? 30;
     // 저장된 패턴을 쓸 수 없으면 칸에는 저장된 값을 보이고 기본 패턴을 쓰고 있다고 알린다
     f.filename_pattern.value = patternProblem ? patternProblem.stored : s.filename_pattern;
     if (patternProblem) partBase[part] = { ...s, filename_pattern: patternProblem.stored };
@@ -104,6 +114,8 @@ function fillPart(part, s) {
     f.display_time_format.value = s.display_time_format;
     showDisplayExample();
     for (const key of ["fm_enabled", "fm_readonly", "fm_trash", "fm_show_hidden"]) f[key].checked = s[key];
+    f.dotdir_quarantine_enabled.checked = s.dotdir_quarantine_enabled !== false;
+    f.fm_zip_max_gib.value = s.fm_zip_max_gib ?? 100;
     f.fm_roots.value = s.fm_roots.join("\n");
   }
 }
@@ -190,7 +202,12 @@ function collectSettings(part) {
 // 비밀 칸(텔레그램 봇, 비밀번호 변경)은 무엇이든 적혀 있으면 저장하지 않은 변경이다. 체크 상자는 기본값(접근 키 폐기는 켬)에서 바꿨을 때만 변경이다
 const PART_SECRET_FORMS = { notify: "telegram-form", account: "password-form" };
 
+function mainPartDirty() {
+  return Boolean(settingsLoaded && PART_FORMS.general && Object.keys(collectSettings("general")).length);
+}
+
 function partDirty(part) {
+  if (part === "general") return mainPartDirty() || extDirty();
   if (!settingsLoaded || !PART_FORMS[part]) return false;
   if (Object.keys(collectSettings(part)).length) return true;
   const secret = PART_SECRET_FORMS[part];
@@ -200,44 +217,374 @@ function partDirty(part) {
 function discardPart(part) {
   if (settingsLoaded) fillPart(part, settingsLoaded); // 버리면 가장 최근에 받은 값으로 채운다
   if (PART_SECRET_FORMS[part]) $(PART_SECRET_FORMS[part]).reset();
+  if (part === "general") {
+    syncExtDraft(true);
+    if (generalPart !== "main") renderGeneralPanels();
+  }
+}
+
+function isExtSubtab(part) {
+  return part === "common" || usablePlatforms().some((p) => p.id === part);
+}
+
+function generalSubDirty(part, nextPart) {
+  if (part === "main") return mainPartDirty();
+  if (isExtSubtab(part) && !isExtSubtab(nextPart)) return extDirty();
+  return false;
+}
+
+function discardGeneralSub(part) {
+  if (part === "main" && settingsLoaded) fillPart("general", settingsLoaded);
+  if (isExtSubtab(part)) {
+    syncExtDraft(true);
+    renderGeneralPanels();
+  }
+}
+
+function confirmLeaveInnerPart(barId, discardFn, trigger) {
+  const bar = $(barId);
+  return inlineConfirm(bar, "저장하지 않은 변경이 있습니다. 버리고 옮길까요?", "버리고 옮기기", {
+    danger: true,
+    trigger: trigger || bar,
+  }).then((ok) => {
+    if (!ok) return false;
+    discardFn();
+    return true;
+  });
+}
+
+function confirmLeaveGeneralPart(part, trigger) {
+  return confirmLeaveInnerPart("general-subtabs", () => discardGeneralSub(part), trigger);
 }
 
 // 저장하지 않은 변경이 있으면 확인을 받는다. 버리기로 하면 그 탭을 저장된 값으로 되돌린다
-function confirmLeavePart(part) {
+function confirmLeavePart(part, trigger) {
   if (!partDirty(part)) return true;
-  if (!confirm("저장하지 않은 변경이 있습니다. 버리고 옮길까요?")) return false;
-  discardPart(part);
+  return inlineConfirm($("settings-tabs"), "저장하지 않은 변경이 있습니다. 버리고 옮길까요?", "버리고 옮기기", {
+    danger: true,
+    trigger: trigger || $("settings-tabs"),
+  }).then((ok) => {
+    if (!ok) return false;
+    discardPart(part);
+    return true;
+  });
+}
+
+function syncTabListAttrs(parts, active, tabPrefix, panelPrefix) {
+  for (const name of parts) {
+    const tab = $(`${tabPrefix}-${name}`);
+    if (tab) {
+      tab.setAttribute("aria-selected", String(name === active));
+      tab.setAttribute("tabindex", name === active ? "0" : "-1");
+    }
+    const p = $(`${panelPrefix}-${name}`);
+    if (p) p.hidden = name !== active;
+  }
+}
+
+function bindInnerTabKeys(barId, getParts, getCurrent, selectFn, tabPrefix) {
+  $(barId).addEventListener("keydown", (event) => {
+    const parts = getParts();
+    if (!parts.length) return;
+    const i = Math.max(0, parts.indexOf(getCurrent()));
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: parts.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    const targetName = parts[(next + parts.length) % parts.length];
+    selectFn(targetName, { focus: true, trigger: $(`${tabPrefix}-${targetName}`) });
+  });
+}
+
+function makeSimpleSub({ outer, parts, tabPrefix, panelPrefix }) {
+  let current = parts[0];
+  const hash = () => (current === parts[0] ? `#settings/${outer}` : `#settings/${outer}/${current}`);
+  const select = (part, opts) => {
+    const { focus = false, push = true } = opts || {};
+    if (!parts.includes(part)) part = parts[0];
+    const changed = part !== current;
+    if (changed) cancelInlineConfirm();
+    current = part;
+    syncTabListAttrs(parts, current, tabPrefix, panelPrefix);
+    if (currentView === "settings" && settingsPart === outer && push && changed) {
+      history.pushState(null, "", location.pathname + hash());
+    }
+    if (focus && $(`${tabPrefix}-${current}`)) $(`${tabPrefix}-${current}`).focus();
+    return true;
+  };
+  const apply = (sub, opts) => {
+    const segs = String(sub || "").split("/").filter(Boolean);
+    const raw = segs[0] || parts[0];
+    const target = parts.includes(raw) ? raw : parts[0];
+    const normalize = Boolean(segs.length && (!parts.includes(raw) || raw === parts[0] || segs.length > 1));
+    select(target, { push: Boolean(opts && opts.push) });
+    if (normalize && currentView === "settings" && settingsPart === outer) {
+      history.replaceState(null, "", location.pathname + hash());
+    }
+    return true;
+  };
+  return { parts, tabPrefix, get: () => current, hash, select, apply };
+}
+
+const recordSub = makeSimpleSub({ outer: "record", parts: ["main", "merge", "name"], tabPrefix: "rstab", panelPrefix: "rspanel" });
+const aboutSub = makeSimpleSub({ outer: "about", parts: ["main", "export"], tabPrefix: "abstab", panelPrefix: "abspanel" });
+
+const ACCOUNT_PARTS = ["main", "password", "keys"];
+let accountPart = "main";
+let apiKeysEnabled = null;
+let accountNavSeq = 0;
+
+function allowedAccountParts() {
+  return apiKeysEnabled === false ? ["main", "password"] : ACCOUNT_PARTS;
+}
+
+function visibleAccountParts() {
+  return apiKeysEnabled === true ? ACCOUNT_PARTS : ["main", "password"];
+}
+
+function accountHash() {
+  return accountPart === "main" ? "#settings/account" : `#settings/account/${accountPart}`;
+}
+
+function mainAccountDirty() {
+  return Boolean(settingsLoaded && PART_FORMS.account && Object.keys(collectSettings("account")).length);
+}
+
+function passwordFormDirty() {
+  const form = $("password-form");
+  return Boolean(form && [...form.querySelectorAll("input")].some((i) => (i.type === "checkbox" ? i.checked !== i.defaultChecked : i.value)));
+}
+
+function accountSubDirty(part, nextPart) {
+  if (part === nextPart) return false;
+  if (part === "main") return mainAccountDirty();
+  if (part === "password") return passwordFormDirty();
+  return false;
+}
+
+function discardAccountSub(part) {
+  if (part === "main" && settingsLoaded) fillPart("account", settingsLoaded);
+  if (part === "password") $("password-form").reset();
+}
+
+async function selectAccountPart(part, opts) {
+  const { focus = false, push = true, force = false, trigger: optTrigger = null } = opts || {};
+  const allowed = allowedAccountParts();
+  if (!allowed.includes(part)) part = "main";
+  const trigger = optTrigger || $(`astab-${part}`);
+  if (!force && part !== accountPart && accountSubDirty(accountPart, part)) {
+    if (hasInlineConfirmFor(trigger)) {
+      activeInlineConfirm.okBtn.focus({ preventScroll: true });
+      return false;
+    }
+    const mySeq = ++accountNavSeq;
+    const ok = await confirmLeaveInnerPart("account-subtabs", () => discardAccountSub(accountPart), trigger);
+    if (!ok || mySeq !== accountNavSeq) {
+      if (focus && $(`astab-${accountPart}`)) $(`astab-${accountPart}`).focus();
+      return false;
+    }
+  }
+  const changed = part !== accountPart;
+  if (changed) cancelInlineConfirm();
+  accountPart = part;
+  syncTabListAttrs(ACCOUNT_PARTS, accountPart, "astab", "akpanel");
+  if (currentView === "settings" && settingsPart === "account" && push && changed) {
+    history.pushState(null, "", location.pathname + accountHash());
+  }
+  if (focus && $(`astab-${accountPart}`)) $(`astab-${accountPart}`).focus();
+  return true;
+}
+
+async function applyAccountSub(sub, opts) {
+  const { push = false, force = false, trigger = null } = opts || {};
+  const segs = String(sub || "").split("/").filter(Boolean);
+  const raw = segs[0] || "main";
+  const allowed = allowedAccountParts();
+  const target = allowed.includes(raw) ? raw : "main";
+  const normalize = Boolean(segs.length && (!allowed.includes(raw) || raw === "main" || segs.length > 1));
+  const ok = await selectAccountPart(target, { push, force, trigger });
+  if (ok && normalize && currentView === "settings" && settingsPart === "account") {
+    history.replaceState(null, "", location.pathname + accountHash());
+  }
+  return ok;
+}
+
+const STATIC_GENERAL_PARTS = ["main", "platform", "common"];
+let generalPart = "main";
+let disabledTabNotice = "";
+let toolsLoaded = [];
+let generalNavSeq = 0;
+
+function parsePartPath(part) {
+  const [top, ...rest] = String(part || "").split("/");
+  return [top, rest.join("/")];
+}
+
+function generalParts() {
+  return [...STATIC_GENERAL_PARTS, ...usablePlatforms().map((p) => p.id)];
+}
+
+function generalHash() {
+  if (generalPart === "main") return "#settings/general";
+  return `#settings/general/${encodeURIComponent(generalPart)}`;
+}
+
+async function applyGeneralSub(sub, opts) {
+  const { push = false, force = false, trigger = null } = opts || {};
+  const segs = String(sub || "").split("/").filter(Boolean);
+  let target = "main";
+  let nextNotice = "";
+  let normalize = false;
+
+  if (!segs.length || segs[0] === "main") {
+    target = "main";
+  } else if (segs[0] === "ext") {
+    target = "common";
+    normalize = true;
+  } else if (segs[0] === "common") {
+    target = "common";
+  } else if (segs[0] === "platform" && !segs[1]) {
+    target = "platform";
+  } else {
+    const pid = segs[0] === "platform" ? segs[1] : segs[0];
+    if (segs[0] === "platform") normalize = true;
+    if (pid === "common") {
+      target = "common";
+      normalize = true;
+    } else {
+      const plat = platforms.find((p) => p.id === pid);
+      if (plat && plat.enabled !== false) {
+        target = plat.id;
+      } else if (plat) {
+        target = "platform";
+        nextNotice = `${plat.name} 플랫폼이 꺼져 있습니다. 먼저 켜야 합니다.`;
+        normalize = true;
+      } else {
+        target = segs[0] === "platform" ? "platform" : "main";
+        normalize = true;
+      }
+    }
+  }
+
+  const ok = await selectGeneralPart(target, { push, force, trigger, notice: nextNotice });
+  if (ok && normalize && currentView === "settings" && settingsPart === "general") {
+    history.replaceState(null, "", location.pathname + generalHash());
+  }
+  return ok;
+}
+
+function syncGeneralTabAttrs() {
+  const parts = generalParts();
+  const active = parts.includes(generalPart) ? generalPart : "main";
+  for (const name of parts) {
+    const tab = $(`gstab-${name}`);
+    if (tab) {
+      tab.setAttribute("aria-selected", String(name === active));
+      tab.setAttribute("tabindex", name === active ? "0" : "-1");
+    }
+    const p = $(`gspanel-${name}`);
+    if (p) {
+      p.hidden = name !== active;
+      if (name === active && isExtSubtab(name)) {
+        for (const box of p.querySelectorAll(".extensions-list input")) box.checked = Boolean(extDraft[box.name]);
+      }
+    }
+  }
+}
+
+function applyGeneralPartDom(part, opts) {
+  const { focus = false, push = true, notice = "" } = opts || {};
+  const changed = part !== generalPart;
+  generalPart = part;
+  const noticeChanged = notice !== disabledTabNotice;
+  disabledTabNotice = notice;
+  if (part === "platform" && noticeChanged) renderPlatformList();
+  syncGeneralTabAttrs();
+  if (currentView === "settings" && settingsPart === "general" && push && changed) {
+    history.pushState(null, "", location.pathname + generalHash());
+  }
+  if (focus && $(`gstab-${part}`)) $(`gstab-${part}`).focus();
+}
+
+async function selectGeneralPart(part, opts) {
+  const { focus = false, push = true, force = false, trigger: optTrigger = null, notice = "" } = opts || {};
+  const parts = generalParts();
+  if (!parts.includes(part)) part = "main";
+  const trigger = optTrigger || $(`gstab-${part}`);
+  if (!force && part !== generalPart && generalSubDirty(generalPart, part)) {
+    if (hasInlineConfirmFor(trigger)) {
+      activeInlineConfirm.okBtn.focus({ preventScroll: true });
+      return false;
+    }
+    const mySeq = ++generalNavSeq;
+    const ok = await confirmLeaveGeneralPart(generalPart, trigger);
+    if (!ok || mySeq !== generalNavSeq) {
+      if (focus && $(`gstab-${generalPart}`)) $(`gstab-${generalPart}`).focus();
+      return false;
+    }
+  }
+  if (part !== generalPart) cancelInlineConfirm();
+  applyGeneralPartDom(part, { focus, push, notice });
   return true;
 }
 
 function settingsHash() {
+  const ext = SETTINGS_EXT_PARTS[settingsPart];
+  if (ext && ext.hash) return `#settings/${ext.hash()}`;
+  if (settingsPart === "record") return recordSub.hash();
+  if (settingsPart === "account") return accountHash();
+  if (settingsPart === "general") return generalHash();
+  if (settingsPart === "about") return aboutSub.hash();
   return `#settings/${settingsPart}`;
 }
 
-function selectSettingsPart(part, opts) {
-  const { force = false, focus = false } = opts || {};
-  if (!SETTINGS_PARTS.includes(part)) part = "record";
-  if (!force && part !== settingsPart && !confirmLeavePart(settingsPart)) {
-    if (focus) $(`stab-${settingsPart}`).focus();
+let settingsNavSeq = 0;
+
+async function selectSettingsPart(part, opts) {
+  const { force = false, focus = false, trigger: optTrigger = null } = opts || {};
+  const [top] = parsePartPath(part);
+  const target = SETTINGS_PARTS.includes(top) ? top : "record";
+  const trigger = optTrigger || $(`stab-${target}`);
+  if (!force && target !== settingsPart && partDirty(settingsPart) && hasInlineConfirmFor(trigger)) {
+    activeInlineConfirm.okBtn.focus({ preventScroll: true });
     return false;
   }
-  settingsPart = part;
+  const mySeq = ++settingsNavSeq;
+  if (!force && target !== settingsPart && partDirty(settingsPart)) {
+    const ok = await confirmLeavePart(settingsPart, trigger);
+    if (!ok || mySeq !== settingsNavSeq) {
+      if (focus) $(`stab-${settingsPart}`).focus();
+      return false;
+    }
+  }
+  cancelInlineConfirm();
+  settingsPart = target;
   for (const name of SETTINGS_PARTS) {
     const tab = $(`stab-${name}`);
-    tab.setAttribute("aria-selected", String(name === part));
-    tab.setAttribute("tabindex", name === part ? "0" : "-1");
-    $(`spanel-${name}`).hidden = name !== part;
+    tab.setAttribute("aria-selected", String(name === target));
+    tab.setAttribute("tabindex", name === target ? "0" : "-1");
+    $(`spanel-${name}`).hidden = name !== target;
   }
-  if (part === "about") loadAbout();
+  if (target === "record") recordSub.select(recordSub.get(), { push: false });
+  if (target === "account") {
+    selectAccountPart(accountPart, { push: false, force: true });
+    if (apiKeysEnabled !== null) loadApiKeys();
+  }
+  if (target === "general") selectGeneralPart(generalPart, { push: false });
+  if (target === "about") {
+    aboutSub.select(aboutSub.get(), { push: false });
+    loadAbout();
+  }
   if (currentView === "settings") history.replaceState(null, "", location.pathname + settingsHash());
-  if (focus) $(`stab-${part}`).focus();
+  if (focus) $(`stab-${target}`).focus();
   return true;
 }
 
 function bindSettingsTabs() {
   SETTINGS_PARTS.push(...[...document.querySelectorAll("[data-stab]")].map((tab) => tab.dataset.stab));
   for (const spec of Object.values(SETTINGS_EXT_PARTS)) if (spec.bind) spec.bind();
-  for (const name of SETTINGS_PARTS) $(`stab-${name}`).addEventListener("click", () => selectSettingsPart(name));
+  for (const name of SETTINGS_PARTS) {
+    $(`stab-${name}`).addEventListener("click", (ev) => selectSettingsPart(name, { trigger: ev.currentTarget }));
+  }
   const rf = $("settings-form");
   for (const name of ["filename_pattern", "filename_date_format", "filename_time_format"]) {
     rf[name].addEventListener(name === "filename_pattern" ? "input" : "change", showFilenameExample);
@@ -250,14 +597,38 @@ function bindSettingsTabs() {
     const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: SETTINGS_PARTS.length - 1 }[event.key];
     if (next === undefined) return;
     event.preventDefault();
-    selectSettingsPart(SETTINGS_PARTS[(next + SETTINGS_PARTS.length) % SETTINGS_PARTS.length], { focus: true });
+    const targetName = SETTINGS_PARTS[(next + SETTINGS_PARTS.length) % SETTINGS_PARTS.length];
+    selectSettingsPart(targetName, { focus: true, trigger: $(`stab-${targetName}`) });
   });
+  for (const [barId, sub] of [["record-subtabs", recordSub], ["about-subtabs", aboutSub]]) {
+    for (const name of sub.parts) {
+      $(`${sub.tabPrefix}-${name}`).addEventListener("click", (ev) => sub.select(name, { trigger: ev.currentTarget }));
+    }
+    bindInnerTabKeys(barId, () => sub.parts, sub.get, sub.select, sub.tabPrefix);
+  }
+  for (const name of ACCOUNT_PARTS) {
+    $(`astab-${name}`).addEventListener("click", (ev) => selectAccountPart(name, { trigger: ev.currentTarget }));
+  }
+  bindInnerTabKeys("account-subtabs", visibleAccountParts, () => accountPart, selectAccountPart, "astab");
+  for (const name of STATIC_GENERAL_PARTS) {
+    $(`gstab-${name}`).addEventListener("click", (ev) => selectGeneralPart(name, { trigger: ev.currentTarget }));
+  }
+  bindInnerTabKeys("general-subtabs", generalParts, () => generalPart, selectGeneralPart, "gstab");
   for (const part of SETTINGS_PARTS) {
     if (!PART_FORMS[part]) continue;
     $(PART_FORMS[part]).addEventListener("submit", async (event) => {
       event.preventDefault();
       const changes = collectSettings(part);
       if (!Object.keys(changes).length) { toast("바뀐 값이 없습니다"); return; }
+      // 조각 보관 기간이 10년(3650일)을 넘으면 오타일 수 있어 한 번 묻는다. 0은 무제한, 서버 상한은 36500일
+      const keepDays = Number(changes.merge_fragment_delete_days);
+      if (keepDays > 3650) {
+        const field = event.target.elements.merge_fragment_delete_days;
+        const ok = await inlineConfirm(field.closest("label") || field,
+          `조각 보관 기간을 ${keepDays}일(약 ${Math.round(keepDays / 365)}년)로 저장할까요? 10년이 넘습니다. 오래 남기려면 0(무제한 보관)을 쓸 수 있습니다.`,
+          "이대로 저장", { trigger: event.submitter || field });
+        if (!ok) return;
+      }
       const payload = await act(() => api("PATCH", "/api/settings", changes), "설정을 저장했습니다");
       if (payload) fillSettings(payload, part);
     });
@@ -271,9 +642,7 @@ function bindSettingsTabs() {
 async function loadSettings() {
   const payload = await act(() => api("GET", "/api/settings"));
   if (payload) fillSettings(payload);
-  showOptIn();
-  showGates();
-  loadTools();
+  await refreshPlatformsAndTools();
   loadApiKeys();
   for (const name of SETTINGS_PARTS) if (SETTINGS_EXT_PARTS[name] && SETTINGS_EXT_PARTS[name].load) SETTINGS_EXT_PARTS[name].load();
 }
@@ -286,15 +655,31 @@ const APIKEY_CONFIRM = {
 
 async function loadApiKeys() {
   const info = await api("GET", "/api/keys").catch(() => null);
+  const enabled = Boolean(info && info.enabled);
+  apiKeysEnabled = enabled;
   const group = $("apikeys-group");
-  group.hidden = !(info && info.enabled);
-  if (group.hidden) return;
+  group.hidden = !enabled;
+  const keysTab = $("astab-keys");
+  if (keysTab) keysTab.hidden = !enabled;
+  if (!enabled) {
+    if (accountPart === "keys") {
+      await applyAccountSub("main", { push: false, force: true });
+      if (currentView === "settings" && settingsPart === "account") {
+        history.replaceState(null, "", location.pathname + settingsHash());
+      }
+    }
+    return;
+  }
   const when = (v) => (v ? formatWhen(v) : "");
-  $("apikeys-table").tBodies[0].replaceChildren(...info.keys.map((k) => el("tr", {},
-    el("td", { text: k.name }), el("td", { text: k.scope_label }), el("td", {}, el("code", { text: k.prefix })),
-    el("td", { text: when(k.created_at) }), el("td", { text: k.expires_at ? when(k.expires_at) + (k.expired ? " (만료됨)" : "") : "없음" }),
-    el("td", { text: k.last_used_at ? `${when(k.last_used_at)} (${k.uses}번)` : "쓴 적 없음" }),
-    el("td", {}, el("button", { class: "btn danger", type: "button", text: "폐기", onclick: () => revokeApiKey(k) })))));
+  $("apikeys-table").tBodies[0].replaceChildren(...info.keys.map((k) => {
+    const tr = el("tr", {},
+      el("td", { text: k.name }), el("td", { text: k.scope_label }), el("td", {}, el("code", { text: k.prefix })),
+      el("td", { text: when(k.created_at) }), el("td", { text: k.expires_at ? when(k.expires_at) + (k.expired ? " (만료됨)" : "") : "없음" }),
+      el("td", { text: k.last_used_at ? `${when(k.last_used_at)} (${k.uses}번)` : "쓴 적 없음" }));
+    const revBtn = el("button", { class: "btn danger", type: "button", text: "폐기", onclick: () => revokeApiKey(k, revBtn, tr) });
+    tr.append(el("td", {}, revBtn));
+    return tr;
+  }));
   $("apikeys-form").querySelector("button[type=submit]").disabled = info.keys.length >= info.max;
   $("apikeys-result").textContent = info.keys.length >= info.max ? `키는 ${info.max}개까지 만들 수 있습니다.` : "";
 }
@@ -303,7 +688,8 @@ async function issueApiKey(event) {
   event.preventDefault();
   const form = event.target;
   const body = { name: form.name.value.trim(), scope: form.scope.value, expiry: form.expiry.value };
-  if (!confirm(APIKEY_CONFIRM[body.scope])) return;
+  const btn = form.querySelector("button[type=submit]");
+  if (!(await inlineConfirm(form.querySelector(".form-actions") || form, APIKEY_CONFIRM[body.scope], "발급", { trigger: btn }))) return;
   const res = await act(() => api("POST", "/api/keys", body), "접근 키를 발급했습니다");
   if (!res) return;
   form.reset();
@@ -312,8 +698,11 @@ async function issueApiKey(event) {
   loadApiKeys();
 }
 
-async function revokeApiKey(k) {
-  if (!confirm(`접근 키 "${k.name}"을(를) 폐기할까요? 이 키를 쓰는 프로그램은 곧바로 접근할 수 없게 됩니다.`)) return;
+async function revokeApiKey(k, btn, row) {
+  const ok = await inlineConfirm(row || $("apikeys-table"),
+    `접근 키 "${k.name}"을(를) 폐기할까요? 이 키를 쓰는 프로그램은 곧바로 접근할 수 없게 됩니다.`,
+    "폐기", { danger: true, trigger: btn || row });
+  if (!ok) return;
   if (await act(() => api("DELETE", `/api/keys/${encodeURIComponent(k.id)}`), "접근 키를 폐기했습니다")) loadApiKeys();
 }
 
@@ -343,12 +732,22 @@ function loadAbout() {
   aboutLoading = (async () => {
     try {
       const info = await api("GET", "/api/about");
-      const groups = info.groups.map((g) => aboutGroup(g.title, g.rows));
+      const leftTitles = new Set(["프로그램", "실행 환경"]);
+      const left = [];
+      const right = [];
+      for (const g of info.groups) (leftTitles.has(g.title) ? left : right).push(aboutGroup(g.title, g.rows));
       // 켜진 확장: 이름·판과 확장이 밝힌 줄
       const extRows = (info.extensions || []).flatMap((x) => [{ label: x.title, value: `판 ${x.version}` },
         ...x.rows.map((r) => ({ label: `${x.title} · ${r.label}`, value: r.value }))]);
-      if (extRows.length) groups.push(aboutGroup("켜진 확장", extRows));
-      $("about-list").replaceChildren(...groups);
+      if (extRows.length) right.push(aboutGroup("켜진 확장", extRows));
+      if (left.length && right.length) {
+        $("about-list").replaceChildren(
+          el("div", { class: "about-col" }, ...left),
+          el("div", { class: "about-col" }, ...right),
+        );
+      } else {
+        $("about-list").replaceChildren(...left, ...right);
+      }
     } catch (e) {
       $("about-list").replaceChildren(el("p", { class: "about-error", text: `판 정보를 읽지 못했습니다: ${e.message}` }));
     } finally {
@@ -362,9 +761,16 @@ function loadAbout() {
 // "더 가리기"를 켤 때 한 번 묻는다. 취소하면 꺼진 채로 둔다. 끌 때는 묻지 않는다
 const STRICT_EXPORT_CONFIRM = "더 가리기를 켜면 로그에서 채널·제목·파일 이름과 문장 같은 값이 빠져 문제 분석이 어려워집니다. 그래도 켤까요?";
 
-function confirmStrictExport() {
+async function confirmStrictExport() {
   const box = $("export-strict");
-  if (box.checked && !confirm(STRICT_EXPORT_CONFIRM)) box.checked = false;
+  if (!box.checked) {
+    cancelInlineConfirmFor(box);
+    return;
+  }
+  const ok = await inlineConfirm(box.closest(".export-row") || box.closest("label"), STRICT_EXPORT_CONFIRM, "켜기", {
+    danger: true, trigger: box,
+  });
+  if (!ok) box.checked = false;
 }
 
 async function exportLogs(event) {
@@ -401,68 +807,201 @@ async function exportLogs(event) {
   }
 }
 
-// ---- 플랫폼별 확인 간격 ----
-async function showGates() {
-  try { // 지금 채널 수로 셈한 한 바퀴 시간을 보이려고 새로 받는다
-    const info = await api("GET", "/api/platforms");
-    if (info && Array.isArray(info.platforms)) platforms = info.platforms;
-  } catch (e) { /* 받지 못하면 처음 받은 값으로 보인다 */ }
-  const list = usablePlatforms().filter((p) => p.gate);
-  $("gate-group").hidden = list.length === 0;
-  $("gate-rows").replaceChildren(...list.map(gateRow));
+// ---- 일반 서브탭: 플랫폼(켜기·끄기), 공통(무관 확장), 켜진 플랫폼(이 플랫폼의 확장·감시 주기·외부 도구) ----
+async function refreshPlatformsAndTools() {
+  const [pInfo, tInfo, eInfo] = await Promise.all([
+    api("GET", "/api/platforms").catch(() => null),
+    api("GET", "/api/tools").catch(() => null),
+    api("GET", "/api/extensions").catch(() => null),
+  ]);
+  if (pInfo && Array.isArray(pInfo.platforms)) platforms = pInfo.platforms;
+  toolsLoaded = (tInfo && Array.isArray(tInfo.tools)) ? tInfo.tools : [];
+  if (eInfo && Array.isArray(eInfo.extensions)) {
+    extensionsInfo = eInfo;
+    syncExtDraft(false);
+  }
+  renderGeneralSubtabs();
+  renderGeneralPanels();
 }
 
-function gateRow(p) {
+function renderGeneralSubtabs() {
+  const bar = $("general-subtabs");
+  if (!bar) return;
+  for (const btn of [...bar.querySelectorAll("[data-dynamic-plat]")]) btn.remove();
+  for (const p of usablePlatforms()) {
+    const btn = el("button", {
+      class: "subtab", id: `gstab-${p.id}`, type: "button", role: "tab",
+      dataset: { gstab: p.id, dynamicPlat: "1" }, "aria-controls": `gspanel-${p.id}`,
+      "aria-selected": "false", tabindex: "-1", text: p.name,
+    });
+    btn.addEventListener("click", (ev) => selectGeneralPart(p.id, { trigger: ev.currentTarget }));
+    bar.append(btn);
+  }
+  if (!generalParts().includes(generalPart)) generalPart = "main";
+  syncGeneralTabAttrs();
+}
+
+function renderPlatformList() {
+  const listHost = $("platform-list-host");
+  if (!listHost) return;
+  const notice = disabledTabNotice
+    ? el("p", { id: "platform-disabled-notice", class: "banner inline", role: "status", text: disabledTabNotice })
+    : null;
+  const rows = platforms.length
+    ? [el("section", { class: "panel platform-list-panel" }, ...platforms.map(platformStatusSection))]
+    : [el("p", { class: "muted", text: "등록된 플랫폼이 없습니다" })];
+  listHost.replaceChildren(...(notice ? [notice, ...rows] : rows));
+}
+
+function renderGeneralPanels() {
+  renderPlatformList();
+  const commonHost = $("common-card-host");
+  if (commonHost) commonHost.replaceChildren(commonCard());
+  const dynHost = $("general-platform-panels");
+  if (dynHost) {
+    dynHost.replaceChildren(...usablePlatforms().map((p) => el("div", {
+      id: `gspanel-${p.id}`, class: "subpanel inner-subpanel", role: "tabpanel",
+      "aria-labelledby": `gstab-${p.id}`, tabindex: "0", hidden: generalPart !== p.id,
+    }, platformCard(p))));
+  }
+  syncGeneralTabAttrs();
+}
+
+function commonCard() {
+  const commonExts = extensionList().filter((x) => extensionGroupKey(x) === "common");
+  const body = commonExts.length
+    ? extensionsFormSection(commonExts, "common", false)
+    : el("p", { class: "muted", text: "등록된 공통 확장이 없습니다." });
+  return el("section", {
+    class: "panel platform-card", id: "plat-card-common", dataset: { platform: "common" },
+  },
+  el("div", { class: "platform-card-head" }, el("h2", { text: "공통" })),
+  body);
+}
+
+function platformCard(p) {
+  const on = p.enabled !== false;
+  const children = [];
+  const myExts = extensionList().filter((x) => extensionGroupKey(x) === p.id);
+  if (myExts.length) {
+    children.push(el("div", { class: `platform-extensions${on ? "" : " is-off"}`, dataset: { extGroup: p.id } },
+      el("h3", { text: "이 플랫폼의 확장" }),
+      on ? null : el("p", { class: "muted platform-note-off", text: "먼저 이 플랫폼을 켜야 합니다." }),
+      extensionsFormSection(myExts, p.id, !on)));
+  }
+  if (p.gate) children.push(platformGateSection(p));
+  const myTools = toolsLoaded.filter((t) => t.platform === p.id);
+  if (myTools.length) {
+    children.push(el("div", { class: "platform-tools" },
+      el("h3", { text: "외부 도구" }),
+      ...myTools.map(toolPanel)));
+  }
+  if (!children.length) children.push(el("p", { class: "muted", text: "이 플랫폼에 설정할 항목이 없습니다." }));
+  return el("section", {
+    class: "panel platform-card", id: `plat-card-${p.id}`, dataset: { platform: p.id },
+  }, ...children);
+}
+
+function platformStatusSection(p) {
+  const n = p.notice || {};
+  const on = p.enabled !== false;
+  const result = el("span", { class: "muted", dataset: { result: "" } });
+  // 끌 수 없는 까닭은 오류가 아니라 안내라서 경고색 글로, 요청이 실패한 까닭만 오류색으로 보인다
+  const blockNote = el("p", { class: "platform-note", text: (on && p.disable_blocked) || "", hidden: !(on && p.disable_blocked) });
+  const cardErr = el("p", { class: "form-error platform-error", role: "alert", hidden: true });
+  // 켜짐·꺼짐은 제목 옆 배지가 보이므로, 따로 적을 까닭이 있을 때만 상태 글을 둔다
+  const status = !on && n.blocked ? `켤 수 없습니다: ${n.blocked}` : "";
+  const canToggle = Boolean(p.opt_in || p.opt_out);
+  let btn = null;
+  let actions = null;
+  if (canToggle) {
+    if (on) {
+      btn = el("button", {
+        class: "btn", type: "button", text: n.disable_label || "끄기",
+        disabled: Boolean(p.disable_blocked),
+        title: p.disable_blocked || "",
+        onclick: async () => {
+          const ok = await inlineConfirm(actions, n.disable_confirm || "끌까요?", n.disable_label || "끄기", {
+            danger: true, trigger: btn,
+          });
+          if (!ok) return;
+          cardErr.hidden = true;
+          try {
+            await api("POST", `/api/platforms/${encodeURIComponent(p.id)}/disable`);
+            location.reload();
+          } catch (e) {
+            cardErr.textContent = e.message;
+            cardErr.hidden = false;
+            toast(e.message, true);
+          }
+        },
+      });
+    } else if (!n.blocked) {
+      btn = el("button", {
+        class: "btn primary", type: "button", text: n.enable_label || "사용",
+        onclick: async () => {
+          if (p.opt_in) {
+            openOptInNotice(p, result);
+            return;
+          }
+          const ok = await inlineConfirm(actions, n.enable_confirm || `${p.name}을(를) 켤까요?`, n.enable_label || "켜기", {
+            trigger: btn,
+          });
+          if (!ok) return;
+          cardErr.hidden = true;
+          try {
+            await api("POST", `/api/platforms/${encodeURIComponent(p.id)}/enable`, { agree: true });
+            location.reload();
+          } catch (e) {
+            cardErr.textContent = e.message;
+            cardErr.hidden = false;
+            toast(e.message, true);
+          }
+        },
+      });
+    }
+    if (btn) actions = el("div", { class: "row form-actions" }, btn, result);
+  }
+  return el("div", { class: "optin-row", dataset: { optin: p.id } },
+    el("div", { class: "platform-card-head" },
+      el("h2", { text: p.name }),
+      el("span", { class: on ? "badge ok" : "badge", text: on ? "켜짐" : "꺼짐" })),
+    status ? el("p", { class: "muted platform-status", text: status }) : null,
+    actions,
+    blockNote,
+    cardErr);
+}
+
+function platformGateSection(p) {
+  const on = p.enabled !== false;
   const g = p.gate;
-  const scan = el("input", { type: "number", min: "10", max: "3600", step: "1", "aria-label": `${p.name} 스캔 주기(초)` });
-  const gap = el("input", { type: "number", min: "1", max: "600", step: "0.5", "aria-label": `${p.name} 채널 사이 간격(초)` });
+  const scan = el("input", { type: "number", min: "10", max: "3600", step: "1",
+    "aria-label": `${p.name} 스캔 주기(초)`, disabled: !on });
+  const gap = el("input", { type: "number", min: "1", max: "600", step: "0.5",
+    "aria-label": `${p.name} 채널 사이 간격(초)`, disabled: !on });
   scan.value = g.scan;
   gap.value = g.gap;
   const warn = (text) => el("p", { class: "form-error field-note", text, hidden: !text });
   const scanWarn = warn(g.warnings.scan);
   const gapWarn = warn(g.warnings.gap);
-  const cycle = el("p", { class: "muted field-note", text: `지금 감시 중인 채널 ${g.channels}개: 한 바퀴 약 ${g.cycle}초${g.note ? ` · ${g.note}` : ""}` });
+  const cycle = el("p", { class: "muted field-note",
+    text: `지금 감시 중인 채널 ${g.channels}개: 한 바퀴 약 ${g.cycle}초${g.note ? ` · ${g.note}` : ""}` });
   const result = el("span", { class: "muted" });
-  const save = el("button", { class: "btn primary", type: "button", text: "저장", onclick: async () => {
+  const save = el("button", { class: "btn primary", type: "button", text: "저장", disabled: !on });
+  const actions = el("div", { class: "row form-actions" }, save, result);
+  save.addEventListener("click", async () => {
     const body = { scan: Number(scan.value), gap: Number(gap.value) };
     // 경고 범위로 저장하려 하면 확인을 받는다
-    if ((body.scan <= 30 || body.gap < 5) && !confirm(p.gate_warning)) return;
+    if ((body.scan <= 30 || body.gap < 5) && !(await inlineConfirm(actions, p.gate_warning, "저장", { danger: true, trigger: save }))) return;
     const res = await act(() => api("PUT", `/api/platforms/${encodeURIComponent(p.id)}/gate`, body), "다음 바퀴부터 적용합니다");
-    if (res) { p.gate = res; showGates(); }
-  } });
-  return el("div", { class: "gate-row", dataset: { gate: p.id } },
-    el("h3", { text: p.name }),
+    if (res) { p.gate = res; refreshPlatformsAndTools(); }
+  });
+  return el("div", { class: `gate-row platform-gate${on ? "" : " is-off"}`, dataset: { gate: p.id } },
+    el("h3", { text: "감시 주기" }),
+    on ? null : el("p", { class: "muted platform-note-off", text: "켜면 적용됩니다." }),
     el("div", { class: "grid" }, el("label", {}, "스캔 주기(초, 10~3600)", scan, scanWarn),
       el("label", {}, "채널 사이 간격(초, 1~600)", gap, gapWarn)),
-    cycle, el("div", { class: "row form-actions" }, save, result));
-}
-
-// ---- 켜야 쓰는 플랫폼 ----
-// 켜고 끄는 플랫폼은 "플랫폼" 묶음 하나에 나란히 보인다
-function showOptIn() {
-  const list = platforms.filter((p) => p.opt_in);
-  const box = $("optin-group");
-  box.hidden = list.length === 0;
-  box.replaceChildren(el("section", { class: "panel", id: "platforms-panel" }, el("h2", { text: "플랫폼" }),
-    ...list.map(optInRow)));
-}
-
-function optInRow(p) {
-  const n = p.notice || {};
-  const result = el("span", { class: "muted", dataset: { result: "" } });
-  const status = p.enabled ? "켜져 있습니다" : (n.blocked ? `켤 수 없습니다: ${n.blocked}` : "꺼져 있습니다");
-  const enable = el("button", { class: "btn primary", type: "button", text: n.enable_label || "사용",
-    onclick: () => openOptInNotice(p, result) });
-  const disable = el("button", { class: "btn", type: "button", text: n.disable_label || "끄기",
-    onclick: async () => {
-      if (!confirm(n.disable_confirm || "끌까요?")) return;
-      const r = await act(() => api("POST", `/api/platforms/${encodeURIComponent(p.id)}/disable`));
-      if (r) location.reload(); // 플랫폼 목록이 바뀌었으므로 화면을 새로 그린다
-    } });
-  return el("div", { class: "optin-row", dataset: { optin: p.id } },
-    el("h3", { text: p.name }),
-    el("p", { class: "muted", text: status }),
-    el("div", { class: "row form-actions" }, p.enabled ? disable : (n.blocked ? null : enable), result));
+    cycle, actions);
 }
 
 // 고지 창. 동의하면 서버가 자체 점검을 하고 통과해야 켜진다
@@ -496,33 +1035,29 @@ function openOptInNotice(p, result) {
 }
 
 // ---- 외부 도구. 지금 쓰는 판과 출처, 기본 판, 받아 두고 아직 적용되지 않은 판, 마지막 갱신 ----
-async function loadTools() {
-  let data;
-  try { data = await api("GET", "/api/tools"); } catch (e) { return; }
-  const box = $("tools-group");
-  const tools = (data && data.tools) || [];
-  box.hidden = tools.length === 0;
-  box.replaceChildren(...tools.map(toolPanel));
-}
-
 function toolPanel(t) {
   const kv = (label, value) => el("div", { class: "kv" }, el("span", { text: label }), el("span", { text: value || "—" }));
   const last = t.last_update
     ? `${formatWhen(t.last_update.at, { seconds: true })} · ${t.last_update.message || t.last_update.result}` : "";
   const result = el("span", { class: "muted", dataset: { result: "" } });
-  const buttons = (t.actions || []).map((a) => el("button", {
-    class: a.id === "update" ? "btn primary" : "btn", type: "button", text: a.label, disabled: t.running || null,
-    onclick: async (event) => {
-      if (!confirm(a.confirm)) return;
-      event.target.disabled = true;
-      result.textContent = a.id === "update" ? "받는 중…(1분쯤 걸릴 수 있습니다)" : "되돌리는 중…";
-      const r = await act(() => api("POST", `/api/tools/${encodeURIComponent(t.name)}/${a.id}`));
-      result.textContent = r ? r.message : "";
-      loadTools();
-    },
-  }));
+  const btnRow = t.actions && t.actions.length ? el("div", { class: "row" }) : null;
+  const buttons = (t.actions || []).map((a) => {
+    const b = el("button", {
+      class: a.id === "update" ? "btn primary" : "btn", type: "button", text: a.label, disabled: t.running || null,
+      onclick: async () => {
+        if (!(await inlineConfirm(btnRow, a.confirm, a.label, { trigger: b }))) return;
+        b.disabled = true;
+        result.textContent = a.id === "update" ? "받는 중…(1분쯤 걸릴 수 있습니다)" : "되돌리는 중…";
+        const r = await act(() => api("POST", `/api/tools/${encodeURIComponent(t.name)}/${a.id}`));
+        result.textContent = r ? r.message : "";
+        refreshPlatformsAndTools();
+      },
+    });
+    return b;
+  });
+  if (btnRow) btnRow.append(...buttons, result);
   return el("section", { class: "panel", dataset: { tool: t.name } },
-    el("h2", { text: t.name }),
+    el("h4", { text: t.name }),
     el("div", { class: "kvs" },
       kv("지금 쓰는 판", t.version ? `${t.version} (${t.source})` : t.source),
       kv("설치된 기본 판", t.default_version),
@@ -530,59 +1065,147 @@ function toolPanel(t) {
       kv("마지막 갱신", last)),
     t.note ? el("p", { class: "muted", text: t.note }) : null,
     t.enabled ? null : el("p", { class: "muted", text: "교체 기능이 꺼져 있습니다(환경변수). 설치된 판만 씁니다." }),
-    buttons.length ? el("div", { class: "row" }, ...buttons, result) : null);
+    btnRow);
 }
 
 // ---- 확장 켜고 끄기 ----
-// 등록된 확장이 없으면 묶음을 보이지 않는다. 바꾸면 다음 서버 시작부터 먹는다
-function showExtensions(info) {
-  const list = (info && Array.isArray(info.extensions)) ? info.extensions : [];
-  $("extensions-group").hidden = list.length === 0;
-  if (!list.length) return;
-  const titles = Object.fromEntries(list.map((x) => [x.name, x.title]));
-  $("extensions-list").replaceChildren(...list.map((x) => {
-    const box = el("input", { type: "checkbox", name: x.name });
-    box.checked = x.enabled;
-    // 필요한 확장이 꺼져 있으면 켤 수 없고, 다른 확장이 필요로 하는 확장을 끄면 함께 꺼진다고 묻는다
-    box.addEventListener("change", () => onExtensionToggle(box, x, list, titles));
-    const needs = x.requires.length ? `필요한 확장: ${x.requires.map((n) => titles[n] || n).join(", ")}` : "";
-    const platforms = (x.requires_platforms || []).length ? `필요한 플랫폼: ${x.requires_platforms.join(", ")}` : ""; //
-    return el("div", { class: "ext-row" },
-      el("label", { class: "check" }, box, `${x.title} ${x.version}`),
-      el("p", { class: "muted field-note", text: [x.description, needs, platforms].filter(Boolean).join(" ") }));
-  }));
-  $("extensions-note").textContent = info.restart_needed ? `${info.note}. 지금 서버에 적용된 것과 다릅니다.` : `${info.note}.`;
+// requires_platforms를 기준으로 공통 또는 해당 플랫폼 카드 안에 배치한다. 바꾸면 다음 서버 시작부터 먹는다
+let extDraft = {};
+
+function extensionList() {
+  return (extensionsInfo && Array.isArray(extensionsInfo.extensions)) ? extensionsInfo.extensions : [];
+}
+
+function extDirty() {
+  return extensionList().some((x) => Boolean(extDraft[x.name]) !== Boolean(x.enabled));
+}
+
+function syncExtDraft(force = false) {
+  if (!force && extDirty()) return;
+  extDraft = Object.fromEntries(extensionList().map((x) => [x.name, Boolean(x.enabled)]));
+}
+
+function extensionGroupKey(x) {
+  const ids = Array.isArray(x.requires_platform_ids)
+    ? x.requires_platform_ids
+    : (x.requires_platforms || []).map((name) => {
+        const found = platforms.find((p) => p.id === name || p.name === name);
+        return found ? found.id : name;
+      });
+  if (ids.length === 1 && platforms.some((p) => p.id === ids[0])) return ids[0];
+  return "common";
+}
+
+function groupLabel(key) {
+  if (key === "common") return "공통";
+  const found = platforms.find((p) => p.id === key);
+  return found ? found.name : key;
+}
+
+function extensionLocationLabel(ext, fromGroupKey) {
+  const targetKey = extensionGroupKey(ext);
+  const title = ext.title || ext.name;
+  return targetKey !== fromGroupKey ? `${groupLabel(targetKey)} › ${title}` : title;
 }
 
 function extensionBox(name) {
-  return $("extensions-list").querySelector(`input[name="${name}"]`);
+  const root = $("spanel-general");
+  return root ? root.querySelector(`.extensions-list input[name="${name}"]`) : null;
 }
 
-function onExtensionToggle(box, ext, list, titles) {
+function extensionsFormSection(exts, groupKey, disabled = false) {
+  const list = extensionList();
+  const titles = Object.fromEntries(list.map((x) => [x.name, x.title || x.name]));
+  const items = exts.map((x) => {
+    const box = el("input", { type: "checkbox", name: x.name, disabled });
+    box.checked = Boolean(extDraft[x.name]);
+    // 필요한 확장이 꺼져 있으면 켤 수 없고, 다른 확장이 필요로 하는 확장을 끄면 함께 꺼진다고 묻는다
+    box.addEventListener("change", () => onExtensionToggle(box, x, list, groupKey));
+    const needs = x.requires.length ? `필요한 확장: ${x.requires.map((n) => {
+      const dep = list.find((item) => item.name === n);
+      return dep ? extensionLocationLabel(dep, groupKey) : (titles[n] || n);
+    }).join(", ")}` : "";
+    const reqPlatforms = groupKey === "common" && (x.requires_platforms || []).length
+      ? `필요한 플랫폼: ${x.requires_platforms.join(", ")}` : ""; //
+    return el("div", { class: "ext-row", dataset: { ext: x.name } },
+      el("label", { class: "check" }, box, `${x.title} ${x.version}`),
+      el("p", { class: "muted ext-desc", text: [x.description, needs, reqPlatforms].filter(Boolean).join(" ") }));
+  });
+  // 저장한 설정이 아직 서버에 적용되지 않았을 때만 안내한다(켜고 끄는 규칙은 저장할 때 확인 줄로 묻는다)
+  const noteText = extensionsInfo && extensionsInfo.restart_needed
+    ? "저장한 확장 설정이 아직 적용되지 않았습니다. 서버를 다시 시작하면 적용됩니다." : "";
+  const form = el("form", { class: "extensions-form", autocomplete: "off" },
+    el("div", { class: "extensions-list grid" }, ...items),
+    el("p", { id: "extensions-note", class: "muted extensions-note", text: noteText, hidden: !noteText }),
+    el("div", { class: "row form-actions" },
+      el("button", { class: "btn primary", type: "submit", text: "확장 설정 저장", disabled })));
+  form.addEventListener("submit", saveExtensions);
+  return form;
+}
+
+async function onExtensionToggle(box, ext, list, currentGroupKey) {
+  const titles = Object.fromEntries(list.map((x) => [x.name, x.title || x.name]));
+  const ref = (name) => {
+    const target = list.find((item) => item.name === name);
+    return target ? extensionLocationLabel(target, currentGroupKey) : (titles[name] || name);
+  };
   if (box.checked) {
-    const missing = ext.requires.filter((n) => !(extensionBox(n) && extensionBox(n).checked));
+    cancelInlineConfirmFor(box);
+    const missing = ext.requires.filter((n) => !extDraft[n]);
     if (missing.length) {
       box.checked = false;
-      toast(`${ext.title} 확장은 ${missing.map((n) => titles[n] || n).join(", ")} 확장이 켜져 있어야 켤 수 있습니다`, true);
+      extDraft[ext.name] = false;
+      toast(`${ext.title} 확장은 ${missing.map(ref).join(", ")} 확장이 켜져 있어야 켤 수 있습니다`, true);
+      return;
     }
+    extDraft[ext.name] = true;
     return;
   }
   const dependents = [];
   const todo = [ext.name];
   while (todo.length) {
     const cur = todo.pop();
-    for (const x of list) if (x.requires.includes(cur) && extensionBox(x.name).checked && !dependents.includes(x.name)) { dependents.push(x.name); todo.push(x.name); }
+    for (const x of list) {
+      if (x.requires.includes(cur) && extDraft[x.name] && !dependents.includes(x.name)) {
+        dependents.push(x.name);
+        todo.push(x.name);
+      }
+    }
   }
-  if (!dependents.length) return;
-  if (!confirm(`${ext.title} 확장을 끄면 ${dependents.map((n) => titles[n] || n).join(", ")} 확장도 함께 꺼집니다. 끌까요?`)) { box.checked = true; return; }
-  for (const name of dependents) extensionBox(name).checked = false;
+  if (!dependents.length) {
+    extDraft[ext.name] = false;
+    return;
+  }
+  const ok = await inlineConfirm(box.closest(".ext-row") || box.closest("label"),
+    `${ext.title} 확장을 끄면 ${dependents.map(ref).join(", ")} 확장도 함께 꺼집니다. 끌까요?`,
+    "함께 끄기", { danger: true, trigger: box });
+  if (!ok) {
+    box.checked = true;
+    extDraft[ext.name] = true;
+    return;
+  }
+  extDraft[ext.name] = false;
+  for (const name of dependents) {
+    extDraft[name] = false;
+    const depBox = extensionBox(name);
+    if (depBox) depBox.checked = false;
+  }
 }
 
 async function saveExtensions(event) {
   event.preventDefault();
-  const enabled = [...$("extensions-list").querySelectorAll("input")].filter((x) => x.checked).map((x) => x.name);
-  const info = await act(() => api("PUT", "/api/extensions", { enabled }), "확장 설정을 저장했습니다. 다음 서버 시작부터 적용됩니다");
-  if (info) { extensionsInfo = info; showExtensions(info); }
+  const enabled = extensionList().filter((x) => Boolean(extDraft[x.name])).map((x) => x.name);
+  const submit = event.submitter || event.target.querySelector("button[type=submit]");
+  const ok = await inlineConfirm(submit.closest(".form-actions") || submit,
+    "확장을 켜거나 끈 것은 서버를 다시 시작해야 적용됩니다. 지금은 설정만 저장하고, 다음에 서버가 시작될 때 반영됩니다. 저장할까요?",
+    "저장", { trigger: submit });
+  if (!ok) return;
+  const info = await act(() => api("PUT", "/api/extensions", { enabled }), "확장 설정을 저장했습니다. 서버를 다시 시작하면 적용됩니다");
+  if (info) {
+    extensionsInfo = info;
+    syncExtDraft(true);
+    renderGeneralPanels();
+  }
 }
 
 function bindSettings() {
@@ -620,28 +1243,72 @@ function bindSettings() {
     const res = await act(() => api("POST", "/api/account/password", { current: form.current.value, new: form.new.value,
       revoke_keys: !!(form.revoke_keys && form.revoke_keys.checked) }));
     form.reset();
-    if (res) { alert("비밀번호를 바꿨습니다. 다시 로그인하십시오."); location.replace("/login"); }
+    if (res) {
+      const submitBtn = form.querySelector("button[type=submit]");
+      if (submitBtn) submitBtn.disabled = true;
+      const pwRes = $("password-result");
+      if (pwRes) {
+        pwRes.setAttribute("role", "alert");
+        pwRes.textContent = "비밀번호를 바꿨습니다. 다시 로그인하십시오.";
+      }
+      setTimeout(() => { leavingPage(); location.replace("/login"); }, 800);
+    }
   });
-  $("extensions-form").addEventListener("submit", saveExtensions);
   $("apikeys-form").addEventListener("submit", issueApiKey);
   $("apikeys-copy").addEventListener("click", copyApiKey);
-  showExtensions(extensionsInfo);
+  syncExtDraft(true);
+  renderGeneralSubtabs();
+  renderGeneralPanels();
 }
 
 registerView("settings", {
   load: loadSettings,
   bind: bindSettings,
   // 저장하지 않은 변경이 있으면 다른 메뉴로 가기 전에 확인을 받는다
-  leave: () => confirmLeavePart(settingsPart),
+  leave: (_nextView, trigger) => confirmLeavePart(settingsPart, trigger),
   enter(again) {
     selectSettingsPart(settingsPart, { force: true });
     return !(again && SETTINGS_PARTS.some(partDirty)); // 고치던 값을 다시 읽어 덮지 않는다
   },
   hash: () => settingsHash(),
   fromHash(part, viaHashChange) {
-    if (SETTINGS_PARTS.includes(part) && !(viaHashChange && partDirty(settingsPart))) settingsPart = part;
+    const [top, sub] = parsePartPath(part);
+    if (SETTINGS_PARTS.includes(top) && !(viaHashChange && top !== settingsPart && partDirty(settingsPart))) {
+      settingsPart = top;
+      if (top === "record") recordSub.apply(sub, { push: false });
+      else if (top === "account") applyAccountSub(sub, { push: false, force: !viaHashChange });
+      else if (top === "general") applyGeneralSub(sub, { push: false, force: !viaHashChange });
+      else if (top === "about") aboutSub.apply(sub, { push: false });
+      else if (SETTINGS_EXT_PARTS[top] && SETTINGS_EXT_PARTS[top].fromHash) SETTINGS_EXT_PARTS[top].fromHash(sub);
+    }
   },
-  hashChange(part) {
-    if (!selectSettingsPart(part)) history.replaceState(null, "", location.pathname + settingsHash());
+  async hashChange(part) {
+    const [top, sub] = parsePartPath(part);
+    if (top === settingsPart) {
+      if (top === "record") {
+        recordSub.apply(sub, { push: false });
+      } else if (top === "account") {
+        const ok = await applyAccountSub(sub, { push: false, trigger: `hash:settings/${part}` });
+        if (!ok) history.replaceState(null, "", location.pathname + settingsHash());
+      } else if (top === "general") {
+        const ok = await applyGeneralSub(sub, { push: false, trigger: `hash:settings/${part}` });
+        if (!ok) history.replaceState(null, "", location.pathname + settingsHash());
+      } else if (top === "about") {
+        aboutSub.apply(sub, { push: false });
+      } else if (SETTINGS_EXT_PARTS[top] && SETTINGS_EXT_PARTS[top].hashChange) SETTINGS_EXT_PARTS[top].hashChange(sub);
+      else if (!(await selectSettingsPart(top))) history.replaceState(null, "", location.pathname + settingsHash());
+      return;
+    }
+    if (SETTINGS_PARTS.includes(top) && partDirty(settingsPart)) {
+      history.replaceState(null, "", location.pathname + settingsHash());
+      const ok = await confirmLeavePart(settingsPart, `hash:settings/${part}`);
+      if (!ok) return;
+    }
+    if (top === "record") recordSub.apply(sub, { push: false });
+    else if (top === "account") await applyAccountSub(sub, { push: false, force: true });
+    else if (top === "general") await applyGeneralSub(sub, { push: false, force: true });
+    else if (top === "about") aboutSub.apply(sub, { push: false });
+    else if (SETTINGS_EXT_PARTS[top] && SETTINGS_EXT_PARTS[top].fromHash) SETTINGS_EXT_PARTS[top].fromHash(sub);
+    if (!(await selectSettingsPart(top, { force: true }))) history.replaceState(null, "", location.pathname + settingsHash());
   },
 });

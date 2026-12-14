@@ -103,6 +103,10 @@ def test_screen_hint_and_field_not_required():
 
 
 def test_screen_hint_computes_platform_and_name():
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node가 없다")
     import json
     import subprocess
 

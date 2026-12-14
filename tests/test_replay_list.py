@@ -525,6 +525,10 @@ def test_add_replay_channel_by_id_and_refusals(rl):
 
 def test_screen_parses_urls_like_ui_14():
     """다시보기 채널 추가 칸은 채널 추가 칸과 같은 함수로 주소·ID를 해석한다."""
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node가 없다")
     js = all_js()
     # 주소 규칙은 화면에 적지 않고 치지직 플랫폼 모듈이 준다(/api/platforms의 channel_rule). 기본 규칙(치지직)으로 견준다
     from live_recorder.platforms import registry

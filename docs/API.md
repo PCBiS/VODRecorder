@@ -16,8 +16,8 @@
 
 ## 권한
 
-- **보기**: 상태, 채널, 세션 기록, 다운로드 작업, 수집 목록, 파일 목록과 파일 내려받기, 플랫폼과 확장의 상태, API 문서를 읽습니다.
-- **운영**: 보기에 더해 채널 추가·수정·삭제, 녹화 시작·중지와 지금 확인, 다운로드의 분석·작업 추가·일시정지·재개·취소·재시도, 다시보기 목록 수집을 합니다.
+- **보기**: 상태, 채널, 세션 기록(`file_exists` 파일 존재 여부 포함)·지울 수 있는 파일 없는 기록 수, 다운로드 작업, 수집 목록, 파일 목록과 파일 내려받기, 플랫폼(지금 끌 수 없는 까닭 `disable_blocked` 포함)과 확장의 상태, API 문서를 읽습니다.
+- **운영**: 보기에 더해 채널 추가·수정·삭제, 녹화 시작·중지와 지금 확인, 파일 없는 기록 정리, 다운로드의 분석·작업 추가·일시정지·재개·취소·재시도, 다시보기 목록 수집을 합니다.
 
 경로마다 키로 열 수 있는지와 필요한 권한이 정해져 있습니다. 아래 표에 없는 경로는 키로 부르면 403입니다. 다운로드(`/api/replay/…`) 경로는 그 기능의 확장이 켜져 있을 때만 있습니다(꺼져 있으면 404).
 
@@ -28,12 +28,18 @@
 | GET | /api/channels | 보기 |
 | GET | /api/view/channels | 보기 |
 | GET | /api/sessions | 보기 |
+| GET | /api/sessions/missing | 보기 |
 | GET | /api/view/sessions | 보기 |
 | GET | /api/platforms | 보기 |
 | GET | /api/extensions | 보기 |
 | GET | /api/files/roots | 보기 |
 | GET | /api/files/list | 보기 |
 | GET | /api/files/download | 보기 |
+| POST | /api/files/download-zip | 보기 |
+| GET | /api/merges | 보기 |
+| GET | /api/merges/fragments | 보기 |
+| GET | /api/merges/{merge_id} | 보기 |
+| POST | /api/merges/check | 보기 |
 | GET | /api/openapi.json | 보기 |
 | GET | /api/guide | 보기 |
 | POST | /api/channels/resolve | 운영 |
@@ -42,6 +48,9 @@
 | DELETE | /api/channels/{channel_id} | 운영 |
 | POST | /api/channels/{channel_id}/start | 운영 |
 | POST | /api/channels/{channel_id}/stop | 운영 |
+| POST | /api/merges | 운영 |
+| POST | /api/merges/fragments/delete | 운영 |
+| POST | /api/sessions/clean-missing | 운영 |
 | GET | /api/replay/kinds | 보기 |
 | GET | /api/replay/status | 보기 |
 | GET | /api/replay/analyses/{ident} | 보기 |

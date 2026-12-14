@@ -84,6 +84,27 @@ def test_rate_modes():
         raise AssertionError("SVT-AV1 CBR을 거부해야 한다")
 
 
+def test_speed_by_method():
+    """속도는 소프트웨어·Quick Sync·NVENC에만 넘긴다. Quick Sync 프리셋 이름은 FFmpeg `-h encoder=hevc_qsv`
+    (h264_qsv·av1_qsv도 같다)의 목록과 같다. VAAPI·AMF는 속도를 넘기지 않는다."""
+    for speed, want in (("fast", "veryfast"), ("balanced", "medium"), ("quality", "veryslow")):
+        for codec in ("h264", "hevc", "av1"):
+            _, post = caps.encode_args(codec, "qsv", None, 24, speed)
+            assert post[post.index("-preset") + 1] == want, post
+            assert post.index("-c:v") < post.index("-preset"), post
+    _, post = caps.encode_args("hevc", "qsv", "/dev/dri/renderD128", 24, "quality", "icq")
+    assert post[-2:] == ["-tag:v", "hvc1"] and "-global_quality" in post, post
+    for method in ("vaapi", "amf"):
+        for speed in ("fast", "quality"):
+            _, post = caps.encode_args("hevc", method, None, 24, speed)
+            assert "-preset" not in post and "-quality" not in post, post
+    assert [m for m in caps.METHODS if caps.speed_supported(m)] == ["software", "qsv", "nvenc"]
+    # "위 선택으로 채우기"가 만드는 직접 인자도 같은 프리셋을 쓰고 검사를 통과한다
+    line = custom.template("hevc", "qsv", "/dev/dri/renderD128", 24, "quality")
+    assert "-preset veryslow" in line, line
+    custom.parse(line)
+
+
 def test_rejects_shell_and_paths():
     rejects("-i {input} -c copy {output}; rm -rf /", "옵션이 아닌")
     rejects("-i {input} -c copy {output} | sh", "{output} 뒤")

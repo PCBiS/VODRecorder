@@ -257,6 +257,7 @@ class YouTubePlatform:
     min_check_interval = 60.0
     tool_names = ("yt-dlp",)
     opt_in = True
+    opt_out = False
     url_refresh_max = 4 * 3600.0
 
     def parse_channel(self, text: str) -> str:

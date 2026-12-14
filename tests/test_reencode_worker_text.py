@@ -27,6 +27,10 @@ console.log(JSON.stringify(JSON.parse(process.argv[2]).map(reWorkerText)));
 
 
 def texts(states):
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node가 없다")
     run = subprocess.run(["node", "-e", SCRIPT, str(JS), json.dumps(states)], capture_output=True, text=True, check=True)
     return json.loads(run.stdout)
 

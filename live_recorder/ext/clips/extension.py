@@ -19,6 +19,7 @@ class ClipsExtension(Extension):
     description = "치지직 클립을 주소로 받습니다."
     version = "1.0"
     requires = ("downloads",)
+    requires_platforms = ("chzzk",)
     legacy_enabled_key = "replay_enabled"
     legacy_enabled_default = True
     job_kinds = (CLIP_KIND,)

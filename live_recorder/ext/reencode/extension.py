@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from live_recorder.core.extensions import LOGIN, AccessRule, Extension
 from reencode_worker import caps as caps_mod
 from reencode_worker import custom
+from reencode_worker.protocol import STAGING_NAME
 
 from .client import Client, JobError, queue_from_env
 
@@ -24,8 +25,9 @@ WORKER_STATE_TEXT = {"ok": "연결됨", "stale": "소식이 끊김", "absent": "
 class Reencode(Extension):
     name = "reencode"
     title = "후처리"
-    description = "녹화가 마무리된 뒤 다른 코덱으로 다시 인코딩합니다. 작업은 파일 탭(오른쪽 클릭 메뉴), 설정은 설정 > 후처리에 있습니다. 작업기 컨테이너가 있어야 나옵니다."
+    description = "녹화가 마무리된 뒤 다른 코덱으로 다시 인코딩합니다.\n작업은 파일 탭(오른쪽 클릭 메뉴), 설정은 설정 > 후처리에 있습니다.\n작업기 컨테이너가 있어야 나옵니다."
     version = "1.0"
+    dot_dirs = (STAGING_NAME,)
     access_rules = (
         AccessRule("GET", "/api/reencode/caps", LOGIN), AccessRule("GET", "/api/reencode/sources", LOGIN),
         AccessRule("GET", "/api/reencode/jobs", LOGIN), AccessRule("POST", "/api/reencode/jobs", LOGIN),
@@ -67,6 +69,7 @@ class Reencode(Extension):
         if store is not None:
             # 다운로드 확장의 녹화 중 판단(Activity.read)과 같은 저장소 조회. 읽기만 한다
             self.manager.activity = lambda: {"recording": len(store.open_sessions()), "finalizing": len(store.unfinalized_sessions())}
+            self.manager.channel_dirs = lambda: [Path(ch.output_dir) for ch in store.list_channels()]
 
     def listeners(self, ctx):
         def started(event):

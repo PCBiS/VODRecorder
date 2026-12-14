@@ -13,9 +13,10 @@
 - `log_export(ctx)`·`log_fields`·`diagnostics(ctx)`: 로그 내려받기 묶음에 넣을 파일과 줄, 줄의 필드 가리기 규칙, 진단 요약
 - `lock_targets(ctx)`: 파일 관리자가 건드리지 못하게 할 경로(쓰는 중인 파일)
 - `channel_info(ctx, channel)`: 채널 화면 줄에 더할 정보(`ext.<이름>` 아래에 들어간다)
+- `ctx.notify(title, body, key=, dedupe_seconds=)`: 텔레그램 알림. 어느 스레드에서 불러도 되고 결과를 글자로 돌려준다
 
 꺼진 확장은 아무것도 등록하지 않는다: 경로·탭·설정 묶음·사건 듣기·백그라운드 일·저장소가 없다.
-켜고 끄기는 설정 > 일반의 "확장" 묶음에서 하고 다음 서버 시작부터 먹는다.
+켜고 끄기는 설정 > 일반의 공통 탭(플랫폼 무관 확장) 또는 켜진 플랫폼 탭의 "이 플랫폼의 확장"에서 하고 다음 서버 시작부터 먹는다.
 """
 
 from __future__ import annotations
@@ -95,10 +96,16 @@ class ExtensionContext:
     log: logging.Logger
     disk_free: Callable[[Path], int] | None = None  # 여유 공간(시험이 바꿔 넣는다)
     gate_provider: Callable[[str], Any] | None = None  # 플랫폼 요청 창구(중심부가 넣는다)
+    notifier: Any = None  # 중심부 알림(bind가 넣고 stop이 뺀다)
+    live_states_provider: Callable[[str], dict[str, tuple[bool, int]]] | None = None
 
     def request_gate(self, platform_id: str):
         """그 플랫폼의 요청 창구(core.gate.Gate). 목록 수집·분석은 EXTRA 줄로 쓴다. 없으면 None."""
         return self.gate_provider(platform_id) if self.gate_provider else None
+
+    def live_states(self, platform_id: str) -> dict[str, tuple[bool, int]]:
+        """그 플랫폼의 감시 엔진이 최근 확인한 채널 상태({채널 ID: (방송 중 여부, 확인 epoch)}). 없으면 빈 dict."""
+        return self.live_states_provider(platform_id) if self.live_states_provider else {}
 
     def setting(self, key: str) -> Any:
         return get_setting(self.store, self.name, key)
@@ -112,11 +119,24 @@ class ExtensionContext:
         """중심부 설정(core.config.Settings). 읽기만 한다."""
         return self.store.get_settings()
 
+    def notify(self, title: str, body: str = "", *, key: str = "", dedupe_seconds: int = 0) -> str:
+        """텔레그램 알림. 어느 스레드에서 불러도 되고 기다리거나 예외를 내지 않는다.
+        사건별 켜고 끄기는 확장이 정한다. key가 같은 알림은 dedupe_seconds 안에 다시 보내지 않는다(0이면 억제하지 않음).
+        돌려주는 값: queued, off, repeat, full, limited, error."""
+        notifier, store = self.notifier, self.store
+        if notifier is None or store is None:
+            return "off"
+        try:
+            settings = store.get_settings()
+        except Exception:  # noqa: BLE001
+            return "error"
+        return notifier.notify_ext(settings, self.name, title, body, key, dedupe_seconds)
+
 
 class Extension:
     name: str = ""
     title: str = ""
-    description: str = ""  # 설정 > 일반의 "확장" 묶음에 보이는 설명
+    description: str = ""  # 설정 > 일반의 공통·플랫폼 탭 확장 목록에 보이는 설명
     version: str = "0"
     requires: tuple[str, ...] = ()
     # 켜져 있어야 하는 플랫폼(켜야 쓰는 플랫폼). 꺼져 있으면 이 확장을 켤 수 없다
@@ -138,6 +158,7 @@ class Extension:
     ui_dir: Path | None = None
     settings: dict[str, SettingSpec] = {}
     log_fields: dict[str, str] = {}  # 로그 줄 필드 → 가리기 규칙(logmask.FIELDS와 같은 값)
+    dot_dirs: tuple[str, ...] = ()  # 녹화 루트 아래에 이 확장이 만드는 점 폴더 이름(또는 접두*)
 
     def available(self, cfg) -> bool:
         """이 서버에서 쓸 수 있는가. False면 확장 목록·켜기·화면에 나오지 않고 켜지지 않는다.
@@ -184,6 +205,10 @@ class Extension:
 
     def lock_targets(self, ctx: ExtensionContext) -> list[Path]:
         return []
+
+    def internal_dot_dirs(self, ctx: ExtensionContext) -> tuple[str, ...] | list[str]:
+        """녹화 루트 아래에 이 확장이 만드는 점 폴더 이름(또는 끝이 `*`인 접두) 목록."""
+        return self.dot_dirs
 
     def file_annotations(self, ctx: ExtensionContext, root_path: str, dir_rel: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
         """파일 탭 목록에 붙일 것: {항목 path: 값}. 값은 entry["ext"][확장 이름]에 들어간다.
@@ -235,6 +260,18 @@ def known() -> list[Extension]:
 
 def find(name: str) -> Extension | None:
     return next((e for e in known() if e.name == name), None)
+
+
+def known_dot_dirs() -> tuple[str, ...]:
+    """들어 있는 기본 확장이 선언한 내부 점 폴더 이름(꺼진 동안에도 남는 작업 폴더를 보호한다)."""
+    out: list[str] = []
+    for ext in known():
+        if ext.name not in BUILTIN:
+            continue
+        for item in getattr(ext, "dot_dirs", ()) or ():
+            if isinstance(item, str) and item and item not in out:
+                out.append(item)
+    return tuple(out)
 
 
 def is_available(ext: Extension, cfg) -> bool:
@@ -440,11 +477,13 @@ class ExtensionHost:
                                                        logging.getLogger(f"live_recorder.ext.{ext.name}"), disk_free)
         return host
 
-    def bind(self, store, gate_provider=None) -> None:
-        """엔진이 저장소를 연 뒤 부른다. gate_provider는 플랫폼 ID → 요청 창구."""
+    def bind(self, store, gate_provider=None, notifier=None, live_states_provider=None) -> None:
+        """엔진이 저장소를 연 뒤 부른다. gate_provider는 플랫폼 ID → 요청 창구, notifier는 중심부 알림."""
         for ctx in self.contexts.values():
             ctx.store = store
             ctx.gate_provider = gate_provider
+            ctx.notifier = notifier
+            ctx.live_states_provider = live_states_provider
 
     def ctx(self, ext: Extension) -> ExtensionContext:
         return self.contexts[ext.name]
@@ -469,6 +508,7 @@ class ExtensionHost:
             except Exception:  # noqa: BLE001 - 한 확장의 종료 오류로 다른 확장·녹화 종료를 막지 않는다
                 log.exception("확장 종료 중 오류", extra={"event": "extension_stop_failed", "extension": ext.name})
             self.events.unsubscribe_owner(ext.name)
+            self.ctx(ext).notifier = None  # 멈춘 확장은 알림을 내지 못한다
 
     # ---- 화면·내려받기·파일 관리자가 묻는 것 ----
     def html_fragments(self) -> dict[str, str]:
@@ -550,6 +590,23 @@ class ExtensionHost:
             except Exception:  # noqa: BLE001
                 log.exception("확장 잠금 대상 조회 오류", extra={"event": "extension_failed", "extension": ext.name})
         return out
+
+    def allowed_dot_dirs(self) -> tuple[str, ...]:
+        """기본 확장 선언 + 켜진 확장이 등록한 내부 점 폴더 허용 목록."""
+        out: list[str] = list(known_dot_dirs())
+        for ext in self.active:
+            for item in getattr(ext, "dot_dirs", ()) or ():
+                if isinstance(item, str) and item and item not in out:
+                    out.append(item)
+            try:
+                extra = ext.internal_dot_dirs(self.ctx(ext)) or ()
+            except Exception:  # noqa: BLE001
+                log.exception("확장 내부 점 폴더 조회 오류", extra={"event": "extension_failed", "extension": ext.name})
+                continue
+            for item in extra:
+                if isinstance(item, str) and item and item not in out:
+                    out.append(item)
+        return tuple(out)
 
     def file_annotations(self, root_path: str, dir_rel: str, entries: list[dict[str, Any]]) -> None:
         for ext in self.active:

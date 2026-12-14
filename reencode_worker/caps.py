@@ -37,6 +37,13 @@ RATE_MODES = {"software": ("crf", "vbr", "cbr"), "vaapi": ("cqp", "icq", "vbr", 
               "nvenc": ("cq", "cqp", "vbr", "cbr"), "amf": ("cqp", "vbr", "cbr")}
 BITRATE_MODES = ("vbr", "cbr")  # 이 둘은 품질 숫자 대신 비트레이트(kbps)를 쓴다
 DEFAULT_BITRATE = 6000  # kbps
+# 속도(fast·balanced·quality)를 인자로 넘기는 방식. VAAPI는 인코더에 속도 옵션이 없고(드라이버마다 뜻이 다른 공통 옵션뿐),
+# AMF는 이 이미지의 FFmpeg에 들어 있지 않아 확인할 수 없다. 둘은 드라이버 기본값으로 인코딩한다
+SPEED_METHODS = ("software", "qsv", "nvenc")
+
+
+def speed_supported(method: str) -> bool:
+    return method in SPEED_METHODS
 
 
 def rate_modes(codec: str, method: str) -> tuple[str, ...]:
@@ -119,8 +126,9 @@ def _rate_args(codec: str, method: str, rate: str, quality: int, bitrate: int) -
 
 def encode_args(codec: str, method: str, device: str | None, quality: int, speed: str, rate: str | None = None,
                 bitrate: int | None = None) -> tuple[list[str], list[str]]:
-    """(입력 앞에 둘 인자, 출력 쪽 인자). 품질은 0~51 꼴의 한 숫자(낮을수록 좋다), 속도는 fast·balanced·quality.
-    rate는 품질 방식(RATE_MODES), 없으면 그 방식의 기본값. bitrate는 vbr·cbr의 목표(kbps)."""
+    """(입력 앞에 둘 인자, 출력 쪽 인자). 품질은 0~51 꼴의 한 숫자(낮을수록 좋다), 속도는 fast·balanced·quality
+    (SPEED_METHODS 밖의 방식은 속도를 쓰지 않는다). rate는 품질 방식(RATE_MODES), 없으면 그 방식의 기본값.
+    bitrate는 vbr·cbr의 목표(kbps)."""
     enc = ENCODERS[(codec, method)]
     rate = rate or default_rate(codec, method)
     if rate not in rate_modes(codec, method):
@@ -145,7 +153,9 @@ def encode_args(codec: str, method: str, device: str | None, quality: int, speed
         # 장치를 고를 때는 child_device로 준다. `qsv=hw:<경로>`는 경로를 무시하고 renderD128부터 차례로 찾는다
         # (GPU가 둘이면 고르지 않은 장치를 쓸 수 있다)
         pre = ["-init_hw_device", f"qsv=hw:hw,child_device={device}" if device else "qsv=hw", "-filter_hw_device", "hw"]
-        return pre, ["-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", enc, *rc] + tag
+        # 프리셋 이름은 FFmpeg `-h encoder=hevc_qsv`(h264_qsv·av1_qsv도 같다)의 목록이다. 주지 않으면 드라이버 기본값이 된다
+        preset = {"fast": "veryfast", "balanced": "medium", "quality": "veryslow"}[speed]
+        return pre, ["-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", enc, "-preset", preset, *rc] + tag
     if method == "nvenc":
         preset = {"fast": "p2", "balanced": "p5", "quality": "p7"}[speed]
         return pre, ["-c:v", enc, "-preset", preset, *rc] + (["-gpu", device] if device else []) + tag

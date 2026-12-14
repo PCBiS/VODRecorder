@@ -282,7 +282,7 @@ def test_core_has_no_replay_knowledge():
         paths = [base] if base.is_file() else sorted(p for p in base.rglob("*") if p.suffix in (".py", ".js", ".html"))
         for path in paths:
             for n, code in code_lines(path):
-                low = code.lower()
+                low = code.lower().replace("clippath", "")  # CSS clip-path(카드 펼치기 애니메이션)는 클립과 무관하다
                 if any(w in low for w in REPLAY_WORDS):
                     if path.name == "extensions.py" and ("live_recorder.ext." in code or code in ('"replay"', '"clips"')):
                         continue  # BUILTIN 표

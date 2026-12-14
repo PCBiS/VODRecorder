@@ -76,6 +76,7 @@ class ReplayExtension(Extension):
     description = "치지직 다시보기를 받습니다. 채널의 다시보기 목록을 모아 년·월로 보고 골라 받을 수 있습니다."
     version = "1.0"
     requires = ("downloads",)
+    requires_platforms = ("chzzk",)
     legacy_enabled_key = "replay_enabled"
     legacy_enabled_default = True
     job_kinds = (VIDEO_KIND,)

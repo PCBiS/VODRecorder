@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat as stat_mod
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -46,6 +47,10 @@ SESSION_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
 COMPAT_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("channels", "video_codec", "TEXT"),  # 코덱 우선순위. 비면 기본값(h264)
     ("sessions", "video_codec", "TEXT"),  # 이 파일에 받은 영상 코덱
+    ("sessions", "file_missing_at", "TEXT"),  # 주기 검사에서 파일이 처음 없어진 것을 본 시각
+    ("sessions", "deleted_in_app_at", "TEXT"),  # 파일 관리자에서 지운 시각
+    ("merges", "file_missing_at", "TEXT"),  # 주기 검사에서 합본 파일이 처음 없어진 것을 본 시각
+    ("merges", "deleted_in_app_at", "TEXT"),  # 파일 관리자에서 합본 파일을 지운 시각
 )
 
 # 채널 상태
@@ -123,7 +128,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     url_refreshes INTEGER,
     finalize_retries INTEGER NOT NULL DEFAULT 0,
     platform TEXT NOT NULL DEFAULT '{DEFAULT_PLATFORM}',
-    video_codec TEXT
+    video_codec TEXT,
+    file_missing_at TEXT,
+    deleted_in_app_at TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_channel_v4 ON sessions (platform, channel_id, id);
 CREATE TABLE IF NOT EXISTS control (
@@ -135,6 +142,32 @@ CREATE TABLE IF NOT EXISTS control (
     result TEXT,
     platform TEXT NOT NULL DEFAULT '{DEFAULT_PLATFORM}'
 );
+CREATE TABLE IF NOT EXISTS merges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    live_id TEXT NOT NULL,
+    session_ids TEXT NOT NULL,
+    output_path TEXT NOT NULL,
+    fragment_dir TEXT NOT NULL,
+    moved_map TEXT,
+    status TEXT NOT NULL,
+    detail TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER,
+    source_bytes INTEGER,
+    media_seconds REAL,
+    progress REAL NOT NULL DEFAULT 0.0,
+    verify_result TEXT,
+    output_renamed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    fragments_deleted_at TEXT,
+    file_missing_at TEXT,
+    deleted_in_app_at TEXT
+);
+CREATE INDEX IF NOT EXISTS merges_group ON merges (platform, channel_id, live_id, id);
 """
 
 # v3 → v4. 기본 키가 바뀌는 표는 새로 만들어 옮긴다. 기존 줄은 기본 플랫폼이다
@@ -154,6 +187,7 @@ ADD_PLATFORM_V4 = ("sessions", "control")
 
 EXTRA_PREFIXES = ("ext:", "platform:")  # 설정 표에 함께 두는 키(확장 설정, 플랫폼 상태)
 PLATFORMS_ENABLED_KEY = "platform:enabled"  # 켠 "켜야 쓰는 플랫폼" 목록
+PLATFORMS_DISABLED_KEY = "platform:disabled"  # 기본 켜짐 플랫폼 중 끈 목록(없으면 켜진 채)
 GATE_KEY = "platform:gate"  # 플랫폼 ID → {"scan": 스캔 주기, "gap": 채널 사이 간격}
 
 
@@ -216,6 +250,53 @@ def reserve_dirs(data_dir: Path | None = None, log_dir: Path | None = None) -> N
 
 def _inside(path: Path, top: Path) -> bool:
     return path == top or top in path.parents
+
+
+def _is_inside_str(path: str, root: str) -> bool:
+    if path == root:
+        return True
+    return path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _realpath_cached(raw: str, cache: dict[str, str]) -> str:
+    parent, name = os.path.split(os.path.normpath(raw))
+    if not name:
+        real = cache.get(parent)
+        if real is None:
+            real = cache[parent] = os.path.realpath(parent)
+        return real
+    real_parent = cache.get(parent)
+    if real_parent is None:
+        real_parent = cache[parent] = os.path.realpath(parent)
+    return os.path.join(real_parent, name)
+
+
+def session_check_path(session: dict[str, Any]) -> str | None:
+    """파일 존재 여부를 확인할 세션 파일 경로. 열린 세션·마무리 전·건너뛴 세션은 None."""
+    if session.get("ended_at") is None:
+        return None
+    fstat = session.get("finalize_status")
+    if fstat in ("pending", "running", "skipped"):
+        return None
+    if fstat == "failed" and not session.get("output_path"):
+        return None
+    raw = session.get("output_path") or session.get("final_path")
+    return str(raw) if raw else None
+
+
+def is_existing_file(raw: str | None, cache: dict[str, bool] | None = None) -> bool:
+    """일반 파일(심볼릭 링크가 가리키는 일반 파일 포함)이 디스크에 있는지 확인한다."""
+    if not raw:
+        return False
+    if cache is not None and raw in cache:
+        return cache[raw]
+    try:
+        ok = stat_mod.S_ISREG(os.stat(raw).st_mode)
+    except OSError:
+        ok = False
+    if cache is not None:
+        cache[raw] = ok
+    return ok
 
 
 def resolve_output_dir(record_root: Path, value: str) -> Path:
@@ -578,6 +659,15 @@ class Store:
         current = [x for x in self.enabled_platforms() if x != platform_id]
         self.set_extra({PLATFORMS_ENABLED_KEY: current + ([platform_id] if on else [])})
 
+    def disabled_platforms(self) -> list[str]:
+        """기본은 켜져 있고 끌 수 있는 플랫폼의 끈 기록. 키가 없으면 아무것도 끄지 않은 것이다."""
+        value = self.get_extra(PLATFORMS_DISABLED_KEY, [])
+        return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+    def set_platform_disabled(self, platform_id: str, off: bool) -> None:
+        current = [x for x in self.disabled_platforms() if x != platform_id]
+        self.set_extra({PLATFORMS_DISABLED_KEY: current + ([platform_id] if off else [])})
+
     def gate_settings(self, platform_id: str) -> dict[str, float]:
         """플랫폼의 스캔 주기와 채널 사이 간격. 저장한 값이 없으면 초깃값: 스캔 주기는 이전 빌드의 전역 확인 주기
         (`check_interval`, 저장돼 있을 때. 올라올 때 옮기는 규칙)나 기본 60초, 채널 사이 간격은 기본 15초."""
@@ -780,3 +870,264 @@ class Store:
     def get_control(self, control_id: int) -> dict[str, Any] | None:
         row = self._one("SELECT * FROM control WHERE id=?", (control_id,))
         return dict(row) if row else None
+
+    # ---- 나뉜 녹화 합치기 ----
+    MERGE_ACTIVE_STATUSES = ("queued", "waiting", "running", "paused", "verifying", "moving")
+
+    def create_merge(self, **fields: Any) -> int:
+        fields.setdefault("created_at", now_iso())
+        fields.setdefault("status", "queued")
+        if "session_ids" in fields and not isinstance(fields["session_ids"], str):
+            fields["session_ids"] = json.dumps(list(fields["session_ids"]))
+        if "moved_map" in fields and fields["moved_map"] is not None and not isinstance(fields["moved_map"], str):
+            fields["moved_map"] = json.dumps(fields["moved_map"], ensure_ascii=False)
+        if "verify_result" in fields and fields["verify_result"] is not None and not isinstance(fields["verify_result"], str):
+            fields["verify_result"] = json.dumps(fields["verify_result"], ensure_ascii=False)
+        cols = ", ".join(fields)
+        marks = ", ".join("?" for _ in fields)
+        with self.tx() as db:
+            cur = db.execute(f"INSERT INTO merges ({cols}) VALUES ({marks})", tuple(fields.values()))
+            return int(cur.lastrowid)
+
+    def update_merge(self, merge_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        if "moved_map" in fields and fields["moved_map"] is not None and not isinstance(fields["moved_map"], str):
+            fields["moved_map"] = json.dumps(fields["moved_map"], ensure_ascii=False)
+        if "verify_result" in fields and fields["verify_result"] is not None and not isinstance(fields["verify_result"], str):
+            fields["verify_result"] = json.dumps(fields["verify_result"], ensure_ascii=False)
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self.tx() as db:
+            db.execute(f"UPDATE merges SET {sets} WHERE id=?", (*fields.values(), merge_id))
+
+    @staticmethod
+    def _decode_merge(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["session_ids"] = json.loads(d["session_ids"]) if isinstance(d.get("session_ids"), str) else []
+        except ValueError:
+            d["session_ids"] = []
+        for col in ("moved_map", "verify_result"):
+            val = d.get(col)
+            if isinstance(val, str):
+                try:
+                    d[col] = json.loads(val)
+                except ValueError:
+                    d[col] = None
+        d["auto"] = bool(d.get("auto"))
+        d["output_renamed"] = bool(d.get("output_renamed"))
+        return d
+
+    def get_merge(self, merge_id: int) -> dict[str, Any] | None:
+        return self._decode_merge(self._one("SELECT * FROM merges WHERE id=?", (merge_id,)))
+
+    def list_merges(self, statuses: tuple[str, ...] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        if statuses:
+            marks = ", ".join("?" for _ in statuses)
+            rows = self._all(f"SELECT * FROM merges WHERE status IN ({marks}) ORDER BY id DESC LIMIT ?", (*statuses, limit))
+        else:
+            rows = self._all("SELECT * FROM merges ORDER BY id DESC LIMIT ?", (limit,))
+        return [self._decode_merge(r) for r in rows if r is not None]
+
+    def active_merges(self) -> list[dict[str, Any]]:
+        marks = ", ".join("?" for _ in self.MERGE_ACTIVE_STATUSES)
+        rows = self._all(f"SELECT * FROM merges WHERE status IN ({marks}) ORDER BY id", self.MERGE_ACTIVE_STATUSES)
+        return [self._decode_merge(r) for r in rows if r is not None]
+
+    def merges_for_live(self, platform: str, channel_id: str, live_id: str) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM merges WHERE platform=? AND channel_id=? AND live_id=? ORDER BY id DESC",
+                         (platform, channel_id, live_id))
+        return [self._decode_merge(r) for r in rows if r is not None]
+
+    def fragment_merges(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM merges WHERE status='done' AND fragments_deleted_at IS NULL ORDER BY id DESC")
+        return [self._decode_merge(r) for r in rows if r is not None]
+
+    def list_all_ended_live_groups(self, since_iso: str | None = None) -> list[tuple[str, str, str]]:
+        if since_iso:
+            rows = self._all(
+                "SELECT platform, channel_id, live_id FROM sessions "
+                "WHERE live_id IS NOT NULL AND live_id != '' "
+                "GROUP BY platform, channel_id, live_id "
+                "HAVING COUNT(*) >= 2 AND MAX(COALESCE(ended_at, started_at)) >= ?",
+                (since_iso,),
+            )
+        else:
+            rows = self._all(
+                "SELECT platform, channel_id, live_id FROM sessions "
+                "WHERE live_id IS NOT NULL AND live_id != '' "
+                "GROUP BY platform, channel_id, live_id HAVING COUNT(*) >= 2"
+            )
+        return [(r["platform"], r["channel_id"], r["live_id"]) for r in rows]
+
+    # ---- 파일 없는 기록 보정 ----
+    def list_checkable_sessions(self) -> list[dict[str, Any]]:
+        """열린 세션과 마무리 전 세션을 뺀 모든 종료 세션."""
+        rows = self._all(
+            "SELECT * FROM sessions WHERE ended_at IS NOT NULL"
+            " AND COALESCE(finalize_status, '') NOT IN ('pending', 'running', 'skipped') ORDER BY id"
+        )
+        return [dict(r) for r in rows]
+
+    def list_done_merges(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM merges WHERE status='done' ORDER BY id")
+        return [self._decode_merge(r) for r in rows if r is not None]
+
+    def set_session_file_state(self, session_id: int, *, file_missing_at: str | None, deleted_in_app_at: str | None) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE sessions SET file_missing_at=?, deleted_in_app_at=? WHERE id=?",
+                       (file_missing_at, deleted_in_app_at, session_id))
+
+    def set_merge_file_state(self, merge_id: int, *, file_missing_at: str | None, deleted_in_app_at: str | None) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE merges SET file_missing_at=?, deleted_in_app_at=? WHERE id=?",
+                       (file_missing_at, deleted_in_app_at, merge_id))
+
+    def handle_file_change(self, op: str, old_path: str, new_path: str | None = None) -> dict[str, int]:
+        """파일 관리자의 이름 바꾸기·옮기기·지우기를 세션·합치기 기록에 반영한다. 녹화 루트 밖은 무시한다."""
+        root_real = os.path.realpath(self.record_root)
+        cache: dict[str, str] = {}
+        old_real = _realpath_cached(old_path, cache)
+        if not _is_inside_str(old_real, root_real) or old_real == root_real:
+            return {"sessions": 0, "merges": 0}
+        old_prefix = old_real.rstrip(os.sep) + os.sep
+
+        def match_rewrite(raw: str | None, target_root: str) -> str | None:
+            if not raw:
+                return None
+            p_real = _realpath_cached(raw, cache)
+            if p_real == old_real:
+                return target_root
+            if p_real.startswith(old_prefix):
+                return os.path.join(target_root, p_real[len(old_prefix):])
+            return None
+
+        def matches_old(raw: str | None) -> bool:
+            if not raw:
+                return False
+            p_real = _realpath_cached(raw, cache)
+            return p_real == old_real or p_real.startswith(old_prefix)
+
+        updated_sessions = 0
+        updated_merges = 0
+        with self.tx() as db:
+            sess_rows = db.execute(
+                "SELECT id, output_path, final_path, file_missing_at, deleted_in_app_at FROM sessions"
+                " WHERE output_path IS NOT NULL OR final_path IS NOT NULL"
+            ).fetchall()
+            merge_rows = db.execute(
+                "SELECT id, output_path, fragment_dir, file_missing_at, deleted_in_app_at FROM merges"
+                " WHERE output_path IS NOT NULL OR fragment_dir IS NOT NULL"
+            ).fetchall()
+
+            new_real = _realpath_cached(new_path, cache) if (op in ("rename", "move") and new_path) else None
+            inside_new = new_real is not None and _is_inside_str(new_real, root_real)
+
+            if inside_new and new_real is not None:
+                new_prefix = new_real.rstrip(os.sep) + os.sep
+                for row in sess_rows:
+                    new_out = match_rewrite(row["output_path"], new_real)
+                    new_fin = match_rewrite(row["final_path"], new_real)
+                    primary = new_out or row["output_path"] or new_fin or row["final_path"]
+                    reappeared = False
+                    if (row["file_missing_at"] is not None or row["deleted_in_app_at"] is not None) and primary:
+                        cur_real = _realpath_cached(primary, cache)
+                        if cur_real == new_real or cur_real.startswith(new_prefix):
+                            reappeared = True
+                    if new_out is None and new_fin is None and not reappeared:
+                        continue
+                    sets, args = [], []
+                    if new_out is not None:
+                        sets.append("output_path=?")
+                        args.append(new_out)
+                    if new_fin is not None:
+                        sets.append("final_path=?")
+                        args.append(new_fin)
+                    if reappeared or new_out is not None or (new_fin is not None and row["output_path"] is None):
+                        sets.extend(["file_missing_at=NULL", "deleted_in_app_at=NULL"])
+                    db.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE id=?", (*args, row["id"]))
+                    updated_sessions += 1
+
+                for row in merge_rows:
+                    new_out = match_rewrite(row["output_path"], new_real)
+                    new_frag = match_rewrite(row["fragment_dir"], new_real)
+                    cur_out = new_out or row["output_path"]
+                    reappeared = False
+                    if (row["file_missing_at"] is not None or row["deleted_in_app_at"] is not None) and cur_out:
+                        cur_real = _realpath_cached(cur_out, cache)
+                        if cur_real == new_real or cur_real.startswith(new_prefix):
+                            reappeared = True
+                    if new_out is None and new_frag is None and not reappeared:
+                        continue
+                    sets, args = [], []
+                    if new_out is not None:
+                        sets.append("output_path=?")
+                        args.append(new_out)
+                    if new_frag is not None:
+                        sets.append("fragment_dir=?")
+                        args.append(new_frag)
+                    if reappeared or new_out is not None:
+                        sets.extend(["file_missing_at=NULL", "deleted_in_app_at=NULL"])
+                    db.execute(f"UPDATE merges SET {', '.join(sets)} WHERE id=?", (*args, row["id"]))
+                    updated_merges += 1
+            else:
+                ts = now_iso()
+                for row in sess_rows:
+                    if matches_old(row["output_path"]) or (row["output_path"] is None and matches_old(row["final_path"])):
+                        db.execute("UPDATE sessions SET deleted_in_app_at=?, file_missing_at=NULL WHERE id=?", (ts, row["id"]))
+                        updated_sessions += 1
+                for row in merge_rows:
+                    if matches_old(row["output_path"]):
+                        db.execute("UPDATE merges SET deleted_in_app_at=?, file_missing_at=NULL WHERE id=?", (ts, row["id"]))
+                        updated_merges += 1
+
+        return {"sessions": updated_sessions, "merges": updated_merges}
+
+    def missing_records(self, dry_run: bool = True) -> dict[str, int]:
+        """지울 수 있는 파일 없는 기록 수(또는 실제 삭제). 열린·마무리 전·진행 중 합치기·남은 합본의 원본 세션은 제외한다."""
+        stat_cache: dict[str, bool] = {}
+
+        def evaluate(db: sqlite3.Connection) -> tuple[list[int], list[int]]:
+            merges = [self._decode_merge(r) for r in db.execute("SELECT * FROM merges ORDER BY id").fetchall()]
+            active_sids: set[int] = set()
+            protected_done_sids: set[int] = set()
+            missing_merge_ids: list[int] = []
+            for m in merges:
+                if m is None:
+                    continue
+                sids = [int(x) for x in (m.get("session_ids") or [])]
+                if m["status"] in self.MERGE_ACTIVE_STATUSES:
+                    active_sids.update(sids)
+                elif m["status"] == "done" and m.get("output_path"):
+                    if is_existing_file(m["output_path"], stat_cache):
+                        protected_done_sids.update(sids)
+                    else:
+                        missing_merge_ids.append(int(m["id"]))
+
+            missing_session_ids: list[int] = []
+            for r in db.execute("SELECT * FROM sessions ORDER BY id").fetchall():
+                s = dict(r)
+                sid = int(s["id"])
+                if sid in active_sids or sid in protected_done_sids:
+                    continue
+                path = session_check_path(s)
+                if not path:
+                    continue
+                if not is_existing_file(path, stat_cache):
+                    missing_session_ids.append(sid)
+            return missing_session_ids, missing_merge_ids
+
+        if dry_run:
+            with self._lock:
+                sess_ids, merge_ids = evaluate(self._db)
+        else:
+            with self.tx() as db:
+                sess_ids, merge_ids = evaluate(db)
+                for table, ids in (("sessions", sess_ids), ("merges", merge_ids)):
+                    for i in range(0, len(ids), 500):
+                        chunk = ids[i:i + 500]
+                        marks = ", ".join("?" for _ in chunk)
+                        db.execute(f"DELETE FROM {table} WHERE id IN ({marks})", tuple(chunk))
+        return {"sessions": len(sess_ids), "merges": len(merge_ids), "total": len(sess_ids) + len(merge_ids)}

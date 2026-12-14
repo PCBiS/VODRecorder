@@ -74,6 +74,100 @@ async function act(fn, okMessage) {
   }
 }
 
+// ---- 페이지 안 확인 줄 (confirm/alert 대체) ----
+let activeInlineConfirm = null;
+
+function _confirmContent(text) {
+  const blocks = String(text || "").split(/\n\n+/);
+  const nodes = [];
+  if (blocks.length >= 3 && blocks[1].includes("\n")) {
+    nodes.push(el("p", { class: "inline-confirm-text", text: blocks[0] }));
+    nodes.push(el("ul", { class: "inline-confirm-list" },
+      ...blocks[1].split("\n").filter(Boolean).map((line) => el("li", { text: line }))));
+    for (const tail of blocks.slice(2)) nodes.push(el("p", { class: "inline-confirm-text", text: tail }));
+  } else {
+    const lines = String(text || "").split("\n").filter((l, i) => i === 0 || l.length > 0);
+    if (lines.length) nodes.push(el("p", { class: "inline-confirm-text", text: lines[0] }));
+    for (const sub of lines.slice(1)) nodes.push(el("p", { class: "inline-confirm-sub", text: sub }));
+  }
+  return nodes;
+}
+
+function closeInlineConfirm(result) {
+  const cur = activeInlineConfirm;
+  if (!cur) return;
+  activeInlineConfirm = null;
+  document.removeEventListener("keydown", cur.onKey, true);
+  cur.mountNode.remove();
+  cur.resolve(Boolean(result));
+}
+
+function cancelInlineConfirm() {
+  if (activeInlineConfirm) closeInlineConfirm(false);
+}
+
+function hasInlineConfirmFor(trigger) {
+  if (!activeInlineConfirm) return false;
+  if (!activeInlineConfirm.bar.isConnected) { closeInlineConfirm(false); return false; }
+  return Boolean(trigger && activeInlineConfirm.trigger === trigger);
+}
+
+function cancelInlineConfirmFor(trigger) {
+  if (hasInlineConfirmFor(trigger)) closeInlineConfirm(false);
+}
+
+function isInlineConfirmInside(container) {
+  if (!activeInlineConfirm) return false;
+  if (!activeInlineConfirm.bar.isConnected) { closeInlineConfirm(false); return false; }
+  return Boolean(container && container.contains(activeInlineConfirm.mountNode));
+}
+
+function inlineConfirm(host, text, okLabel = "확인", opts = {}) {
+  const { cancelLabel = "취소", danger = false, place = "after", trigger = host } = opts || {};
+  if (!host || !(host instanceof Element)) return Promise.resolve(false);
+  if (activeInlineConfirm) {
+    if (!activeInlineConfirm.bar.isConnected) {
+      closeInlineConfirm(false);
+    } else if (activeInlineConfirm.trigger === trigger) {
+      activeInlineConfirm.okBtn.focus({ preventScroll: true });
+      return Promise.resolve(false);
+    } else {
+      closeInlineConfirm(false);
+    }
+  }
+  return new Promise((resolve) => {
+    const msgBox = el("div", { class: "inline-confirm-msg", role: "alert", "aria-live": "assertive" },
+      ..._confirmContent(text));
+    const okBtn = el("button", { class: danger ? "btn small danger" : "btn small primary", type: "button", text: okLabel });
+    const cancelBtn = el("button", { class: "btn small", type: "button", text: cancelLabel });
+    const bar = el("div", { class: `inline-confirm${danger ? " is-danger" : ""}` },
+      msgBox, el("div", { class: "inline-confirm-actions" }, okBtn, cancelBtn));
+    let mountNode = bar;
+    if (host.tagName === "TR") {
+      mountNode = el("tr", { class: "inline-confirm-row" }, el("td", { colspan: "99" }, bar));
+      host.after(mountNode);
+    } else if (place === "append") {
+      host.append(bar);
+    } else if (place === "before") {
+      host.before(bar);
+    } else {
+      host.after(bar);
+    }
+    const onKey = (ev) => {
+      if (ev.key === "Escape" && activeInlineConfirm && activeInlineConfirm.bar === bar) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeInlineConfirm(false);
+      }
+    };
+    activeInlineConfirm = { bar, mountNode, okBtn, trigger, resolve, onKey };
+    okBtn.addEventListener("click", () => closeInlineConfirm(true));
+    cancelBtn.addEventListener("click", () => closeInlineConfirm(false));
+    document.addEventListener("keydown", onKey, true);
+    okBtn.focus({ preventScroll: true });
+  });
+}
+
 function hms(seconds) {
   if (seconds == null) return "";
   const s = Math.max(0, Math.floor(seconds));
@@ -276,12 +370,32 @@ function registerBackground(fn, options = {}) {
   BACKGROUND.push({ fn, viewOnly: Boolean(options.viewOnly) });
 }
 
-function show(view) {
+let navSeq = 0;
+
+async function show(view, opts = {}) {
   const from = VIEWS[currentView];
+  const trigger = opts.trigger || document.querySelector(`.tab[data-view="${view}"]`) || view;
+  if (currentView !== view && !viewOnly && from && from.leave && hasInlineConfirmFor(trigger)) {
+    activeInlineConfirm.okBtn.focus({ preventScroll: true });
+    return;
+  }
+  const mySeq = ++navSeq;
   // 설정에 저장하지 않은 변경이 있으면 다른 메뉴로 가기 전에 확인을 받는다
-  if (currentView !== view && !viewOnly && from && from.leave && !from.leave(view)) return;
+  if (currentView !== view && !viewOnly && from && from.leave) {
+    const res = from.leave(view, trigger);
+    const ok = (res && typeof res.then === "function") ? await res : res;
+    if (!ok || mySeq !== navSeq) {
+      if (currentView !== view) {
+        const cur = VIEWS[currentView];
+        history.replaceState(null, "", (viewOnly ? "?view=1" : location.pathname) + (cur.hash ? cur.hash() : `#${currentView}`));
+      }
+      return;
+    }
+  }
+  cancelInlineConfirm();
   const again = currentView === view;
   currentView = view;
+  document.body.dataset.view = view;
   for (const tab of document.querySelectorAll(".tab")) tab.setAttribute("aria-selected", String(tab.dataset.view === view));
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== `view-${view}`;
   const spec = VIEWS[view];
@@ -292,7 +406,8 @@ function show(view) {
 
 // 주소의 #메뉴 또는 #settings/탭을 읽는다(새로고침·링크로 연 경우)
 function viewFromHash() {
-  const [view, part] = location.hash.slice(1).split("/");
+  const [view, ...rest] = location.hash.slice(1).split("/");
+  const part = rest.join("/");
   if (VIEWS[view] && VIEWS[view].fromHash) VIEWS[view].fromHash(part);
   return view;
 }
@@ -402,31 +517,28 @@ async function boot() {
   const info = await api("GET", "/api/platforms");
   platforms = Array.isArray(info.platforms) ? info.platforms : [];
   defaultPlatform = info.default || (platforms[0] && platforms[0].id) || null;
-  // 확장 목록(설정 > 일반의 "확장" 묶음)과 켜진 확장의 탭·설정 묶음 자리
+  // 확장 목록(설정 > 일반의 공통·플랫폼별 탭)과 켜진 확장의 탭·설정 묶음 자리
   extensionsInfo = await api("GET", "/api/extensions");
   addExtensionPlaces(extensionsInfo && extensionsInfo.ui);
   for (const spec of Object.values(VIEWS)) if (spec.bind) spec.bind(); // 화면마다 단추·폼을 묶는다(등록 순서)
 
-  for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => show(tab.dataset.view));
+  for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", (ev) => show(tab.dataset.view, { trigger: ev.currentTarget }));
   $("logout").addEventListener("click", async () => { await act(() => api("POST", "/api/logout")); location.replace("/login"); });
   bindCommon();
 
   const first = viewFromHash();
   show(VIEWS[first] ? first : "channels");
   // 주소창에서 #settings/알림처럼 바꾸면 그 화면(과 그 안의 탭)으로 간다
-  window.addEventListener("hashchange", () => {
-    const [view, part] = location.hash.slice(1).split("/");
+  window.addEventListener("hashchange", async () => {
+    const [view, ...rest] = location.hash.slice(1).split("/");
+    const part = rest.join("/");
     const spec = VIEWS[view];
     if (!spec) return;
     if (view === currentView) {
-      if (spec.hashChange) spec.hashChange(part);
+      if (spec.hashChange) await spec.hashChange(part);
     } else {
       if (spec.fromHash) spec.fromHash(part, true);
-      show(view);
-      if (currentView !== view) {
-        const cur = VIEWS[currentView];
-        history.replaceState(null, "", location.pathname + (cur.hash ? cur.hash() : `#${currentView}`));
-      }
+      await show(view, { trigger: `hash:${view}/${part}` });
     }
   });
   timer = setInterval(tick, REFRESH_MS);

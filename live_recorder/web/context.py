@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,7 @@ class WebContext:
     verify_queue: VerifyQueue = field(default_factory=VerifyQueue)  # 비밀번호·설정 코드 검증은 한 번에 하나씩(대기 수 상한)
     key_limiter_state: dict[str, bool] = field(default_factory=lambda: {"enabled": True})
     file_manager: Any = None
+    zip_semaphore: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(2))
     keys: Any = None  # 접근 키 저장소(core.apikeys.KeyStore). 기능을 끄면 None
     key_rates: RateLimiter = field(default_factory=RateLimiter)
     _settings_cache: dict[str, Any] = field(default_factory=lambda: {"at": 0.0, "value": None})
@@ -112,9 +114,9 @@ class WebContext:
         return found
 
     async def need_usable_platform(self, platform: str | None):
-        """켜야 쓰는 플랫폼이 꺼져 있으면 409와 "먼저 켜 주십시오" 안내."""
+        """꺼진 플랫폼이면 409와 "먼저 켜 주십시오" 안내."""
         found = self.need_platform(platform)
-        if found.opt_in and not await asyncio.to_thread(self.engine.platform_on, found.id):
+        if not await asyncio.to_thread(self.engine.platform_on, found.id):
             raise HTTPException(409, found.opt_in_notice(self.cfg).get("need_enable") or "먼저 이 플랫폼을 켜 주십시오")
         return found
 

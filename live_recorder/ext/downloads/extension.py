@@ -21,7 +21,7 @@ from ...core.events import Event
 from ...core.extensions import KEY_OPERATE, KEY_VIEW, LOGIN, AccessRule, Extension, ExtensionContext, LogFile, SettingSpec
 from ...core.store import ValidationError, resolve_output_dir
 from . import api, schedule
-from .manager import ReplayError
+from .manager import WORK_DIR, ReplayError
 
 JOB_LOG_FILE = "replay/job-logs.jsonl"
 JOB_LOG_FIELDS = ("job", "at", "level", "message")
@@ -89,8 +89,9 @@ def settings_view(ctx: ExtensionContext) -> SimpleNamespace:
 class DownloadsExtension(Extension):
     name = "downloads"
     title = "다운로드"
-    description = "다시보기·클립을 받는 작업 대기열입니다. 일시정지·이어받기, 다운로드 시간대, 녹화 중 멈춤을 다룹니다."
+    description = "다시보기·클립을 받는 작업 대기열입니다.\n일시정지·이어받기, 다운로드 시간대, 녹화 중 멈춤을 다룹니다."
     version = "1.0"
+    dot_dirs = (WORK_DIR,)
     legacy_enabled_key = "replay_enabled"
     legacy_enabled_default = True  # 확장 구조 전의 저장소에서 올라오면 다시보기를 켠다
     legacy_settings = tuple(SETTINGS)

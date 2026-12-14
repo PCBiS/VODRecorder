@@ -67,7 +67,7 @@ class ChzzkPlatform:
     features = Features(timemachine=True, rewind=True)
     credential_spec = CredentialSpec(
         names=api.COOKIE_NAMES, title="치지직 쿠키",
-        help="성인 방송처럼 로그인이 필요한 방송에 씁니다. 저장한 값은 화면에 다시 나오지 않습니다.", checkable=True)
+        help="성인 방송처럼 로그인이 필요한 방송에 씁니다.\n저장한 값은 화면에 다시 나오지 않습니다.", checkable=True)
     thumbnail_hosts = THUMB_HOSTS
     channel_hint = "https://chzzk.naver.com/live/… 또는 32자리 ID"
     channel_id_error = "채널 ID는 치지직 채널 주소의 32자리 UID입니다"
@@ -82,7 +82,8 @@ class ChzzkPlatform:
 
     min_check_interval = 0.0  # 전역 확인 주기를 그대로 쓴다
     tool_names: tuple[str, ...] = ()  # 외부 도구를 쓰지 않는다
-    opt_in = False  # 늘 켜져 있다
+    opt_in = False  # 켜야 쓰는 플랫폼이 아니다(기본 켜짐)
+    opt_out = True  # 기본은 켜져 있고 끌 수 있다
     url_refresh_max = 0.0  # 전역 설정을 그대로 쓴다
 
     def parse_channel(self, text: str) -> str:
@@ -108,7 +109,16 @@ class ChzzkPlatform:
         return None
 
     def opt_in_notice(self, cfg: Any) -> dict[str, Any]:
-        return {}
+        return {
+            "title": "치지직 사용",
+            "enable_label": "치지직 사용",
+            "disable_label": "치지직 끄기",
+            "off_label": "치지직이 꺼져 있습니다",
+            "need_enable": "치지직을 쓰려면 설정에서 먼저 켜 주십시오",
+            "enable_confirm": "치지직을 켭니다. 등록된 치지직 채널의 감시를 다시 시작합니다. 켤까요?",
+            "disable_confirm": "치지직을 끕니다. 치지직 채널의 감시를 멈추고 채널은 남겨 둡니다. 쿠키와 설정은 지우지 않습니다. 끌까요?",
+            "blocked": None,
+        }
 
     def prepare_enable(self, cfg: Any) -> None:
         pass

@@ -228,7 +228,12 @@ def test_forbid_env(tmp_path, server, tools, monkeypatch):
 def test_chzzk_cannot_be_toggled(tmp_path, server, tools):
     with web(tmp_path, server, tools) as site:
         site.login()
-        assert site.call("POST", "/api/platforms/chzzk/disable").status_code == 409
+        chzzk = [p for p in site.call("GET", "/api/platforms").json()["platforms"] if p["id"] == "chzzk"][0]
+        assert chzzk["opt_in"] is False and chzzk["opt_out"] is True and chzzk["enabled"] is True
+        r = site.call("POST", "/api/platforms/chzzk/disable")
+        assert r.status_code == 200 and r.json()["enabled"] is False
+        r = site.call("POST", "/api/platforms/chzzk/enable")
+        assert r.status_code == 200 and r.json()["enabled"] is True
         assert site.call("POST", "/api/platforms/nope/enable", json={"agree": True}).status_code == 404
 
 

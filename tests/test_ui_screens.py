@@ -120,7 +120,7 @@ def test_screen_code_follows_ui_rules():
     assert 'const VIEW_ONLY_TABS = ["channels", "history"];' in js
     assert "const NOON_MS = 12 * 3600000;" in js and "const TIMELINE_DAYS = 7;" in js
     assert '"끊겨 재접속"' in js and '"이어 받음"' in js
-    assert "calc((100% - 3 * var(--gap)) / 4)" in css  # 한 줄 최대 4개
+    assert "calc((100% - 2 * var(--gap)) / 3)" in css  # 한 줄 최대 3개
     assert "@media (max-width: 640px)" in css and ".card-grid { grid-template-columns: minmax(0, 1fr); }" in css
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function"):
         assert banned not in js + theme

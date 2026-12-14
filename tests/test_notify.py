@@ -200,3 +200,129 @@ def test_failures_notify(tmp_path, server, tools):
 
     asyncio.run(scenario())
     assert not any("http://" in t or "hdnts" in t for t in texts(server))
+
+
+# ---- 확장 알림 ----
+def test_build_ext_text_trims_title_control_chars_and_length():
+    """첫 줄은 [프로그램 이름] 제목(80자), 제어 문자는 빼고 줄바꿈은 남기며 3500자에서 자른다."""
+    from live_recorder import PROGRAM_NAME
+
+    assert notify.build_ext_text("제목", "") == f"[{PROGRAM_NAME}] 제목"
+    assert notify.build_ext_text("제\x00목\t", "가\r\n나\x7f\x1b") == f"[{PROGRAM_NAME}] 제목\n가\n나"
+    head = notify.build_ext_text("ㄱ" * 200, "").split("] ", 1)[1]
+    assert head == "ㄱ" * notify.EXT_TITLE_MAX
+    text = notify.build_ext_text("제목", "x" * 5000)
+    assert len(text) == notify.EXT_TEXT_MAX and text.endswith("…")
+    assert len(notify.build_ext_text("제목", "x" * 100)) < notify.EXT_TEXT_MAX
+
+
+def _ext_notifier(tmp_path) -> notify.Notifier:
+    cfg = AppConfig(data_dir=tmp_path, record_root=tmp_path, telegram_api_base="http://127.0.0.1:9/tg", allow_http=True)
+    return notify.Notifier(cfg)
+
+
+ON = Settings(notify_enabled=True)
+
+
+def test_notify_ext_before_start_is_off_and_leaves_no_dedupe(tmp_path):
+    """시작 전·멈춘 뒤에는 off이고, 그 부름이 억제 시각을 남기지 않는다."""
+    n = _ext_notifier(tmp_path)
+    assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 60) == "off"
+    assert n.notify_ext(Settings(notify_enabled=False), "ext1", "제목") == "off"
+    assert n._ext_last == {}
+
+    async def scenario():
+        n._loop = asyncio.get_running_loop()  # 보내는 작업 없이 대기열만 본다
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 60) == "queued"
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 60) == "repeat"
+        assert n.notify_ext(ON, "ext2", "제목", "본문", "k", 60) == "queued"  # 확장이 다르면 다른 키
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k2", 60) == "queued"
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 0) == "queued"  # 0이면 억제하지 않는다
+        for bad in (-1, 86401, True, 1.5, "60"):
+            assert n.notify_ext(ON, "ext1", "제목", "본문", "k", bad) == "error"
+        msgs = [n._queue.get_nowait() for _ in range(n._queue.qsize())]
+        assert [m.event for m in msgs] == ["ext:ext1", "ext:ext2", "ext:ext1", "ext:ext1"]
+        assert msgs[0].ext_key == ("ext1", "k") and msgs[-1].ext_key is None
+
+    asyncio.run(scenario())
+
+
+def test_notify_ext_respects_core_share_of_the_queue(tmp_path):
+    """대기열이 절반 넘게 차 있으면 full이고 억제 시각을 남기지 않는다. 중심부 알림은 그래도 들어간다."""
+    n = _ext_notifier(tmp_path)
+
+    async def scenario():
+        n._loop = asyncio.get_running_loop()
+        for i in range(notify.EXT_QUEUE_SHARE):
+            n._queue.put_nowait(notify.Message("record_start", f"중심부 {i}"))
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 60) == "full"
+        assert n._ext_last == {} and not n._ext_sent["ext1"]
+        assert n.notify(Settings(notify_enabled=True, notify_record_start=True), "record_start", "ch", "채널") is True
+        while not n._queue.empty():
+            n._queue.get_nowait()
+        assert n.notify_ext(ON, "ext1", "제목", "본문", "k", 60) == "queued"  # 앞선 full이 억제를 걸지 않았다
+
+    asyncio.run(scenario())
+
+
+def test_put_ext_reverts_dedupe_when_the_queue_is_full(tmp_path):
+    """다른 스레드에서 넣으려다 대기열이 가득 차면 억제 시각을 되돌린다(다음 같은 key가 막히지 않게)."""
+    n = _ext_notifier(tmp_path)
+    while not n._queue.full():
+        n._queue.put_nowait(notify.Message("record_start", "x"))
+    n._ext_last[("ext1", "k")] = time.monotonic()
+    n._ext_last[("ext1", "other")] = time.monotonic()
+    assert n._put_ext(notify.Message("ext:ext1", "x", ext_key=("ext1", "k"))) == "full"
+    assert ("ext1", "k") not in n._ext_last and ("ext1", "other") in n._ext_last
+    assert n._put_ext(notify.Message("ext:ext1", "x")) == "full"  # 억제 없는 알림도 예외 없이 full
+
+
+def test_notify_ext_from_another_thread_reaches_the_loop(tmp_path):
+    """다른 스레드에서 부르면 루프에 넘겨 넣는다(asyncio.Queue는 스레드 안전하지 않다)."""
+    import threading
+
+    n = _ext_notifier(tmp_path)
+
+    async def scenario():
+        n._loop = asyncio.get_running_loop()
+        out = []
+        t = threading.Thread(target=lambda: out.append(n.notify_ext(ON, "ext1", "스레드", "본문")))
+        t.start()
+        await asyncio.to_thread(t.join, 5)
+        assert out == ["queued"]
+        msg = await asyncio.wait_for(n._queue.get(), 2)
+        assert msg.text.endswith("스레드\n본문")
+
+    asyncio.run(scenario())
+
+
+def test_notify_ext_rate_windows(tmp_path, monkeypatch, caplog):
+    """확장 하나는 600초에 20건, 3600초에 60건까지. 넘으면 limited이고 창마다 로그를 한 번 남긴다."""
+    clock = [1000.0]
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock[0])
+    n = _ext_notifier(tmp_path)
+
+    async def scenario():
+        n._loop = asyncio.get_running_loop()
+        got = []
+        for _ in range(21):
+            got.append(n.notify_ext(ON, "ext1", "제목"))
+        assert got == ["queued"] * 20 + ["limited"]
+        assert n.notify_ext(ON, "ext2", "제목") == "queued"  # 다른 확장은 따로 센다
+        assert n.notify_ext(ON, "ext1", "제목") == "limited"
+        assert n.ext_limited["ext1"] == 2
+        limited_logs = [r for r in caplog.records if getattr(r, "event", "") == "notify_limited"]
+        assert len(limited_logs) == 1  # 같은 창에서는 한 번만
+        # 10분이 지나면 다시 20건. 3600초 창(60건)이 다음 한계다
+        for step in (1, 2):
+            clock[0] += 600
+            got = [n.notify_ext(ON, "ext1", "제목") for _ in range(21)]
+            assert got == ["queued"] * 20 + ["limited"], (step, got)
+        clock[0] += 600  # 1800초: 60건을 이미 보냈다(1시간 창)
+        assert n.notify_ext(ON, "ext1", "제목") == "limited"
+        clock[0] += 1800  # 첫 20건이 1시간 밖으로 나갔다
+        assert n.notify_ext(ON, "ext1", "제목") == "queued"
+        while not n._queue.empty():
+            n._queue.get_nowait()
+
+    asyncio.run(scenario())

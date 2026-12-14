@@ -151,6 +151,7 @@ def build(ctx: "WebContext") -> APIRouter:
                                 "requires": list(e.requires),
                                 # 켜져 있어야 하는 플랫폼의 이름
                                 "requires_platforms": [getattr(registry.find(p), "name", p) for p in getattr(e, "requires_platforms", ())],
+                                "requires_platform_ids": list(getattr(e, "requires_platforms", ())),
                                 "required_by": [x.name for x in known if e.name in x.requires],  # 끌 때 함께 꺼진다
                                 "enabled": e.name in enabled, "active": e.name in active} for e in known],
                 "restart_needed": sorted(n for n in enabled if n not in hidden) != sorted(active), "note": RESTART_NOTE,
@@ -214,7 +215,8 @@ def build(ctx: "WebContext") -> APIRouter:
     @r.get("/api/about")
     async def about():
         enabled = await ctx.db(engine.store.enabled_platforms)
-        data = await asyncio.to_thread(about_info.collect, cfg, enabled)
+        disabled = await ctx.db(engine.store.disabled_platforms)
+        data = await asyncio.to_thread(about_info.collect, cfg, enabled, disabled)
         data["extensions"] = await asyncio.to_thread(ctx.extensions.about)
         return data
 

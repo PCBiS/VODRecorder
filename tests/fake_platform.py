@@ -90,6 +90,7 @@ class FakePlatform:
     min_check_interval = 0.0
     tool_names: tuple[str, ...] = ()
     opt_in = False  # 늘 켜져 있다
+    opt_out = False
     url_refresh_max = 0.0
     credential_spec = CredentialSpec(names=("FP_TOKEN",), title="가짜 토큰", help="시험용 토큰입니다.", checkable=False)
     thumbnail_hosts = ("fake-thumbs.example",)

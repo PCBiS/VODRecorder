@@ -19,6 +19,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -40,7 +41,7 @@ from .access import KEY_NONE, KEY_OPERATE, KEY_VIEW, LOGIN, PUBLIC, VIEW, Access
 from .auth import SESSION_COOKIE, VIEW_ONLY_GUIDE, announce_setup_code
 from .context import WebContext
 from .routes import apikeys as apikey_routes
-from .routes import channels, cookies, files, history, logs, settings
+from .routes import channels, cookies, files, history, logs, merges, settings
 
 log = logging.getLogger("live_recorder.web")
 
@@ -282,6 +283,9 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
     _upgrade_store(cfg)
     # 켜진 확장은 서버가 뜰 때 정한다(도는 동안 바꾸지 않는다). 꺼진 확장은 아무것도 등록하지 않는다
     extensions = ExtensionHost.load(cfg, read_enabled(cfg.db_path), engine.events, disk_free=engine.disk_free)
+    engine.ext_lock_targets = extensions.lock_targets
+    engine.ext_dot_dirs = extensions.allowed_dot_dirs
+    engine.ext_active = lambda: extensions.active
 
     # 계정은 웹 밖에서 만든다: CLI `account create` 또는 첫 기동 때의 환경변수
     env_user, env_pass = os.environ.get("LIVE_RECORDER_ADMIN_USER"), os.environ.get("LIVE_RECORDER_ADMIN_PASSWORD")
@@ -294,7 +298,7 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
 
     def open_extensions(store) -> None:
         """엔진이 저장소를 연 뒤, 녹화 감시와 server_started보다 먼저: 켜진 확장의 저장소를 열고 사건 듣기를 건다."""
-        extensions.bind(store, engine.gate_for)  # 확장도 플랫폼 요청 창구를 함께 쓴다
+        extensions.bind(store, engine.gate_for, engine.notifier, engine.live_states)  # 요청 창구와 알림을 함께 쓴다
         extensions.open()
 
     engine.store_ready.append(open_extensions)
@@ -360,7 +364,7 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
                            extensions.html_fragments())
 
     core_routers = [auth.build(ctx, index_page), channels.build(ctx), history.build(ctx), cookies.build(ctx),
-                    settings.build(ctx), files.build(ctx), logs.build(ctx), apikey_routes.build(ctx)]
+                    settings.build(ctx), files.build(ctx), logs.build(ctx), merges.build(ctx), apikey_routes.build(ctx)]
     ext_routers, ext_rules, ext_key_rules = _check_extension_routes(extensions, [k for r in core_routers for k in _route_keys(r)])
     access = AccessTable(tuple(ext_rules), tuple(ext_key_rules))
     app.state.access = access
@@ -378,6 +382,9 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
             return False
         origin = request.headers.get("origin")
         if origin:
+            if origin == "null":
+                # Referrer-Policy: no-referrer 환경에서 브라우저가 같은 출처 <form> 제출에 Origin: null과 Sec-Fetch-Site: same-origin을 보낸다
+                return site == "same-origin"
             host = request.headers.get("host", "")
             forwarded = request.headers.get("x-forwarded-host")
             if forwarded and auth.is_trusted_peer(request, (await ctx.current_settings()).trusted_proxies):
@@ -386,6 +393,18 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
             if origin.split("://", 1)[-1].lower() != host.lower():
                 return False
         return True
+
+    async def has_valid_csrf(request: Request, expected: str) -> bool:
+        if hmac.compare_digest(request.headers.get("x-csrf-token", ""), expected):
+            return True
+        # 숨은 폼 제출(브라우저 기본 다운로드)은 헤더 대신 폼 필드의 CSRF 토큰을 보낸다
+        if request.method == "POST" and request.url.path == "/api/files/download-zip":
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype == "application/x-www-form-urlencoded":
+                raw = await request.body()
+                tokens = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True).get("csrf_token") or []
+                return len(tokens) == 1 and hmac.compare_digest(tokens[0], expected)
+        return False
 
     web_hosts = allowed_web_hosts()
 
@@ -420,7 +439,7 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
                                            await ctx.account_generation())
                 if session is None:
                     response = deny(request, 401, "로그인이 필요합니다")  # 기본 거부
-                elif unsafe and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), session["csrf"]):
+                elif unsafe and not await has_valid_csrf(request, session["csrf"]):
                     response = JSONResponse({"error": "CSRF 토큰이 없거나 틀립니다"}, status_code=403)
                 else:
                     request.state.session = session

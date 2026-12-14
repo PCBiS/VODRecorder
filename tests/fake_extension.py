@@ -1,9 +1,10 @@
 """시험용 가짜 확장. 시험 폴더에만 있다.
 
-등록하는 것: 경로 셋(로그인·공개·쓰기), 위쪽 탭 하나와 설정 > 일반의 묶음 하나, 화면 스크립트·스타일
+등록하는 것: 경로 넷(로그인·공개·쓰기·알림), 위쪽 탭 하나와 설정 > 일반의 묶음 하나, 화면 스크립트·스타일
 (`tests/fake_extension_static/`), 설정 키 하나(`level`, 1~9, 기본 3), 자기 저장소(`<데이터>/ext/fakeext/fake.sqlite3`),
 사건 듣기(모든 사건을 적는다. `record_started`에서는 일부러 예외를 낸다. `record_ended`에서는 1초 붙잡는다),
-시작·종료 때 할 일(백그라운드 작업 하나), 로그 내려받기 줄·필드·진단 요약, 파일 관리자 잠금 대상, 채널 화면 정보.
+시작·종료 때 할 일(백그라운드 작업 하나), 로그 내려받기 줄·필드·진단 요약, 파일 관리자 잠금 대상, 채널 화면 정보,
+알림 보내기(`ctx.notify`를 루프 또는 다른 스레드에서 부른다).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ class FakeExtension(Extension):
     title = "가짜 확장"
     version = "1.0"
     access_rules = (AccessRule("GET", "/api/fakeext/ping", LOGIN), AccessRule("POST", "/api/fakeext/note", LOGIN),
-                    AccessRule("GET", "/api/fakeext/public", PUBLIC))
+                    AccessRule("GET", "/api/fakeext/public", PUBLIC), AccessRule("POST", "/api/fakeext/notify", LOGIN))
     tabs = (Tab("fakeext", "가짜"),)
     settings_groups = (SettingsGroup("general", "fakeext", "가짜 확장 설정"),)
     scripts = ("fake.js",)
@@ -53,10 +54,12 @@ class FakeExtension(Extension):
         self.ticks = 0
         self.lock_path: Path | None = None
         self.slow = threading.Event()  # record_ended를 붙잡는 동안 켜진다
+        self.ctx = None  # 마지막으로 받은 확장 접점(시험이 서버를 멈춘 뒤에도 불러 본다)
 
     # ---- 등록 ----
     def routes(self, ctx):
         self.calls.append("routes")
+        self.ctx = ctx
         r = APIRouter()
 
         @r.get("/api/fakeext/ping")
@@ -74,6 +77,18 @@ class FakeExtension(Extension):
         @r.get("/api/fakeext/public")
         async def public():
             return {"public": True}
+
+        @r.post("/api/fakeext/notify")
+        async def send_notice(body: dict):
+            args = (str(body.get("title", "")), str(body.get("body", "")))
+            kwargs = {"key": str(body.get("key", "")), "dedupe_seconds": body.get("dedupe", 0)}
+            if not body.get("thread"):
+                return {"result": ctx.notify(*args, **kwargs)}
+            out: list[str] = []
+            t = threading.Thread(target=lambda: out.append(ctx.notify(*args, **kwargs)), name="fakeext-notify")
+            t.start()
+            await asyncio.to_thread(t.join, 5)
+            return {"result": out[0] if out else "timeout"}
 
         return r
 

@@ -134,7 +134,8 @@ async function runAnalysis(event) {
 }
 
 // 중복 거부(409)면 제목을 보이고 확인을 받은 뒤 확인 표시를 붙여 다시 보낸다
-async function withDuplicateConfirm(send, okMessage) {
+async function withDuplicateConfirm(send, okMessage, opts) {
+  const { anchor = $("enqueue-row"), trigger = $("enqueue") } = opts || {};
   try {
     const result = await send(false);
     toast(okMessage(result));
@@ -142,7 +143,8 @@ async function withDuplicateConfirm(send, okMessage) {
   } catch (e) {
     const titles = e.data && e.data.duplicates;
     if (e.status !== 409 || !titles) { toast(e.message, true); return null; }
-    if (!confirm(`이미 받았거나 대기·진행 중인 영상이 있습니다.\n\n${titles.join("\n")}\n\n그래도 넣을까요?`)) return null;
+    const msg = `이미 받았거나 대기·진행 중인 영상이 있습니다.\n\n${titles.join("\n")}\n\n그래도 넣을까요?`;
+    if (!(await inlineConfirm(anchor, msg, "계속 넣기", { trigger }))) return null;
     return act(() => send(true), okMessage);
   }
 }
@@ -157,23 +159,38 @@ async function enqueueSelected() {
   }
   if (!items.length) { toast("받을 영상을 고르십시오", true); return; }
   const key = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
-  const res = await withDuplicateConfirm((confirmed) => api("POST", "/api/replay/jobs",
-    { analysis_id: analysis.id, items, key, ...(confirmed ? { confirm: true } : {}) }), (r) => `${r.jobs.length}개를 대기열에 넣었습니다`);
+  const res = await withDuplicateConfirm(
+    (confirmed) => api("POST", "/api/replay/jobs", { analysis_id: analysis.id, items, key, ...(confirmed ? { confirm: true } : {}) }),
+    (r) => `${r.jobs.length}개를 대기열에 넣었습니다`,
+    { anchor: $("enqueue-row"), trigger: $("enqueue") },
+  );
   if (res) loadJobs();
 }
 
 async function removeUnfinishedJobs() {
-  if (!confirm("실패·취소·중단한 작업의 내역을 모두 지울까요? 받은 영상 파일은 그대로 둡니다.")) return;
+  const btn = $("jobs-remove-unfinished");
+  const ok = await inlineConfirm(btn.closest(".section-head") || btn,
+    "실패·취소·중단한 작업의 내역을 모두 지울까요? 받은 영상 파일은 그대로 둡니다.",
+    "내역 지우기", { trigger: btn });
+  if (!ok) return;
   const res = await act(() => api("POST", "/api/replay/jobs/remove-unfinished"), (r) => `${r.removed}개의 내역을 지웠습니다`);
   if (res) loadJobs();
 }
 
 async function cancelAllJobs() {
+  const btn = $("jobs-cancel-all");
+  if (hasInlineConfirmFor(btn)) {
+    activeInlineConfirm.okBtn.focus({ preventScroll: true });
+    return;
+  }
   const st = await act(() => api("GET", "/api/replay/status"));
   if (!st || !st.active) { toast("대기·진행 중인 작업이 없습니다"); return; }
   // 일시정지한 작업은 넣지 않는다(부분 파일이 실수로 지워지지 않게)
   const paused = st.paused_jobs ? ` 일시정지한 ${st.paused_jobs}개는 그대로 둡니다.` : "";
-  if (!confirm(`대기·진행 중인 작업 ${st.active}개를 모두 취소할까요?${paused}`)) return;
+  const ok = await inlineConfirm(btn.closest(".section-head") || btn,
+    `대기·진행 중인 작업 ${st.active}개를 모두 취소할까요?${paused}`,
+    "모두 취소", { danger: true, trigger: btn });
+  if (!ok) return;
   const res = await act(() => api("POST", "/api/replay/cancel-active"), (r) => `${r.cancelled}개를 취소했습니다`);
   if (res) { loadJobs(); loadReplayState(); }
 }

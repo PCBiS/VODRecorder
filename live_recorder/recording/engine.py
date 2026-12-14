@@ -19,9 +19,10 @@ import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..core import childenv
+from ..core import extensions
 from ..core import gate as gate_mod
 from ..core import naming
 from ..core import codec as codec_mod
@@ -33,6 +34,8 @@ from ..platforms import credentials, registry
 from ..platforms.base import (ApiError, clean_text, ChannelLookupNeeded, ChannelParseError, LiveInfo, Platform, PlatformClient,
                               TimeMachineUnavailable, Verdict, host_allowed)
 from .finalize import REMUX_SUFFIX, Finalizer, retry_source
+from .maintenance import DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_QUARANTINE_AGE_SECONDS, MaintenanceRunner
+from .merge import Merger
 from ..core.naming import AUDIO_PART_SUFFIX, KST, PART_SUFFIX, audio_part
 from ..notify import Notifier
 from .receiver import EXIT_UNSUPPORTED
@@ -40,6 +43,14 @@ from .receiver import EXIT_UNSUPPORTED
 log = logging.getLogger("live_recorder.engine")
 rlog = logging.getLogger("live_recorder.receiver")
 
+
+
+def _obj_particle(word: str) -> str:
+    """목적격 조사(을/를). 마지막 글자가 한글이고 받침이 있으면 '을', 아니면 '를'."""
+    ch = word[-1:] if word else ""
+    if "가" <= ch <= "힣":
+        return "을" if (ord(ch) - 0xAC00) % 28 else "를"
+    return "를"
 
 class StartupError(RuntimeError):
     pass
@@ -87,6 +98,10 @@ class Timings:
     gate_interval_override: float | None = None
     gate_front_floor: float = 1.0
     endlist_grace: float = 300.0  # 5분. 종료 표시 뒤 이 시간이 지나도 같은 방송이 빈 채로 열리면 시작 실패로 센다
+    merge_poll: float = 2.0  # 합치기 상태·일시정지 확인 주기
+    merge_settle_seconds: float = 600.0  # 방송 끝난 뒤 자동 합치기까지 기다리는 시간
+    maintenance_interval: float = DEFAULT_MAINTENANCE_INTERVAL  # 점 폴더 격리·파일 없는 기록 점검 주기
+    quarantine_max_age_seconds: float = DEFAULT_QUARANTINE_AGE_SECONDS  # 격리 보관 기한(7일)
 
 
 class InstanceLock:
@@ -242,6 +257,7 @@ class ChannelWorker:
         self.gate_flagged = False  # 이 채널 상태에 창구 멈춤을 보였다
         self.credential_problem: str | None = None  # 지금 알린 자격 문제("needed" | "rejected")
         self.disk_low = False  # 이 채널 상태에 디스크 부족을 보였다(원인이 풀릴 때 지운다)
+        self.last_live: tuple[bool, float] | None = None  # 마지막 확정 확인 결과 (방송 중 여부, epoch 시각)
 
     # ---- 도우미 ----
     @property
@@ -376,10 +392,12 @@ class ChannelWorker:
                 if not await asyncio.to_thread(self.engine.platform_on, self.platform_id):
                     # 꺼진 플랫폼의 채널은 감시하지 않는다(채널은 남는다). 다시 켜면 이어서 감시한다
                     self.manual_once = False
+                    self.last_live = None
                     await self.set_state(st.STOPPED, session_id=None)
                     await self.sleep(self.engine.t.idle_poll)
                     continue
                 if not ch.auto_record and not self.manual_once:
+                    self.last_live = None
                     await self.set_state(st.STOPPED, session_id=None)
                     await self.sleep(self.engine.t.idle_poll)  # 다시 켜면 곧 알아챈다
                     continue
@@ -396,6 +414,12 @@ class ChannelWorker:
                 # "지금 확인"과 판정 불가 뒤 빠른 재확인은 앞줄, 나머지는 감시 줄
                 rank = gate_mod.FRONT if manual or unknown_streak else gate_mod.WATCH
                 result = await self.check_live(rank)
+                if result.verdict is Verdict.LIVE:
+                    self.last_live = (True, time.time())
+                elif result.verdict is Verdict.OFFLINE:
+                    self.last_live = (False, time.time())
+                else:
+                    self.last_live = None
                 await self.set_state(None, last_check_at=st.now_iso(),
                                      last_check=f"{result.verdict.value} {result.detail}".strip())
                 await self.note_gate(result, settings)
@@ -443,6 +467,7 @@ class ChannelWorker:
                 raise
             except Exception as e:  # noqa: BLE001 - 감시가 죽지 않는다
                 fails += 1
+                self.last_live = None
                 log.exception("채널 감시 중 예외", extra={"event": "worker_exception", "channel_id": self.channel_id, "platform": self.platform_id})
                 try:
                     settings = await self.db(self.store.get_settings)
@@ -509,6 +534,11 @@ class ChannelWorker:
             free = await asyncio.to_thread(self.engine.disk_free, folder)
             if free < settings.min_free_bytes:
                 msg = f"디스크 여유 부족: {free // 1024**2} MiB < {settings.min_free_bytes // 1024**2} MiB"
+                reclaimable = await asyncio.to_thread(self.engine.merger.reclaimable_bytes) if self.engine.merger else 0
+                if reclaimable > 0:
+                    gb = reclaimable / 1024**3
+                    gb_text = f"{gb:.1f}" if gb >= 1.0 else f"{gb:.2f}"
+                    msg += f" (정리할 수 있는 조각 {gb_text} GB)"
                 self.disk_low = True
                 await self.set_state(st.BACKOFF, error=msg, error_flag=1, live_id=live_id, live_title=info.title)
                 log.error(msg, extra={"event": "disk_low", "channel_id": self.channel_id, "platform": self.platform_id})
@@ -1068,6 +1098,10 @@ class Engine:
         self._cycle_logged: dict[str, Any] = {}
         self._gate_notified: set[str] = set()
         self.finalizer: Finalizer = None  # type: ignore[assignment]
+        self.merger: Merger = None  # type: ignore[assignment]
+        self.ext_lock_targets: Callable[[], list[Path]] = lambda: []
+        self.ext_dot_dirs: Callable[[], Iterable[str]] = extensions.known_dot_dirs
+        self.ext_active: Callable[[], list[Any]] | None = None
         self.notifier = Notifier(cfg)
         self.events = EventBus()  # 확장이 듣는 사건. 듣는 쪽은 별도 스레드에서 돈다
         # 저장소를 연 뒤, 감시를 시작하고 server_started를 알리기 전에 부르는 일(웹 서버가 켜진 확장의 저장소를 열고 사건 듣기를 건다)
@@ -1079,6 +1113,9 @@ class Engine:
         self._cookie_task: asyncio.Task | None = None
         self._cookie_wake = asyncio.Event()
         self._cookie_reasons: list[tuple[str, str]] = []
+        self._maintenance: MaintenanceRunner | None = None
+        self._maintenance_task: asyncio.Task | None = None
+        self._maintenance_wake = asyncio.Event()
         self.last_cookie_checks: dict[str, dict[str, Any]] = {}  # 플랫폼별 마지막 자격 확인
         self.started = False
 
@@ -1115,8 +1152,9 @@ class Engine:
             log.info("%s: %s", label, out.decode("utf-8", "replace").splitlines()[0][:120] if out else "?",
                      extra={"event": "tool_version"})
         enabled = await asyncio.to_thread(self.store.enabled_platforms) if self.store else []
+        disabled = await asyncio.to_thread(self.store.disabled_platforms) if self.store else []
         for platform in registry.all_platforms():
-            if not platform.tool_names or not self._platform_on(platform, enabled):
+            if not platform.tool_names or not self._platform_on(platform, enabled, disabled):
                 continue  # 꺼진 플랫폼의 도구는 고르지도 점검하지도 않는다
             await asyncio.to_thread(platform.startup, self.cfg)  # 쓸 도구 판을 시작할 때 한 번 고른다
             for label, text in platform.tool_versions().items():  # 플랫폼이 쓰는 도구의 판 + 출처
@@ -1138,6 +1176,14 @@ class Engine:
             await self.check_tools()
             self.notifier.start()
             self.finalizer = Finalizer(self.cfg, self.store, self.notifier, events=self.events)
+            self.merger = Merger(
+                self.cfg, self.store, self.notifier,
+                disk_free=self.disk_free,
+                locked_paths=self.locked_paths,
+                ext_lock_targets=lambda: self.ext_lock_targets(),
+                poll_interval=self.t.merge_poll,
+                settle_seconds=self.t.merge_settle_seconds,
+            )
             self.events.start()
             for hook in self.store_ready:
                 await asyncio.to_thread(hook, self.store)
@@ -1149,8 +1195,17 @@ class Engine:
             raise
         for ch in await asyncio.to_thread(self.store.list_channels):
             self._spawn_worker(ch.platform, ch.channel_id)  # 자동 녹화가 켜진 채널은 곧 감시를 시작한다
+        self._maintenance = MaintenanceRunner(
+            self.cfg,
+            self.store,
+            ext_dot_dirs=lambda: self.ext_dot_dirs(),
+            busy_dirs_provider=self._busy_channel_dirs,
+            quarantine_max_age=self.t.quarantine_max_age_seconds,
+        )
         self._control_task = asyncio.create_task(self._control_loop())
         self._cookie_task = asyncio.create_task(self._cookie_loop())
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+        self.merger.start()
         self.started = True
         log.info("기동 완료. 채널 %d개", len(self.workers), extra={"event": "started"})
         self.events.emit("server_started", channels=len(self.workers))
@@ -1219,6 +1274,8 @@ class Engine:
             if await asyncio.to_thread(retry_source, s) is not None:
                 log.info("마무리 실패로 남은 원본을 다시 마무리한다", extra={"event": "refinalize", "session_id": s["id"]})
                 self.schedule_finalize(s["id"], retry=True)
+        if self.merger:
+            await asyncio.to_thread(self.merger.recover)
 
     def _reap_receiver(self, pid: int | None, started_at: str | None = None) -> None:
         """지난 실행의 수신기가 아직 살아 있으면 끝낸다. 다른 프로세스는 건드리지 않는다
@@ -1261,6 +1318,8 @@ class Engine:
 
     def _views(self) -> list[dict[str, Any]]:
         now = datetime.now().astimezone()
+        enabled = self.store.enabled_platforms()
+        disabled = self.store.disabled_platforms()
         rows = []
         for ch in self.store.list_channels():
             state = self.store.get_state(ch.channel_id, ch.platform)
@@ -1268,7 +1327,7 @@ class Engine:
             shown = self.store.display_state(state)
             thumb, adult = self.thumbnail(ch.channel_id, shown, ch.platform)
             platform = registry.find(ch.platform)
-            off = bool(platform and platform.opt_in and not self._platform_on(platform, self.store.enabled_platforms()))
+            off = bool(platform and not self._platform_on(platform, enabled, disabled))
             last = self.store.last_recorded_session(ch.channel_id, ch.platform)
             last_parts = self.store.sessions_of_live(ch.channel_id, last["live_id"], ch.platform) if last and last.get("live_id") else []
             last_parts = [p for p in last_parts if p.get("ended_at") and p.get("bytes")] or ([last] if last else [])
@@ -1414,51 +1473,99 @@ class Engine:
             if wpid == pid:
                 w.wake.set()
 
-    # ---- 켜야 쓰는 플랫폼 ----
+    # ---- 켜고 끄는 플랫폼 ----
     @staticmethod
-    def _platform_on(platform: Platform, enabled: list[str]) -> bool:
-        if not platform.opt_in:
-            return True
-        return platform.id in enabled and not platform.enable_blocked()
+    def _platform_on(platform: Platform, enabled: list[str], disabled: list[str] = ()) -> bool:
+        if platform.opt_in:
+            return platform.id in enabled and not platform.enable_blocked()
+        if getattr(platform, "opt_out", False):
+            return platform.id not in disabled and not platform.enable_blocked()
+        return True
 
     def platform_on(self, platform_id: str | None) -> bool:
-        """그 플랫폼을 지금 쓸 수 있는가. 켜야 쓰는 플랫폼은 켠 기록이 있고 막혀 있지 않을 때만(동기, 저장소를 읽는다)."""
+        """그 플랫폼을 지금 쓸 수 있는가(동기, 저장소를 읽는다)."""
         platform = registry.find(platform_id)
         if platform is None:
             return False
-        if not platform.opt_in:
-            return True
-        return self._platform_on(platform, self.store.enabled_platforms())
+        if platform.opt_in:
+            return self._platform_on(platform, self.store.enabled_platforms())
+        if getattr(platform, "opt_out", False):
+            return self._platform_on(platform, (), self.store.disabled_platforms())
+        return True
+
+    def live_states(self, platform_id: str) -> dict[str, tuple[bool, int]]:
+        """실제로 확인한 그 플랫폼 채널(자동 녹화 켜짐·플랫폼 켜짐)의 마지막 상태와 epoch 시각."""
+        if self.store is None or not self.platform_on(platform_id):
+            return {}
+        auto_ids = {ch.channel_id for ch in self.store.list_channels() if ch.platform == platform_id and ch.auto_record}
+        now = int(time.time())
+        out: dict[str, tuple[bool, int]] = {}
+        for (pid, cid), w in list(self.workers.items()):
+            if pid != platform_id or cid not in auto_ids:
+                continue
+            if w.recording or w.in_broadcast:
+                out[cid] = (True, now)
+            elif w.last_live is not None:
+                is_open, at = w.last_live
+                out[cid] = (bool(is_open), int(at))
+        return out
 
     async def enable_platform(self, platform_id: str) -> None:
-        """자체 점검을 통과해야 켜진다. 실패하면 ValueError(까닭), 꺼진 채로 둔다. 다시 시작하지 않아도 바로 쓴다."""
+        """켜야 쓰는 플랫폼은 자체 점검을 통과해야 켜지고, 기본 켜짐 플랫폼은 바로 켜진다."""
         platform = registry.get(platform_id)
-        if not platform.opt_in:
+        if not platform.opt_in and not getattr(platform, "opt_out", False):
             raise ValueError("켜고 끌 수 있는 플랫폼이 아닙니다")
         why = platform.enable_blocked()
         if why:
             raise PermissionError(why)
-        try:
-            await asyncio.to_thread(platform.prepare_enable, self.cfg)
-        except ValueError as e:
-            log.warning("플랫폼 켜기 실패: %s", e, extra={"event": "platform_enable_failed", "platform": platform.id})
-            raise
-        await asyncio.to_thread(self.store.set_platform_enabled, platform.id, True)
+        if platform.opt_in:
+            try:
+                await asyncio.to_thread(platform.prepare_enable, self.cfg)
+            except ValueError as e:
+                log.warning("플랫폼 켜기 실패: %s", e, extra={"event": "platform_enable_failed", "platform": platform.id})
+                raise
+            await asyncio.to_thread(self.store.set_platform_enabled, platform.id, True)
+        else:
+            await asyncio.to_thread(self.store.set_platform_disabled, platform.id, False)
         self.clients.pop(platform.id, None)  # 고른 도구 판으로 새로 만든다
         log.info("플랫폼을 켰다", extra={"event": "platform_enabled", "platform": platform.id})
         for label, text in platform.tool_versions().items():
             log.info("%s: %s", label, text, extra={"event": "tool_version"})
         self._wake_platform(platform.id)
 
-    async def disable_platform(self, platform_id: str) -> None:
-        """녹화 중인 채널이 있으면 끌 수 없다(ValueError). 끄면 감시를 멈추고 채널·쿠키·받아 둔 판은 그대로 둔다."""
-        platform = registry.get(platform_id)
-        if not platform.opt_in:
-            raise ValueError("켜고 끌 수 있는 플랫폼이 아닙니다")
+    def disable_block_reason(self, platform_id: str, open_sessions: list[dict[str, Any]] | None = None) -> str | None:
+        """플랫폼을 지금 끌 수 없는 까닭을 돌려준다. 끌 수 있으면 None."""
+        platform = registry.find(platform_id)
+        if platform is None or (not platform.opt_in and not getattr(platform, "opt_out", False)):
+            return None
         busy = [w for (pid, _), w in self.workers.items() if pid == platform.id and (w.recording or w.in_broadcast)]
-        if busy:
-            raise ValueError(f"녹화 중인 {platform.name} 채널이 있어 끌 수 없습니다. 녹화를 멈춘 뒤 다시 해 주십시오")
-        await asyncio.to_thread(self.store.set_platform_enabled, platform.id, False)
+        sessions = open_sessions if open_sessions is not None else (self.store.open_sessions() if self.store else [])
+        open_sess = [s for s in sessions if s.get("platform", registry.DEFAULT) == platform.id]
+        if busy or open_sess:
+            return f"녹화 중인 {platform.name} 채널이 있어 끌 수 없습니다. 녹화를 멈춘 뒤 다시 해 주십시오"
+        if getattr(platform, "opt_out", False) and self.ext_active is not None:
+            using = [e.title or e.name for e in self.ext_active() if platform.id in getattr(e, "requires_platforms", ())]
+            if using:
+                names = "·".join(using)
+                return (
+                    f"{names} 확장이 {platform.name}{_obj_particle(platform.name)} 쓰고 있어 끌 수 없습니다. "
+                    f"{platform.name} 탭에서 {names} 확장을 끄고 서버를 다시 시작하면 끌 수 있습니다"
+                )
+        return None
+
+    async def disable_platform(self, platform_id: str) -> None:
+        """녹화 중이거나 방송 중으로 본 채널, 또는 그 플랫폼을 필요로 하는 확장이 켜져 있으면 끌 수 없다."""
+        platform = registry.get(platform_id)
+        if not platform.opt_in and not getattr(platform, "opt_out", False):
+            raise ValueError("켜고 끌 수 있는 플랫폼이 아닙니다")
+        open_sess = await asyncio.to_thread(self.store.open_sessions)
+        blocked = self.disable_block_reason(platform.id, open_sess)
+        if blocked:
+            raise ValueError(blocked)
+        if platform.opt_in:
+            await asyncio.to_thread(self.store.set_platform_enabled, platform.id, False)
+        else:
+            await asyncio.to_thread(self.store.set_platform_disabled, platform.id, True)
         log.info("플랫폼을 껐다", extra={"event": "platform_disabled", "platform": platform.id})
         self._wake_platform(platform.id)
 
@@ -1514,6 +1621,8 @@ class Engine:
             return "없는 채널"
         if worker.recording or worker.in_broadcast:
             return "이미 녹화 중"  # 아무것도 바꾸지 않는다
+        if not await asyncio.to_thread(self.platform_on, worker.platform_id):
+            return "플랫폼이 꺼져 있음"
         worker.manual_once = True
         worker.wake.set()
         return "확인 요청함"
@@ -1569,6 +1678,8 @@ class Engine:
                 out.append(s["output_path"])  # 다시 마무리 중인 `.raw.*` 원본
             if s.get("final_path"):
                 out.append(s["final_path"] + REMUX_SUFFIX)
+        if self.merger:
+            out.extend(self.merger.locked_paths())
         return out
 
     # ---- 쿠키 확인 ----
@@ -1612,18 +1723,67 @@ class Engine:
                 if self._cookie_reasons:
                     reason, pid = self._cookie_reasons[-1]
                     self._cookie_reasons.clear()
-                    if now - last_requested >= self.t.cookie_check_min_gap and await self.load_credentials(pid):
+                    if (now - last_requested >= self.t.cookie_check_min_gap
+                            and await asyncio.to_thread(self.platform_on, pid) and await self.load_credentials(pid)):
                         last_requested = now
                         await self.check_cookies(reason, pid)
                 elif now - last_daily >= self.t.cookie_check_interval:
                     last_daily = now
                     for pid in self._checkable():
-                        if await self.load_credentials(pid):
+                        if await asyncio.to_thread(self.platform_on, pid) and await self.load_credentials(pid):
                             await self.check_cookies("daily", pid)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 log.exception("쿠키 확인 중 예외", extra={"event": "cookie_check_exception"})
+
+    def _busy_channel_dirs(self) -> set[str]:
+        """녹화 중이거나 열린 세션·마무리 대기 세션이 있는 채널의 출력 폴더(실제 경로)."""
+        if self.store is None:
+            return set()
+        busy_keys = {k for k, w in self.workers.items() if w.recording or w.in_broadcast}
+        for s in self.store.open_sessions() + self.store.unfinalized_sessions():
+            busy_keys.add((s.get("platform") or registry.DEFAULT, s["channel_id"]))
+        if not busy_keys:
+            return set()
+        return {
+            os.path.realpath(ch.output_dir)
+            for ch in self.store.list_channels()
+            if (ch.platform, ch.channel_id) in busy_keys
+        }
+
+    def run_maintenance_once(self) -> dict[str, int]:
+        """점 폴더 격리·7일 삭제와 파일 없는 기록 보정을 한 회차 실행한다."""
+        if self._maintenance is None:
+            if self.store is None:
+                return {}
+            self._maintenance = MaintenanceRunner(
+                self.cfg,
+                self.store,
+                ext_dot_dirs=lambda: self.ext_dot_dirs(),
+                busy_dirs_provider=self._busy_channel_dirs,
+                quarantine_max_age=self.t.quarantine_max_age_seconds,
+            )
+        return self._maintenance.run_once()
+
+    async def _maintenance_loop(self) -> None:
+        first_run = True
+        while not self.stopping:
+            if not first_run:
+                try:
+                    await asyncio.wait_for(self._maintenance_wake.wait(), timeout=max(0.05, float(self.t.maintenance_interval)))
+                except asyncio.TimeoutError:
+                    pass
+                self._maintenance_wake.clear()
+                if self.stopping:
+                    return
+            first_run = False
+            try:
+                await asyncio.to_thread(self.run_maintenance_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("점 폴더·기록 점검 중 예외", extra={"event": "maintenance_exception"})
 
     async def _control_loop(self) -> None:
         while not self.stopping:
@@ -1669,6 +1829,8 @@ class Engine:
             self._control_task.cancel()
         if self._cookie_task:
             self._cookie_task.cancel()
+        if self._maintenance_task:
+            self._maintenance_task.cancel()
         for worker in self.workers.values():
             worker.wake.set()
         tasks = [w.task for w in self.workers.values() if w.task]
@@ -1679,6 +1841,8 @@ class Engine:
             if pending:
                 await asyncio.wait(pending, timeout=self.t.stop_grace + 6)
         # 마무리 중인 변환은 끊는다. 원본 `.part`가 남아 다음 기동에 처리된다
+        if self.merger:
+            await self.merger.stop()
         if self.finalizer:
             self.finalizer.kill_all()
         if self._finalize_tasks:
@@ -1691,6 +1855,8 @@ class Engine:
             await asyncio.gather(self._control_task, return_exceptions=True)
         if self._cookie_task:
             await asyncio.gather(self._cookie_task, return_exceptions=True)
+        if self._maintenance_task:
+            await asyncio.gather(self._maintenance_task, return_exceptions=True)
         for client in self.clients.values():
             await client.aclose()
         await self.notifier.stop()

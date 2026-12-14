@@ -84,6 +84,10 @@ console.log(JSON.stringify({
 
 def test_week_limit_and_month_weeks():
     """줄은 KST 정오 기준이다. 설치한 날의 줄이 든 주까지만 가고, 달의 주차 목록에서 그 앞 주는 고를 수 없다."""
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node가 없다")
     run = subprocess.run(["node", "-e", WEEK_SCRIPT, str(UI / "views" / "history.js")], capture_output=True, text=True, check=True)
     out = json.loads(run.stdout)
     # 이번 주 안에 설치했으면 이번 주뿐. 모르면 이번 주만. 13일 오전 11시는 12일 줄이라 한 주 더. 미래 값은 0

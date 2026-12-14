@@ -4,7 +4,7 @@
 // 확장이 메뉴 항목·열·행 꼬리표를 더하는 자리(window.lrFiles).
 
 // 파일 관리자 요청의 필드 이름. 서버의 files.FIELDS와 같아야 한다(시험이 확인한다)
-const FILE_FIELDS = {"list": ["root", "path"], "download": ["root", "path"], "mkdir": ["root", "path", "name"], "rename": ["root", "path", "new_name"], "move": ["root", "paths", "dest_root", "dest_path"], "delete": ["root", "paths", "mode"]};
+const FILE_FIELDS = {"list": ["root", "path"], "download": ["root", "path"], "download_zip": ["root", "paths"], "mkdir": ["root", "path", "name"], "rename": ["root", "path", "new_name"], "move": ["root", "paths", "dest_root", "dest_path"], "delete": ["root", "paths", "mode"]};
 
 // ---- 파일 관리자 (FM) ----
 let fmInfo = null;
@@ -43,6 +43,7 @@ function fmGo(path) { fmPath = path; fmSel.clear(); listFiles(); }
 
 async function loadFiles() {
   for (const fn of FM_VIEW) fmTry(fn, fmContext()); // 파일 관리자가 꺼져 있어도 확장의 위쪽 요약은 그린다
+  if (!viewOnly) loadFragmentBundles(); else $("merge-fragments-panel").hidden = true;
   let info = null;
   let why = "";
   try { info = await api("GET", "/api/files/roots"); } catch (e) { why = e.message; }
@@ -182,13 +183,34 @@ function fmSyncSel() {
 // 항목: { id, label(문자열|items→문자열), icon, order, group, danger, write, visible(items), enabled(items)→true|이유, sub(items), run(items, ctx) }
 function fmCoreActions() {
   const locked = (items) => items.some((x) => x.locked);
+  const isBatchZip = (items) => items.length > 1 || items.some((x) => x.type === "dir");
   return [
     { id: "open", label: "열기", icon: "▸", order: 5, group: 0, visible: (items) => items.length === 1 && items[0].type === "dir", run: (items) => fmGo(items[0].path) },
-    { id: "download", label: "다운로드", icon: "↓", order: 20, group: 1,
-      enabled: (items) => items.length !== 1 ? "하나씩 내려받습니다" : items[0].type !== "file" ? "폴더는 내려받지 않습니다" : true,
+    { id: "download", label: (items) => (isBatchZip(items) ? "ZIP으로 한 번에 받기" : "다운로드"), icon: "↓", order: 20, group: 1,
+      enabled: () => true,
+      sub: (items) => {
+        if (!isBatchZip(items)) return "";
+        const total = items.reduce((acc, x) => acc + (x.type === "file" && x.size != null ? x.size : 0), 0);
+        if (items.some((x) => x.type === "dir")) {
+          return total > 0 ? `압축하지 않음 · 총 ${bytes(total)} · 폴더 포함` : "압축하지 않음 · 폴더 포함";
+        }
+        return `압축하지 않음 · 총 ${bytes(total)}`;
+      },
       run: (items) => {
-        const a = el("a", { href: `/api/files/download?${new URLSearchParams(fileBody("download", { root: fmRoot, path: items[0].path }))}`, download: "" });
-        document.body.append(a); a.click(); a.remove();
+        if (!isBatchZip(items)) {
+          const a = el("a", { href: `/api/files/download?${new URLSearchParams(fileBody("download", { root: fmRoot, path: items[0].path }))}`, download: "" });
+          document.body.append(a); a.click(); a.remove();
+          return;
+        }
+        // 숨은 폼 제출로 브라우저 기본 다운로드(진행률 표시, 메모리 버퍼링 없음)에 맡긴다
+        const body = fileBody("download_zip", { root: fmRoot, paths: items.map((x) => x.path) });
+        const form = el("form", { method: "POST", action: "/api/files/download-zip", hidden: true });
+        form.append(el("input", { type: "hidden", name: "root", value: body.root }));
+        for (const p of body.paths) form.append(el("input", { type: "hidden", name: "paths", value: p }));
+        if (csrf) form.append(el("input", { type: "hidden", name: "csrf_token", value: csrf }));
+        document.body.append(form);
+        form.submit();
+        setTimeout(() => form.remove(), 1000);
       } },
     { id: "rename", label: "이름 변경", icon: "✎", order: 30, group: 1, write: true,
       enabled: (items) => items.length !== 1 ? "하나만 고르십시오" : locked(items) ? FM_LOCKED : true, run: (items) => fmRenameDialog(items[0]) },
@@ -387,7 +409,92 @@ function fmMkdirDialog() {
   });
 }
 
+// ---- 조각 정리 ----
+let fragBundles = [];
+const fragSel = new Set(); // key 문자열로 보관한다
+
+function currentFragScope() {
+  const sel = $("frag-scope");
+  return sel ? sel.value : "merged";
+}
+
+function syncFragSel() {
+  const selectable = fragBundles.filter((b) => !b.locked);
+  $("frag-all").checked = selectable.length > 0 && selectable.every((b) => fragSel.has(b.key));
+  $("frag-delete-sel").disabled = fragSel.size === 0;
+  $("frag-delete-all").disabled = selectable.length === 0;
+}
+
+async function loadFragmentBundles() {
+  const panel = $("merge-fragments-panel");
+  if (!panel || viewOnly) return;
+  const scope = currentFragScope();
+  let data;
+  try {
+    data = await api("GET", `/api/merges/fragments?scope=${encodeURIComponent(scope)}`);
+  } catch (e) { panel.hidden = true; return; }
+  panel.hidden = false;
+  fragBundles = data.bundles || [];
+  for (const k of [...fragSel]) if (!fragBundles.some((b) => b.key === k && !b.locked)) fragSel.delete(k);
+  $("frag-total").textContent = fragBundles.length ? `총 ${bytes(data.total_bytes || 0)}` : "정리할 조각이 없습니다";
+  const body = $("frag-body");
+  if (!fragBundles.length) {
+    body.replaceChildren(el("tr", {}, el("td", { colspan: "6", class: "muted", text: "정리할 조각이 없습니다." })));
+    syncFragSel();
+    return;
+  }
+  body.replaceChildren(...fragBundles.map((b) => {
+    const box = el("input", { type: "checkbox", "aria-label": `${b.bundle} 선택`, disabled: b.locked });
+    box.checked = fragSel.has(b.key);
+    box.addEventListener("change", () => { if (box.checked) fragSel.add(b.key); else fragSel.delete(b.key); syncFragSel(); });
+    const title = b.title ? `${b.channel_name} · ${b.title}` : b.channel_name;
+    const statusText = !b.recorded ? "기록 없음" : !b.output_exists ? "합본 없음" : (b.verified ? "검증 통과" : "검증 실패");
+    return el("tr", { class: b.recorded ? "" : "frag-unrec" },
+      el("td", { class: "check-col" }, box),
+      el("td", {}, el("div", {}, title, !b.recorded ? el("span", { class: "tag split", text: " 기록 없음" }) : null),
+        el("div", { class: "muted small", text: b.bundle }), b.locked ? el("span", { class: "lock", text: " 잠김" }) : null),
+      el("td", { class: "num", text: `${b.fragment_count}개` }),
+      el("td", { class: "num", text: bytes(b.bytes) }),
+      el("td", { class: "num fm-wide", text: b.merged_at ? formatWhen(b.merged_at) : "-" }),
+      el("td", { text: statusText }),
+    );
+  }));
+  syncFragSel();
+}
+
+async function deleteFragments(payload, msgText, triggerBtn) {
+  const btn = triggerBtn || $("frag-delete-sel");
+  const ok = await inlineConfirm(btn.closest(".section-head") || btn.closest(".row") || btn, msgText, "삭제", {
+    danger: true, trigger: btn,
+  });
+  if (!ok) return;
+  const res = await act(() => api("POST", "/api/merges/fragments/delete", payload), (r) => `${r.deleted}개 묶음(${bytes(r.freed_bytes)})을 삭제했습니다`);
+  if (res) { fragSel.clear(); loadFragmentBundles(); }
+}
+
 function bindFiles() {
+  $("frag-scope").addEventListener("change", () => { fragSel.clear(); loadFragmentBundles(); });
+  $("frag-refresh").addEventListener("click", loadFragmentBundles);
+  $("frag-all").addEventListener("change", (e) => {
+    fragSel.clear();
+    if (e.target.checked) for (const b of fragBundles) if (!b.locked) fragSel.add(b.key);
+    loadFragmentBundles();
+  });
+  $("frag-delete-sel").addEventListener("click", (ev) => {
+    if (!fragSel.size) return;
+    const picked = fragBundles.filter((b) => fragSel.has(b.key));
+    const ids = picked.filter((b) => b.recorded && b.id != null).map((b) => b.id);
+    const keys = picked.filter((b) => !b.recorded).map((b) => b.key);
+    const totalBytes = picked.reduce((acc, b) => acc + (b.bytes || 0), 0);
+    deleteFragments({ scope: currentFragScope(), ids, keys },
+      `고른 조각 묶음 ${picked.length}개(${bytes(totalBytes)})를 삭제할까요? 되돌릴 수 없습니다.`, ev.currentTarget);
+  });
+  $("frag-delete-all").addEventListener("click", (ev) => {
+    const selectable = fragBundles.filter((b) => !b.locked);
+    const totalBytes = selectable.reduce((acc, b) => acc + (b.bytes || 0), 0);
+    deleteFragments({ scope: currentFragScope(), all: true },
+      `정리할 수 있는 조각 묶음 ${selectable.length}개(${bytes(totalBytes)}) 전체를 삭제할까요? 되돌릴 수 없습니다.`, ev.currentTarget);
+  });
   $("fm-root").addEventListener("change", (e) => { fmRoot = e.target.value; fmPath = ""; fmSel.clear(); listFiles(); });
   $("fm-up").addEventListener("click", () => fmGo(fmPath.split("/").slice(0, -1).join("/")));
   $("fm-all").addEventListener("change", (e) => {

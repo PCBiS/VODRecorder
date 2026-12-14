@@ -77,11 +77,11 @@ def test_fake_extension_tab_and_group_load_through_the_skeleton(unregister_fake,
     until(page, "(document.getElementById('fakeext-result') || {}).textContent === '단계 3, 사건 ' + "
                 "document.getElementById('fakeext-result').textContent.split('사건 ')[1]")
     assert page.text_content("#fakeext-result").startswith("단계 3, 사건 ")
-    page.goto(browser_site["url"] + "/#settings/general")
-    page.wait_for_selector("#spanel-general:not([hidden])")
+    page.goto(browser_site["url"] + "/#settings/general/ext")
+    page.wait_for_selector("#gspanel-common:not([hidden])")
+    assert page.evaluate("location.hash") == "#settings/general/common"
     assert page.is_visible("#ext-group-fakeext") and page.text_content("#fakeext-group-text") == "가짜 확장 설정 묶음입니다"
-    assert page.is_visible("#extensions-group")
-    assert page.is_checked("#extensions-list input[name=fakeext]")
+    assert page.is_checked("#gspanel-common .extensions-list input[name=fakeext]")
     assert page.errors == [] and page.console_errors == [], (page.errors, page.console_errors, page.bad_responses)
 
 
@@ -123,8 +123,12 @@ def test_each_extension_combination_opens_without_console_errors(browser_site, r
         page.wait_for_selector("#spanel-replay:not([hidden])")
     else:
         assert page.locator(".tab[data-view=replay]").count() == 0 and page.locator("#stab-replay").count() == 0
-    page.goto(browser_site["url"] + "/#settings/general")
-    page.wait_for_selector("#spanel-general:not([hidden])")
-    assert page.is_visible("#extensions-group")  # 들어 있는 세 확장이 늘 나온다
-    assert page.locator("#extensions-list input").count() == 5  # 유튜브 영상, 씨미 다시보기·클립 확장이 더해졌다
+    page.goto(browser_site["url"] + "/#settings/general/ext")
+    page.wait_for_selector("#gspanel-common:not([hidden])")
+    assert page.evaluate("location.hash") == "#settings/general/common"
+    assert page.locator("#gspanel-common .extensions-list input").count() == 1  # downloads
+    page.click("#gstab-chzzk")
+    page.wait_for_selector("#gspanel-chzzk:not([hidden])")
+    assert page.locator("#gspanel-chzzk .extensions-list input").count() == 2  # replay, clips
+    assert page.locator("#gstab-youtube").count() == 0 and page.locator("#gstab-cime").count() == 0  # 꺼진 플랫폼 탭은 보이지 않는다
     assert page.errors == [] and page.console_errors == [], (page.errors, page.console_errors, page.bad_responses)

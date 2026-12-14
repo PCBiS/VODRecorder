@@ -27,7 +27,10 @@ QUEUE_ENV = "REENCODE_WORKER_QUEUE"
 # while_recording: 녹화·마무리 중일 때 — pause(멈춤, 기본) · continue(계속, 작업기 CPU 가중치는 compose에서 낮게)
 DEFAULT_CONFIG = {"enabled": False, "codec": "hevc", "method": "software", "device": None, "speed": "balanced", "quality": 26,
                   "rate": None, "bitrate": caps_mod.DEFAULT_BITRATE, "keep_original": True, "while_recording": "pause",
-                  "custom_enabled": False, "custom_args": "", "container": "mp4", "name_template": "{name}" + MARK + "{codec}"}
+                  "custom_enabled": False, "custom_args": "", "container": "mp4", "name_template": "{name}" + MARK + "{codec}",
+                  "min_saving": 20}
+# min_saving: 결과가 원본보다 이만큼(%) 이상 작지 않으면 원본을 지우지 않고 로그에 경고한다(결과도 지우지 않는다). 0이면 보지 않는다
+MIN_SAVING_MAX = 90
 OLD_MODES = {"low": "continue", "ignore": "continue"}  # 옛 값(멈춤·계속 둘만 둔다)
 DONE = ("done", "failed", "canceled")
 ACTIVE = ("queued", "waiting", "running", "paused", "verifying")
@@ -89,8 +92,8 @@ def queue_from_env(root: Path, require_mount: bool = True) -> tuple[Path | None,
         return None, f"녹화 폴더에 {STAGING_NAME} 폴더가 없습니다"
     try:
         ensure_dirs(path)
-    except OSError as e:
-        return None, f"작업 폴더를 만들 수 없습니다: {e.strerror}"
+    except (OSError, ProtocolError) as e:  # ProtocolError(하위 폴더가 링크 등)에는 strerror가 없다
+        return None, f"작업 폴더를 만들 수 없습니다: {getattr(e, 'strerror', None) or str(e)}"
     return path, ""
 
 
@@ -144,6 +147,7 @@ class Client:
         self.recording: set[tuple] = set()
         self.finalizing: set = set()
         self.activity = None
+        self.channel_dirs = None
         self._store_busy = {"recording": 0, "finalizing": 0}
         self._activity_error = False
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -279,7 +283,10 @@ class Client:
         if self.queue is None:
             raise JobError("작업기 설정이 없습니다: " + self.problem)
         nonce = secrets.token_hex(16)
-        write_json(self.queue / "control" / "stop.json", {"nonce": nonce, "at": time.time()})
+        try:
+            write_json(self.queue / "control" / "stop.json", {"nonce": nonce, "at": time.time()})
+        except ProtocolError:
+            raise JobError("작업 폴더가 올바르지 않습니다", 409) from None
         self.stop_nonce = nonce
         self.log.info("후처리 작업기 정지를 요청했다")
         return self.worker_status()
@@ -318,9 +325,14 @@ class Client:
     async def capabilities(self, refresh: bool = False) -> dict:
         if refresh and self.queue is not None:
             self.rescan_nonce = secrets.token_hex(16)
-            write_json(self.queue / "control" / "rescan.json", {"nonce": self.rescan_nonce})
+            try:
+                write_json(self.queue / "control" / "rescan.json", {"nonce": self.rescan_nonce})
+            except (OSError, ProtocolError) as e:  # 다시 찾기 요청을 못 써도 지금 아는 능력 표는 돌려준다
+                self._once("rescan", "rescan.json 쓰기 실패: %s", e)
         caps = self.caps or {"rows": [], "devices": [], "cpu_count": 0, "ffmpeg": "", "checked_at": None}
-        return {**caps, "worker": self.worker_status()}
+        # 속도를 쓰는 방식인지는 녹화기가 정한다(작업기가 보낸 값을 믿지 않고, 옛 작업기는 이 값을 보내지 않는다)
+        rows = [{**r, "speed_ok": caps_mod.speed_supported(r["method"])} for r in caps["rows"]]
+        return {**caps, "rows": rows, "worker": self.worker_status()}
 
     # ---- 설정 ----
     def _check(self, body: dict) -> dict:
@@ -360,6 +372,13 @@ class Client:
         if container != "mp4" and container not in self.containers():
             raise JobError(f"작업기가 {container.upper()} 파일을 만들 수 있다고 알리지 않았습니다(작업기 이미지를 새로 받아야 합니다)")
         clean["container"] = container
+        try:
+            min_saving = int(body.get("min_saving", self.config.get("min_saving", DEFAULT_CONFIG["min_saving"])))
+        except (TypeError, ValueError):
+            raise JobError("최소 절감률이 숫자가 아닙니다") from None
+        if not 0 <= min_saving <= MIN_SAVING_MAX:
+            raise JobError(f"최소 절감률은 0~{MIN_SAVING_MAX}%입니다")
+        clean["min_saving"] = min_saving
         clean["name_template"] = check_template(body.get("name_template", self.config.get("name_template")))
         mode = OLD_MODES.get(str(body.get("while_recording")), str(body.get("while_recording", self.config["while_recording"])))
         if mode not in MODES:
@@ -389,9 +408,20 @@ class Client:
     # ---- 원본 ----
     def sources(self) -> list[dict]:
         out = []
+        frag_roots: list[Path] = []
+        if self.channel_dirs is not None:
+            try:
+                frag_roots = [Path(d) / "fragment" for d in self.channel_dirs()]
+            except Exception:  # noqa: BLE001
+                frag_roots = []
         for path in sorted(self.root.rglob("*")):
             rel = path.relative_to(self.root)
             if any(part.startswith(".") for part in rel.parts):  # staging 등 숨김 폴더
+                continue
+            # 합치기가 보관한 채널 폴더 아래 fragment/<묶음>/ 안 파일은 원본 목록에서 뺀다
+            if len(rel.parts) >= 3 and rel.parts[-3] == "fragment":
+                continue
+            if frag_roots and any(path.is_relative_to(fr) for fr in frag_roots):
                 continue
             name = path.name
             if path.is_symlink() or not path.is_file() or path.suffix.lower() not in SOURCE_EXT or ".raw." in name:
@@ -586,11 +616,15 @@ class Client:
         token = secrets.token_hex(16)
         job_id = self._next_id
         k = key(job_id, token)
-        write_json(self.queue / "requests" / f"{k}.json", {"id": job_id, "token": token, "source": rel, **request, "container": container,
-                                                           "created_at": time.time()})
+        try:
+            write_json(self.queue / "requests" / f"{k}.json", {"id": job_id, "token": token, "source": rel, **request,
+                                                               "container": container, "created_at": time.time()})
+        except ProtocolError:
+            raise JobError("작업 폴더가 올바르지 않습니다", 409) from None
         self._next_id += 1
         job = {"id": job_id, "token": token, "key": k, "source": rel, "output": out_rel, "side_output": out_rel,
                "final_output": None if keep else str(final.relative_to(self.root)), "container": container, **extra, "auto": auto, "keep_original": keep,
+               "min_saving": int(self.config.get("min_saving", DEFAULT_CONFIG["min_saving"])),
                "state": "queued", "detail": "작업기에 보냈습니다", "created_at": time.time(), "source_info": info, "source_bytes": src.stat().st_size,
                "progress": 0.0, "fps": None, "speed_x": None, "eta": None, "started_at": None, "ended_at": None, "output_bytes": None,
                "verify": None, "encode_seconds": None, "command": "", "while_recording": self.config["while_recording"]}
@@ -674,8 +708,9 @@ class Client:
         try:
             hold = self.user_paused
             write_json(self.queue / "control" / "busy.json", {"busy": self.busy() or hold, "mode": "pause" if hold else self.config["while_recording"],
-                                                              "user_hold": hold, "seq": self.busy_seq, "at": time.time()})
-        except OSError as e:
+                                                              "user_hold": hold, "seq": self.busy_seq, "at": time.time()},
+                       sync=False)  # 루프에서 1초마다 쓴다: fsync로 루프를 막지 않는다
+        except (OSError, ProtocolError) as e:  # 하위 폴더가 링크여도 busy 루프는 이어 간다
             self._once("busy", "busy.json 쓰기 실패: %s", e)
 
     # ---- 일꾼 ----
@@ -801,6 +836,21 @@ class Client:
         os.unlink(res)
         return True
 
+    def _short_saving(self, job: dict, out: Path) -> str:
+        """결과가 기준(min_saving %)만큼 줄지 않았으면 경고 로그를 남기고 상태 글에 붙일 문장을 돌려준다. 충분하면 빈 글."""
+        src_bytes, out_bytes = job.get("source_bytes") or 0, job.get("output_bytes") or 0
+        want = int(job.get("min_saving", DEFAULT_CONFIG["min_saving"]) or 0)
+        if not src_bytes or not out_bytes:
+            return ""
+        saving = round((1 - out_bytes / src_bytes) * 100, 1)
+        job["saving_pct"] = saving
+        if want <= 0 or saving >= want:
+            return ""
+        how = f"원본보다 {-saving:.1f}% 큽니다" if saving < 0 else f"{saving:.1f}%만 줄었습니다"
+        self.log.warning("후처리 결과가 기준만큼 줄지 않았다(작업 %s, %s → %s, 원본 %dB 결과 %dB, 절감 %.1f%%, 기준 %d%%). 원본·결과 모두 그대로 둔다",
+                         job.get("id"), job.get("source"), out.name, src_bytes, out_bytes, saving, want)
+        return f". 결과가 {how}(기준 {want}%). 로그에 경고를 남겼습니다"
+
     def _take_result(self, job: dict, st: dict, res: Path, out: Path, src: Path) -> tuple[str, str]:
         seen = regular_file(res)
         if seen is None:
@@ -820,11 +870,14 @@ class Client:
         if not self._move(res, out, seen):
             return "failed", f"결과를 옮기지 못했습니다(같은 이름의 파일이 있거나 결과가 바뀌었습니다: {out.name}). 원본은 그대로입니다"
         job["output_bytes"] = out.stat().st_size
+        short = self._short_saving(job, out)
         unchecked = [c for c, v in checks.items() if v is None]
         if unchecked:
-            return "done", f"검증 통과(하지 못한 검사: {', '.join(unchecked)}). 확인하지 못한 검사가 있어 원본은 그대로 두었습니다"
+            return "done", f"검증 통과(하지 못한 검사: {', '.join(unchecked)}). 확인하지 못한 검사가 있어 원본은 그대로 두었습니다" + short
         if job.get("keep_original", True):
-            return "done", "검증 통과. 원본은 그대로 두었습니다"
+            return "done", "검증 통과. 원본은 그대로 두었습니다" + short
+        if short:  # 원본을 지우는 설정이어도 기준만큼 줄지 않았으면 아무것도 지우지 않는다
+            return "done", f"검증 통과. 원본을 지우지 않았습니다(결과는 {out.name})" + short
         if regular_file(out) is None:  # 옮긴 뒤 작업기가 결과에 링크를 더 걸었으면 원본을 지우지 않는다
             return "done", "검증 통과. 결과 파일의 링크 수가 1이 아니어서 원본은 그대로 두었습니다"
         st_src = regular_file(src)

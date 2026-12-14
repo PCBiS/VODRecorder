@@ -4,6 +4,33 @@
 const QUALITIES = ["best", "1080p", "720p", "480p", "360p", "144p", "worst"];
 let channels = [];
 let editing = null; // 고치는 채널 { channel_id, platform }
+let editParts = []; // 수정 창의 확장 칸이 돌려준 것 [{ save }]
+
+// ---- 채널 화면의 확장 접점 ----
+// 확장은 registerChannelPart({ name, open(ch, slot), edit(ch, box) })로 칸을 채운다. 중심부는 칸의 내용을 모른다.
+//   open(ch, slot): 카드를 펼쳤을 때. slot = { board, foot(요소), cells(list|null), media: { show(node, caption), reset(),
+//     action(node|null) } }. 돌려주는 { update(ch), close() }는 갱신·닫을 때 부른다. 쓰지 않으면 null
+//   edit(ch, box): 채널 수정 창의 확장 칸. 돌려주는 { save() }는 채널을 저장한 뒤 부른다. 쓰지 않으면 null
+// 카드의 작은 표지는 채널 API의 ch.ext.<확장>.badge 글이다
+const CHANNEL_PARTS = [];
+
+function registerChannelPart(spec) {
+  CHANNEL_PARTS.push(spec);
+}
+
+// 요청 간격 지키기(여러 창이 함께 쓰는 쿨다운). left()는 남은 초, take()는 쓸 수 있으면 잡고 true
+function makeCooldown(seconds, clock = () => Date.now()) {
+  let until = 0;
+  return {
+    left() { return Math.max(0, Math.ceil((until - clock()) / 1000)); },
+    take() {
+      if (until > clock()) return false;
+      until = clock() + seconds * 1000;
+      return true;
+    },
+    hold(sec) { until = Math.max(until, clock() + Math.max(0, sec) * 1000); },
+  };
+}
 
 // 채널은 (플랫폼, 채널 ID)다. 기본 플랫폼 채널의 주소에는 플랫폼을 적지 않고 다른 플랫폼은 ?platform=을 붙인다
 function channelPath(ch, tail = "") {
@@ -118,6 +145,7 @@ function channelCard(ch, index) {
     el("span", { class: `overlay state ${health}`, text: stateText(ch) }),
     recording && ch.quality_label ? el("span", { class: "overlay quality", text: ch.quality_label }) : null,
     ch.adult ? el("span", { class: "overlay adult", text: "연령 제한" }) : null,
+    ...extBadges(ch),
   );
   const body = el("div", { class: "card-body" },
     el("div", { class: "card-name" }, el("strong", { text: ch.name }),
@@ -152,7 +180,22 @@ function channelCard(ch, index) {
     el("button", { class: "btn small", text: "수정", dataset: { action: "edit" }, onclick: () => openChannelDialog(ch) }),
   ));
   dataset.channel = ch.channel_id;
-  return el("article", { class: "card", dataset }, thumb, body);
+  const card = el("article", { class: "card expandable", dataset, tabindex: "0", "aria-label": `${ch.name} 펼쳐 보기` }, thumb, body);
+  // 카드를 누르면 펼친 창. 카드 안의 단추·스위치를 누를 때는 열지 않는다
+  card.addEventListener("click", (e) => { if (!e.target.closest("button, input, label, a, select")) openExpand(ch, card); });
+  card.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === card) openExpand(ch, card); });
+  if (expanded && expanded.key === cardKey(ch)) card.classList.add("picked");
+  return card;
+}
+
+function cardKey(ch) {
+  return `${ch.platform || defaultPlatform}/${ch.channel_id}`;
+}
+
+// 확장이 채널 API로 준 작은 표지(썸네일 왼쪽 아래)
+function extBadges(ch) {
+  return Object.values(ch.ext || {}).filter((x) => x && typeof x.badge === "string" && x.badge)
+    .slice(0, 1).map((x) => el("span", { class: "overlay ext-badge", text: x.badge }));
 }
 
 // 채널에 플랫폼이 둘 이상 섞여 있을 때만 플랫폼 거르기 단추를 보인다. 위쪽 탭은 늘리지 않는다
@@ -225,6 +268,252 @@ async function loadChannels() {
   if (!cards.length) cards.push(el("div", { class: "empty", text: "등록한 채널이 없습니다." }));
   list.replaceChildren(...cards);
   $("refreshed").textContent = "갱신 " + formatWhen(Date.now(), { date: false, seconds: true });
+  if (expanded) {
+    const now = channels.find((c) => cardKey(c) === expanded.key);
+    if (now) updateExpand(now); else closeExpand(true);
+  }
+}
+
+// ---- 카드 펼치기(D 대시보드 분할) ----
+const EXPAND_BASE = [1000, 600]; // 기준 크기. 화면 안에 들어가게 같은 비율로 줄인다
+const EXPAND_NARROW = 760; // 이보다 좁은 화면은 한 열(창 높이 = 화면 높이)
+const clampNum = (v, a, b) => Math.min(Math.max(v, a), Math.max(a, b));
+let expanded = null; // { key, ch, node, card, place, parts, lastFocus }
+
+// 펼치는 자리(순수 함수). card는 카드의 화면 좌표 { left, top, width, height }, view는 창이 들어갈 범위
+// { left, top, right, bottom }. 카드 중심이 범위 중심에서 떨어진 비율(ux, uy ∈ [-1, 1])로 고정점 비율 fx = (1+ux)/2,
+// fy = (1+uy)/2를 정하고, 창의 그 비율 점을 카드의 같은 비율 점에 맞춘다(11시 카드 → 5시 쪽, 12시 → 6시, 1시 → 7시,
+// 가운데 → 사방). 범위를 넘으면 안으로 민다
+function expandPlace(card, view, opts = {}) {
+  const base = opts.base || EXPAND_BASE;
+  const vw = view.right - view.left;
+  const vh = view.bottom - view.top;
+  const narrow = Boolean(opts.narrow);
+  let w;
+  let h;
+  if (narrow) {
+    w = vw;
+    h = vh;
+  } else {
+    const k = Math.min(1, vw / base[0], vh / base[1]);
+    w = base[0] * k;
+    h = base[1] * k;
+  }
+  const ux = clampNum((card.left + card.width / 2 - (view.left + view.right) / 2) / (vw / 2), -1, 1);
+  const uy = clampNum((card.top + card.height / 2 - (view.top + view.bottom) / 2) / (vh / 2), -1, 1);
+  const fx = (1 + ux) / 2;
+  const fy = (1 + uy) / 2;
+  const x = clampNum(card.left + card.width * fx - w * fx, view.left, view.right - w);
+  const y = clampNum(card.top + card.height * fy - h * fy, view.top, view.bottom - h);
+  return { x, y, w, h, fx, fy, narrow };
+}
+
+// 카드 자리만 보이게 자르는 clip-path(펼치기·닫기 애니메이션의 시작·끝)
+function expandInset(place, card) {
+  const dx = card.left - place.x;
+  const dy = card.top - place.y;
+  const px = (v) => `${Math.max(0, Math.round(v))}px`;
+  return `inset(${px(dy)} ${px(place.w - dx - card.width)} ${px(place.h - dy - card.height)} ${px(dx)} round 18px)`;
+}
+
+function expandView() {
+  const bar = document.querySelector(".topbar");
+  const top = (bar ? Math.max(0, bar.getBoundingClientRect().bottom) : 0) + 12;
+  return { left: 16, top, right: window.innerWidth - 16, bottom: window.innerHeight - 16 };
+}
+
+const reduceMotion = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// 녹화 쪽 값(데이터). 표시는 renderExpand가 한다
+function recordFacts(ch) {
+  const recording = ch.state === "recording";
+  const cells = [
+    { key: "quality", order: 15, label: "화질·코덱", value: recording ? (ch.quality_label || ch.quality || "-") : (ch.quality || "-") },
+    { key: "bytes", order: 30, label: "받은 양", value: recording && ch.bytes ? bytes(ch.bytes) : "-", brief: true },
+    { key: "started", order: 45, label: "시작", value: recording && ch.file_started_at ? formatWhen(ch.file_started_at) : "-" },
+    { key: "last", order: 50, label: "마지막 녹화",
+      value: ch.last_started_at ? `${formatWhen(ch.last_started_at, { time: false })} · ${hms(ch.last_seconds)}` : "기록 없음" },
+    { key: "auto", order: 60, label: "자동 녹화", value: ch.auto_record ? "켬" : "끔" },
+  ];
+  return {
+    name: ch.name, platform: platforms.length > 1 ? ch.platform_name : (ch.platform_name || ""), title: ch.live_title || (recording ? "제목 없음" : "방송 중이 아님"),
+    health: channelHealth(ch), recording, state: stateText(ch), quality: recording ? ch.quality_label : "",
+    thumb: ch.adult ? null : ch.thumb_url, icon: iconKind(ch), cells,
+  };
+}
+
+function expandCells(facts, extCells) {
+  // 확장 칸이 있으면 확장 값과 녹화의 짧은 값(받은 양)을, 없으면 녹화 값 전부를 보인다(같은 격자)
+  const cells = extCells && extCells.length ? [...extCells, ...facts.cells.filter((c) => c.brief)] : facts.cells;
+  return cells.slice().sort((a, b) => (a.order || 0) - (b.order || 0)).slice(0, 6);
+}
+
+function buildExpand() {
+  const node = el("section", { class: "expand", role: "dialog", "aria-modal": "true", tabindex: "-1" });
+  const refs = {
+    close: el("button", { class: "expand-x", type: "button", "aria-label": "닫기", text: "✕", onclick: () => closeExpand() }),
+    picture: el("div", { class: "expand-picture" }),
+    tl: el("div", { class: "expand-tl" }),
+    caption: el("span", { class: "expand-tag" }),
+    action: el("span", { class: "expand-action" }),
+    name: el("strong", { class: "expand-name ell" }), badge: el("span", { class: "badge" }), title: el("div", { class: "expand-title ell" }),
+    board: el("div", { class: "expand-board", hidden: true }),
+    kv: el("div", { class: "expand-kv" }),
+    buttons: el("div", { class: "expand-buttons" }),
+    foot: el("div", { class: "expand-foot", hidden: true }),
+  };
+  const media = el("div", { class: "expand-media" }, refs.picture, refs.tl,
+    el("div", { class: "expand-bl" }, refs.caption, el("span", { class: "grow" }), refs.action));
+  const head = el("div", { class: "expand-head" }, el("div", { class: "expand-name-row" }, refs.name, refs.badge), refs.title);
+  node.append(refs.close, media, el("div", { class: "expand-side" }, head, refs.board, refs.kv, refs.buttons), refs.foot);
+  node.addEventListener("keydown", trapFocus);
+  return { node, refs };
+}
+
+function renderExpand(state) {
+  const { refs, facts, ext } = state;
+  refs.name.textContent = facts.name;
+  refs.badge.textContent = facts.platform || "";
+  refs.badge.hidden = !facts.platform;
+  refs.title.textContent = facts.title;
+  refs.title.title = facts.title;
+  state.node.dataset.health = facts.health;
+  const tag = el("span", { class: `expand-tag state ${facts.health}` }, facts.recording ? el("span", { class: "rec-dot" }) : null, facts.state);
+  // replaceChildren은 null을 글자 "null"로 넣으므로 빠진 칸은 걸러 넘긴다
+  refs.tl.replaceChildren(...[tag, facts.quality ? el("span", { class: "expand-tag", text: facts.quality }) : null].filter(Boolean));
+  if (!ext.media) {
+    // 확장이 그림을 주지 않으면 방송 썸네일(1분 규칙은 카드와 같은 캐시를 쓴다) 또는 상태 그림
+    const img = facts.thumb ? thumbnail(`${state.key}#x`, { thumb_url: facts.thumb }) : null;
+    refs.picture.replaceChildren(img ? img : el("div", { class: "thumb-icon" }, icon(facts.icon)));
+    refs.caption.textContent = img ? "방송 썸네일(1분 간격)" : "썸네일 없음";
+  }
+  refs.kv.replaceChildren(...expandCells(facts, ext.cells).map((c) => el("div", { class: `expand-cell ${c.tone || ""}`, dataset: { key: c.key } },
+    el("div", { class: "lbl", text: c.label }), el("div", { class: "mid ell", text: c.value, title: c.value }))));
+  refs.board.hidden = !refs.board.childElementCount;
+  refs.foot.hidden = !refs.foot.childElementCount;
+  state.node.classList.toggle("no-foot", refs.foot.hidden);
+  fitExpand(state.node);
+}
+
+// 창 안에 스크롤이 생기지 않게: 넘치면 값 칸을 2개로(tight), 다음은 틈을 줄이고(squeeze), 그래도 넘치면
+// 오른쪽·아래 칸을 같은 비율로 줄인다(--fit)
+function expandRoom(node) {
+  let room = node.clientHeight / Math.max(1, node.scrollHeight);
+  for (const n of node.querySelectorAll(".expand-side, .expand-kv, .expand-foot")) {
+    if (n.clientHeight) room = Math.min(room, n.clientHeight / Math.max(1, n.scrollHeight));
+  }
+  return room;
+}
+
+function fitExpand(node) {
+  node.classList.remove("tight", "squeeze");
+  node.style.removeProperty("--fit");
+  for (const step of ["tight", "squeeze"]) {
+    if (expandRoom(node) >= 0.999) return;
+    node.classList.add(step);
+  }
+  const room = expandRoom(node);
+  if (room < 0.999) node.style.setProperty("--fit", Math.max(0.6, room - 0.01).toFixed(3));
+}
+
+function expandButtons(state) {
+  const ch = state.ch;
+  const recording = ch.state === "recording" || ch.state === "backoff";
+  const primary = recording
+    ? el("button", { class: "btn danger", type: "button", text: "중지",
+      onclick: () => act(() => api("POST", channelPath(ch, "/stop")), (r) => r.result).then(loadChannels) })
+    : el("button", { class: "btn primary", type: "button", text: "지금 녹화",
+      onclick: () => act(() => api("POST", channelPath(ch, "/start")), (r) => r.result).then(loadChannels) });
+  state.refs.buttons.replaceChildren(primary,
+    el("button", { class: "btn", type: "button", text: "수정", onclick: () => { closeExpand(true); openChannelDialog(ch); } }));
+}
+
+function openExpand(ch, card) {
+  if (viewOnly) return;
+  closeExpand(true);
+  const rect = card.getBoundingClientRect();
+  const place = expandPlace(rect, expandView(), { narrow: window.innerWidth < EXPAND_NARROW });
+  const { node, refs } = buildExpand();
+  node.classList.toggle("narrow", place.narrow);
+  Object.assign(node.style, { left: `${place.x}px`, top: `${place.y}px`, width: `${place.w}px`, height: `${place.h}px` });
+  node.setAttribute("aria-label", ch.name);
+  const backdrop = el("div", { class: "expand-backdrop", onclick: () => closeExpand() });
+  const state = { key: cardKey(ch), ch, node, refs, card, place, backdrop, parts: [], ext: { cells: null, media: false },
+    facts: recordFacts(ch), lastFocus: document.activeElement };
+  expanded = state;
+  // 확장 칸: 오른쪽 위 판·아래 칸·값 칸·그림
+  const slot = {
+    board: refs.board, foot: refs.foot,
+    cells(list) { state.ext.cells = Array.isArray(list) ? list : null; if (expanded === state) renderExpand(state); },
+    media: {
+      show(pic, caption) { state.ext.media = true; refs.picture.replaceChildren(pic); refs.caption.textContent = caption || ""; },
+      reset() { state.ext.media = false; if (expanded === state) renderExpand(state); },
+      caption(text) { refs.caption.textContent = text || ""; },
+      action(btn) { refs.action.replaceChildren(...(btn ? [btn] : [])); },
+    },
+    refit() { if (expanded === state) renderExpand(state); },
+  };
+  for (const part of CHANNEL_PARTS) {
+    if (!part.open) continue;
+    try {
+      const h = part.open(ch, slot);
+      if (h) state.parts.push(h);
+    } catch (e) { /* 확장 칸의 오류로 창을 막지 않는다 */ }
+  }
+  expandButtons(state);
+  document.body.append(backdrop, node);
+  document.documentElement.classList.add("expand-lock");
+  card.classList.add("picked");
+  renderExpand(state);
+  requestAnimationFrame(() => backdrop.classList.add("on"));
+  if (!reduceMotion() && node.animate) {
+    node.animate([{ clipPath: expandInset(place, rect), opacity: 0.85 }, { clipPath: "inset(0 0 0 0 round 24px)", opacity: 1 }],
+      { duration: 340, easing: "cubic-bezier(.2,.8,.2,1)" });
+  }
+  refs.close.focus({ preventScroll: true });
+}
+
+function updateExpand(ch) {
+  const state = expanded;
+  state.ch = ch;
+  state.facts = recordFacts(ch);
+  const card = document.querySelector(`#channel-list .card[data-channel="${ch.channel_id}"]`);
+  if (card) state.card = card;
+  expandButtons(state);
+  for (const h of state.parts) { try { if (h.update) h.update(ch); } catch (e) { /* 무시 */ } }
+  renderExpand(state);
+}
+
+function closeExpand(instant) {
+  const state = expanded;
+  if (!state) return;
+  expanded = null;
+  for (const h of state.parts) { try { if (h.close) h.close(); } catch (e) { /* 무시 */ } }
+  document.documentElement.classList.remove("expand-lock");
+  state.backdrop.remove();
+  const done = () => {
+    state.node.remove();
+    if (state.card) state.card.classList.remove("picked");
+    if (!instant && state.lastFocus && state.lastFocus.focus) state.lastFocus.focus({ preventScroll: true });
+  };
+  if (instant || reduceMotion() || !state.node.animate || !state.card || !state.card.isConnected) { done(); return; }
+  const anim = state.node.animate([{ clipPath: "inset(0 0 0 0 round 24px)", opacity: 1 },
+    { clipPath: expandInset(state.place, state.card.getBoundingClientRect()), opacity: 0.6 }],
+  { duration: 240, easing: "cubic-bezier(.4,0,.2,1)" });
+  anim.onfinish = done;
+}
+
+// 포커스를 창 안에 가둔다. Esc는 닫는다
+function trapFocus(e) {
+  if (e.key === "Escape") { e.preventDefault(); closeExpand(); return; }
+  if (e.key !== "Tab" || !expanded) return;
+  const items = [...expanded.node.querySelectorAll("button, [href], input, select, [tabindex]:not([tabindex='-1'])")]
+    .filter((n) => !n.disabled && !n.closest("[hidden]"));
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 }
 
 // 채널 주소나 ID에서 채널 ID를 뽑는다. 서버는 지금처럼 ID만 받는다(채널 ID 자리에 URL을 받지 않는다).
@@ -257,9 +546,15 @@ function parseChannelId(text, rule = channelRule()) {
   return id && idRe.test(id) ? norm(id) : null;
 }
 
+function defaultAddPlatform() {
+  const usable = usablePlatforms();
+  const def = usable.find((p) => p.id === defaultPlatform);
+  return (def || usable[0] || {}).id || "";
+}
+
 function formPlatform() {
   const form = $("channel-form");
-  return editing ? editing.platform : (form.platform.value || defaultPlatform);
+  return editing ? editing.platform : (form.platform.value || defaultAddPlatform());
 }
 
 // 조회가 필요한 이름(`@이름`). 플랫폼 규칙의 lookup_pattern으로 보고, 그 플랫폼 주소의 첫 경로(`/@이름`)도 받는다
@@ -329,9 +624,10 @@ function showChannelIdNote() {
 
 function fillPlatformField() {
   const form = $("channel-form");
-  form.platform.replaceChildren(...usablePlatforms().map((p) => el("option", { value: p.id, text: p.name })));
-  form.platform.value = defaultPlatform || "";
-  $("channel-platform-field").hidden = usablePlatforms().length < 2; // 플랫폼이 하나면 지금과 같게 보인다
+  const usable = usablePlatforms();
+  form.platform.replaceChildren(...usable.map((p) => el("option", { value: p.id, text: p.name })));
+  form.platform.value = defaultAddPlatform();
+  $("channel-platform-field").hidden = usable.length < 2; // 플랫폼이 하나면 지금과 같게 보인다
   setChannelHint();
 }
 
@@ -354,12 +650,28 @@ function showFolderHint() {
 
 function openChannelDialog(ch) {
   const form = $("channel-form");
+  const usable = usablePlatforms();
   editing = ch ? { channel_id: ch.channel_id, platform: ch.platform } : null;
   $("channel-dialog-title").textContent = ch ? "채널 수정" : "채널 추가";
   $("channel-error").hidden = true;
   form.reset();
-  form.platform.value = ch ? ch.platform : defaultPlatform || "";
+  if (ch) {
+    const list = usable.some((p) => p.id === ch.platform) ? usable : [...usable, platformOf(ch.platform)].filter(Boolean);
+    form.platform.replaceChildren(...list.map((p) => el("option", { value: p.id, text: p.name })));
+    form.platform.value = ch.platform;
+    $("channel-platform-field").hidden = list.length < 2;
+  } else {
+    fillPlatformField();
+  }
   form.platform.disabled = Boolean(ch); // 플랫폼도 채널 ID처럼 바꿀 수 없다
+  const submitBtn = form.querySelector("button[type=submit]");
+  if (!ch && usable.length === 0) {
+    $("channel-error").textContent = "켜진 플랫폼이 없습니다. 설정 › 일반 › 플랫폼에서 사용할 플랫폼을 먼저 켜 주십시오";
+    $("channel-error").hidden = false;
+    if (submitBtn) submitBtn.disabled = true;
+  } else if (submitBtn) {
+    submitBtn.disabled = false;
+  }
   setChannelHint();
   form.channel_id.value = ch ? ch.channel_id : "";
   form.channel_id.disabled = Boolean(ch); // 채널 ID는 수정할 수 없다
@@ -374,6 +686,20 @@ function openChannelDialog(ch) {
   $("channel-delete").hidden = !ch; // 삭제는 수정 창 안에 둔다(카드에는 주 버튼과 수정만)
   // 녹화 중에 바꾼 설정은 지금 파일에 적용되지 않는다(수신기는 시작할 때 받은 설정으로 끝까지 받는다)
   $("channel-recording-note").hidden = !(ch && ch.state === "recording");
+  // 수정 창의 확장 칸(있는 채널을 고칠 때만)
+  const box = $("channel-ext-edit");
+  box.replaceChildren();
+  editParts = [];
+  if (ch) {
+    for (const part of CHANNEL_PARTS) {
+      if (!part.edit) continue;
+      try {
+        const h = part.edit(ch, box);
+        if (h) editParts.push(h);
+      } catch (e) { /* 확장 칸의 오류로 수정 창을 막지 않는다 */ }
+    }
+  }
+  box.hidden = !box.childElementCount;
   $("channel-dialog").showModal();
 }
 
@@ -391,6 +717,7 @@ async function submitChannel(event) {
       const changes = {};
       for (const [key, value] of Object.entries(fields)) if (before[key] !== value) changes[key] = value;
       if (Object.keys(changes).length) await api("PATCH", channelPath(editing), changes);
+      for (const h of editParts) if (h.save) await h.save(); // 채널을 저장한 뒤 확장 칸
     } else {
       const platform = formPlatform();
       const parsed = readChannelText(form.channel_id.value, platform);
@@ -430,9 +757,13 @@ async function submitChannel(event) {
 
 async function removeChannel(ch) {
   const note = ch.state === "recording" ? "\n진행 중인 녹화는 중지하고 마무리합니다." : "";
-  if (!confirm(`'${ch.name}' 채널을 지울까요? 녹화한 파일은 남습니다.${note}`)) return;
-  const ok = await act(() => api("DELETE", channelPath(ch)), "채널을 지웠습니다");
-  if (ok) $("channel-dialog").close();
+  const actions = $("channel-delete").closest(".form-actions") || $("channel-form");
+  const ok = await inlineConfirm(actions, `'${ch.name}' 채널을 지울까요? 녹화한 파일은 남습니다.${note}`, "삭제", {
+    danger: true, trigger: $("channel-delete"),
+  });
+  if (!ok) return;
+  const okDel = await act(() => api("DELETE", channelPath(ch)), "채널을 지웠습니다");
+  if (okDel) $("channel-dialog").close();
   loadChannels();
 }
 
@@ -440,6 +771,7 @@ function bindChannels() {
   for (const q of QUALITIES) $("channel-form").quality.append(el("option", { text: q }));
   fillPlatformField();
   $("channel-cancel").addEventListener("click", () => $("channel-dialog").close());
+  $("channel-dialog").addEventListener("close", cancelInlineConfirm);
   $("channel-delete").addEventListener("click", () => {
     const ch = editing && channels.find((c) => sameChannel(c, editing));
     if (ch) removeChannel(ch);
@@ -450,6 +782,11 @@ function bindChannels() {
   $("channel-form").platform.addEventListener("change", () => { setChannelHint(); showChannelIdNote(); });
 }
 
-registerView("channels", { load: loadChannels, tick: loadChannels, bind: bindChannels, ownsDisk: true });
+registerView("channels", {
+  load: loadChannels, tick: loadChannels, bind: bindChannels, ownsDisk: true,
+  leave() { closeExpand(true); return true; },
+});
+window.addEventListener("resize", () => closeExpand(true)); // 창 크기가 바뀌면 닫는다
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && expanded) closeExpand(); });
 // 다른 화면에서도 여유 공간을 갱신한다
 registerBackground((spec) => { if (!spec || !spec.ownsDisk) fetchChannels().catch(() => null); }, { viewOnly: true });

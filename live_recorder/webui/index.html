@@ -13,7 +13,7 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="brand-dot"></span>{{PROGRAM_NAME}}</div>
+  <div class="brand"><span class="brand-dot"></span><span class="brand-name">{{PROGRAM_NAME}}</span></div>
   <nav class="tabs" role="tablist">
     <button class="tab" data-view="channels" role="tab">채널</button>
     <button class="tab" data-view="history" role="tab">기록</button>
@@ -84,7 +84,12 @@
       <div id="timeline"></div>
       <p id="tl-detail" class="tl-detail" hidden></p>
     </div>
-    <h2>녹화 목록</h2>
+    <div class="section-head">
+      <h2>녹화 목록</h2>
+      <div class="row">
+        <button id="history-clean-missing" class="btn small danger" type="button" hidden>파일 없는 기록 지우기</button>
+      </div>
+    </div>
     <div id="session-list" class="session-list"></div>
   </section>
 
@@ -109,34 +114,55 @@
       <thead><tr id="fm-headrow"><th class="check-col"><input type="checkbox" id="fm-all" aria-label="모두 선택"></th><th>이름</th><th>크기</th><th class="fm-wide">수정</th><th class="fm-more-col" aria-label="메뉴"></th></tr></thead>
       <tbody id="fm-body"></tbody>
     </table></div>
+    <section id="merge-fragments-panel" class="panel frag-panel" hidden>
+      <div class="section-head">
+        <h2>정리할 수 있는 조각</h2>
+        <span id="frag-total" class="muted"></span>
+        <div class="row">
+          <label class="inline">범위<select id="frag-scope">
+            <option value="merged">합친 기록이 있는 조각만</option>
+            <option value="all">fragment 폴더 전부</option>
+          </select></label>
+          <button id="frag-refresh" class="btn small" type="button">새로고침</button>
+          <button id="frag-delete-sel" class="btn small danger" type="button" disabled>선택 삭제</button>
+          <button id="frag-delete-all" class="btn small danger" type="button" disabled>전체 삭제</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="table frag-table">
+        <thead><tr><th class="check-col"><input type="checkbox" id="frag-all" aria-label="조각 모두 선택"></th><th>방송</th><th>조각 수</th><th>크기</th><th class="fm-wide">합친 날짜</th><th>합본 상태</th></tr></thead>
+        <tbody id="frag-body"></tbody>
+      </table></div>
+    </section>
   </section>
 
   <section id="view-cookies" class="view" data-boot-hide hidden>
     <!-- 제목·안내·자격 이름은 플랫폼 정보(/api/platforms)로 채운다. 플랫폼이 둘 이상일 때만 고르는 칸이 보인다 -->
     <div class="section-head"><h1 id="cookie-title">쿠키</h1></div>
-    <div class="panel">
-      <label id="cookie-platform-field" hidden>플랫폼<select id="cookie-platform"></select></label>
-      <p id="cookie-help" class="muted"></p>
-      <div id="cookie-badges"></div>
-      <p id="cookie-last" class="muted"></p>
-      <form id="cookie-form" autocomplete="off">
-        <div id="cookie-fields"></div>
-        <div class="row form-actions">
-          <button class="btn primary" type="submit">저장</button>
-          <button class="btn" type="button" id="cookie-check">쿠키 확인</button>
-          <button class="btn danger" type="button" id="cookie-clear">지우기</button>
-          <span id="cookie-result" class="muted"></span>
-        </div>
+    <div class="cookies-grid">
+      <div class="panel">
+        <label id="cookie-platform-field" hidden>플랫폼<select id="cookie-platform"></select></label>
+        <p id="cookie-help" class="muted"></p>
+        <div id="cookie-badges"></div>
+        <p id="cookie-last" class="muted"></p>
+        <form id="cookie-form" autocomplete="off">
+          <div id="cookie-fields"></div>
+          <div class="row form-actions">
+            <button class="btn primary" type="submit">저장</button>
+            <button class="btn" type="button" id="cookie-check">쿠키 확인</button>
+            <button class="btn danger" type="button" id="cookie-clear">지우기</button>
+            <span id="cookie-result" class="muted"></span>
+          </div>
+        </form>
+      </div>
+      <!-- 쿠키 파일 올리기(값을 직접 넣는 방법과 나란히). 서버가 그 플랫폼에 필요한 쿠키만 골라 저장한다 -->
+      <form id="cookie-upload-form" class="panel" autocomplete="off">
+        <h2>쿠키 파일 올리기</h2>
+        <p class="muted">브라우저 확장(예: Get cookies.txt LOCALLY)으로 내보낸 Netscape cookies.txt나 JSON 파일을 고르거나 내용을 붙여 넣으십시오.</p>
+        <label>파일<input type="file" id="cookie-upload-file" accept=".txt,.json,text/plain,application/json"></label>
+        <label>또는 내용 붙여 넣기<textarea id="cookie-upload-text" rows="4" spellcheck="false" placeholder="파일 내용(256KB 이하)"></textarea></label>
+        <div class="row form-actions"><button class="btn primary" type="submit">쿠키 파일 올리기</button><span id="cookie-upload-result" class="muted"></span></div>
       </form>
     </div>
-    <!-- 쿠키 파일 올리기(값을 직접 넣는 방법과 나란히). 서버가 그 플랫폼에 필요한 쿠키만 골라 저장한다 -->
-    <form id="cookie-upload-form" class="panel" autocomplete="off">
-      <h2>쿠키 파일 올리기</h2>
-      <p class="muted">브라우저 확장(예: Get cookies.txt LOCALLY)으로 내보낸 Netscape cookies.txt나 JSON 파일을 고르거나 내용을 붙여 넣으십시오. 해당 사이트의 쿠키만 내보내는 것을 권합니다. 모든 사이트의 쿠키가 든 파일을 올려도 필요한 쿠키만 쓰고 나머지는 버립니다. 올린 파일 자체는 저장하지 않습니다. <span id="cookie-upload-extra"></span></p>
-      <label>파일<input type="file" id="cookie-upload-file" accept=".txt,.json,text/plain,application/json"></label>
-      <label>또는 내용 붙여 넣기<textarea id="cookie-upload-text" rows="4" spellcheck="false" placeholder="파일 내용(256KB 이하)"></textarea></label>
-      <div class="row form-actions"><button class="btn primary" type="submit">쿠키 파일 올리기</button><span id="cookie-upload-result" class="muted"></span></div>
-    </form>
   </section>
 
   <section id="view-logs" class="view" data-boot-hide hidden>
@@ -155,7 +181,7 @@
         <label class="check"><input id="logs-follow" type="checkbox" checked>새 줄 자동으로 보기</label>
         <label class="check"><input id="logs-wrap" type="checkbox" checked>긴 줄 바꿈</label>
       </div>
-      <p class="muted logs-help">로그 파일처럼 아래가 새 줄입니다. 쿠키·토큰 같은 비밀 값은 가려서 보이고, 접속 주소·채널·파일 이름은 그대로 보입니다. zip으로 묶어 받으려면 <a href="#settings/general">설정 &gt; 일반의 로그 내려받기</a>를 쓰십시오.</p>
+      <p class="muted logs-help">로그 파일처럼 아래가 새 줄입니다. 쿠키·토큰 같은 비밀 값은 가려서 보이고, 접속 주소·채널·파일 이름은 그대로 보입니다.<br>zip으로 묶어 받으려면 <a href="#settings/about/export">설정 › 정보 › 로그 내려받기</a>를 쓰십시오.</p>
     </form>
     <div class="logs-viewer">
       <div class="row logs-more">
@@ -179,7 +205,13 @@
       <button class="subtab" id="stab-about" type="button" role="tab" data-stab="about" aria-controls="spanel-about" aria-selected="false" tabindex="-1">정보</button>
     </div>
     <div id="spanel-record" class="subpanel" role="tabpanel" aria-labelledby="stab-record" tabindex="0" hidden>
+    <div id="record-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="녹화 설정 분류">
+      <button class="subtab" id="rstab-main" type="button" role="tab" data-rstab="main" aria-controls="rspanel-main" aria-selected="true" tabindex="0">녹화·마무리</button>
+      <button class="subtab" id="rstab-merge" type="button" role="tab" data-rstab="merge" aria-controls="rspanel-merge" aria-selected="false" tabindex="-1">합치기</button>
+      <button class="subtab" id="rstab-name" type="button" role="tab" data-rstab="name" aria-controls="rspanel-name" aria-selected="false" tabindex="-1">파일 이름</button>
+    </div>
     <form id="settings-form" class="panel" data-part="record" autocomplete="off">
+      <div id="rspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="rstab-main" tabindex="0">
       <h2>녹화</h2>
       <div class="grid">
         <label>녹화 최소 여유 공간(GiB)<input name="min_free_gib" type="number" min="0" step="0.5"></label>
@@ -197,19 +229,27 @@
         <label class="check"><input name="remux_enabled" type="checkbox">녹화가 끝나면 파일 형식 정리(재인코딩 없음)</label>
         <label class="check"><input name="delete_original" type="checkbox">정리한 파일을 검증한 뒤 원본 삭제</label>
       </div>
+      </div>
+      <div id="rspanel-merge" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="rstab-merge" tabindex="0" hidden>
+      <h2>나뉜 녹화 합치기</h2>
+      <div class="grid">
+        <label class="check"><input name="merge_auto" type="checkbox">방송이 끝나면 나뉜 파일 자동 합치기</label>
+        <label class="check"><input name="merge_fragment_auto_delete" type="checkbox">합친 뒤 남은 조각 자동 삭제</label>
+        <label>조각 보관 기간(일, 0이면 무제한 보관. 10년이 넘으면 저장할 때 한 번 묻습니다)<input name="merge_fragment_delete_days" type="number" min="0" max="36500"></label>
+        <label>녹화 중 합치기<select name="merge_pause_mode">
+          <option value="global">모든 녹화가 끝날 때까지 멈춤(기본)</option>
+          <option value="channel">같은 채널 녹화 중에만 멈춤</option>
+          <option value="none">멈추지 않고 실행</option>
+        </select></label>
+        <p class="muted field-note span2">멈추지 않고 실행을 고르면 합치기 디스크 입출력이 녹화 쓰기와 겹칩니다.</p>
+      </div>
+      </div>
+      <div id="rspanel-name" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="rstab-name" tabindex="0" hidden>
       <h2>파일 이름</h2>
       <div class="grid">
         <label class="span2">파일명 패턴<input name="filename_pattern" spellcheck="false"></label>
       </div>
       <p id="filename-pattern-problem" class="form-error field-note" role="status" hidden></p>
-      <details id="token-help" class="token-help" open>
-        <summary>쓸 수 있는 토큰</summary>
-        <p class="muted">토큰을 누르면 패턴 칸의 커서 자리에 들어갑니다. 예시 값은 지금 고른 모양으로 서버가 만듭니다.</p>
-        <div class="token-table" role="table" aria-label="파일 이름 토큰">
-          <div class="token-row token-head" role="row"><span role="columnheader">토큰</span><span role="columnheader">뜻</span><span role="columnheader">예시 값</span></div>
-          <div id="token-rows" role="rowgroup"></div>
-        </div>
-      </details>
       <div class="grid">
         <label><span>날짜 모양(<code>{date}</code>)</span><select name="filename_date_format">
           <option value="YYYY-MM-DD">YYYY-MM-DD</option><option value="YYYY.MM.DD">YYYY.MM.DD</option><option value="YYYY_MM_DD">YYYY_MM_DD</option>
@@ -222,19 +262,24 @@
           <option value="HH-MM">HH-MM</option>
         </select></label>
       </div>
-      <p class="muted filename-help">시각은 24시간제, 한국 시각입니다. 바꾼 모양은 다음에 만드는 파일부터 쓰고, 이미 있는 파일과 녹화 중인 파일의 이름은 그대로입니다. 초가 없는 모양에서 이름이 겹치면 뒤에 번호가 붙습니다.</p>
+      <p class="muted filename-help">시각은 24시간제, 한국 시각입니다. 바꾼 모양은 다음에 만드는 파일부터 쓰고, 이미 있는 파일과 녹화 중인 파일의 이름은 그대로입니다.<br>초가 없는 모양에서 이름이 겹치면 뒤에 번호가 붙습니다.</p>
       <p class="filename-example">예시: <code id="filename-example"></code></p>
+      <details id="token-help" class="token-help" open>
+        <summary>쓸 수 있는 토큰</summary>
+        <p class="muted">토큰을 누르면 패턴 칸의 커서 자리에 들어갑니다. 예시 값은 지금 고른 모양으로 서버가 만듭니다.</p>
+        <div class="token-table-wrap">
+          <div class="token-table" role="table" aria-label="파일 이름 토큰">
+            <div class="token-row token-head" role="row"><span role="columnheader">토큰</span><span role="columnheader">뜻</span><span role="columnheader">예시 값</span></div>
+            <div id="token-rows" role="rowgroup"></div>
+          </div>
+        </div>
+      </details>
+      </div>
       <div class="row form-actions">
         <button class="btn primary" type="submit">이 탭 저장</button>
         <span id="settings-result" class="muted" data-result></span>
       </div>
     </form>
-    <!-- 플랫폼마다 스캔 주기와 채널 사이 간격(꺼진 플랫폼은 감춘다). 줄마다 따로 저장하고 다음 바퀴부터 적용한다 -->
-    <section id="gate-group" class="panel" hidden>
-      <h2>플랫폼별 확인 간격</h2>
-      <p class="muted">스캔 주기마다 그 플랫폼의 채널들을 한 바퀴 확인합니다. 한 바퀴 안에서는 채널 사이 간격만큼 쉬며 하나씩 확인합니다. 채널 수 × 채널 사이 간격이 스캔 주기보다 길면 앞 바퀴가 끝난 뒤 다음 바퀴를 시작합니다.</p>
-      <div id="gate-rows"></div>
-    </section>
     </div>
     <!-- lr-slot:settings-panels -->
     <div id="spanel-notify" class="subpanel" role="tabpanel" aria-labelledby="stab-notify" tabindex="0" hidden>
@@ -266,6 +311,12 @@
     </form>
     </div>
     <div id="spanel-account" class="subpanel" role="tabpanel" aria-labelledby="stab-account" tabindex="0" hidden>
+    <div id="account-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="계정·보안 설정 분류">
+      <button class="subtab" id="astab-main" type="button" role="tab" data-astab="main" aria-controls="akpanel-main" aria-selected="true" tabindex="0">로그인</button>
+      <button class="subtab" id="astab-password" type="button" role="tab" data-astab="password" aria-controls="akpanel-password" aria-selected="false" tabindex="-1">비밀번호</button>
+      <button class="subtab" id="astab-keys" type="button" role="tab" data-astab="keys" aria-controls="akpanel-keys" aria-selected="false" tabindex="-1" hidden>접근 키</button>
+    </div>
+    <div id="akpanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="astab-main" tabindex="0">
     <form id="settings-account-form" class="panel" data-part="account" autocomplete="off">
       <h2>로그인</h2>
       <div class="grid">
@@ -279,6 +330,8 @@
         <span id="settings-account-result" class="muted" data-result></span>
       </div>
     </form>
+    </div>
+    <div id="akpanel-password" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="astab-password" tabindex="0" hidden>
     <form id="password-form" class="panel" autocomplete="off">
       <h2>비밀번호 변경</h2>
       <p class="muted"><span data-pw-rule></span> 바꾸면 열려 있는 모든 세션이 끊기고 다시 로그인합니다.</p>
@@ -291,9 +344,11 @@
       <label class="check"><input name="revoke_keys" type="checkbox" checked>접근 키도 모두 폐기(기본으로 켜져 있습니다. 폐기하면 키를 쓰는 프로그램은 새 키를 발급해 바꿔 넣어야 합니다. 키를 그대로 두려면 끄십시오)</label>
       <div class="row form-actions"><button class="btn primary" type="submit">비밀번호 변경</button><span id="password-result" class="muted"></span></div>
     </form>
+    </div>
+    <div id="akpanel-keys" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="astab-keys" tabindex="0" hidden>
     <section id="apikeys-group" class="panel" hidden>
       <h2>접근 키</h2>
-      <p class="muted">프로그램이나 AI 도구가 화면 없이 API로 상태를 보거나 녹화·다운로드를 운영할 때 씁니다. 설정 변경·쿠키·파일 삭제 같은 일은 키로 할 수 없습니다.
+      <p class="muted">프로그램이나 AI 도구가 화면 없이 API로 상태를 보거나 녹화·다운로드를 운영할 때 씁니다. 설정 변경·쿠키·파일 삭제 같은 일은 키로 할 수 없습니다.<br>
         <a href="/api/guide" target="_blank" rel="noopener">API 안내</a> · <a href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI 문서</a></p>
       <form id="apikeys-form" class="grid" autocomplete="off">
         <label>이름<input name="name" maxlength="40" required></label>
@@ -305,10 +360,17 @@
         <p><strong>새 키</strong>: 이 값은 지금만 보입니다. 다시 볼 수 없으니 안전한 곳에 적어 두십시오.</p>
         <div class="row"><code id="apikeys-value"></code><button class="btn" type="button" id="apikeys-copy">복사</button></div>
       </div>
-      <div class="table-wrap"><table class="table" id="apikeys-table"><thead><tr><th>이름</th><th>권한</th><th>앞 8자</th><th>만든 시각</th><th>만료</th><th>마지막 사용</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="table-wrap apikeys-table-wrap"><table class="table" id="apikeys-table"><thead><tr><th>이름</th><th>권한</th><th>앞 8자</th><th>만든 시각</th><th>만료</th><th>마지막 사용</th><th></th></tr></thead><tbody></tbody></table></div>
     </section>
     </div>
+    </div>
     <div id="spanel-general" class="subpanel" role="tabpanel" aria-labelledby="stab-general" tabindex="0" hidden>
+    <div id="general-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="일반 설정 분류">
+      <button class="subtab" id="gstab-main" type="button" role="tab" data-gstab="main" aria-controls="gspanel-main" aria-selected="true" tabindex="0">화면·파일</button>
+      <button class="subtab" id="gstab-platform" type="button" role="tab" data-gstab="platform" aria-controls="gspanel-platform" aria-selected="false" tabindex="-1">플랫폼</button>
+      <button class="subtab" id="gstab-common" type="button" role="tab" data-gstab="common" aria-controls="gspanel-common" aria-selected="false" tabindex="-1">공통</button>
+    </div>
+    <div id="gspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-main" tabindex="0">
     <form id="settings-general-form" class="panel" data-part="general" autocomplete="off">
       <h2>화면</h2>
       <div class="grid">
@@ -320,13 +382,15 @@
           <option value="HH:MM">HH:MM</option><option value="HH:MM:SS">HH:MM:SS</option><option value="오전/오후 H:MM">오전/오후 H:MM</option>
         </select></label>
       </div>
-      <p class="muted">화면에 보이는 날짜와 시각의 모양입니다. 파일 이름의 모양과는 따로입니다. 늘 한국 시각으로 보이고, 로그처럼 초가 필요한 곳에는 초를 더합니다. 예시: <span id="display-example"></span></p>
+      <p class="muted">화면에 보이는 날짜와 시각의 모양입니다. 파일 이름의 모양과는 따로입니다. 늘 한국 시각으로 보이고, 로그처럼 초가 필요한 곳에는 초를 더합니다.<br>예시: <span id="display-example"></span></p>
       <h2>파일 관리자</h2>
       <div class="grid">
         <label class="check"><input name="fm_enabled" type="checkbox">파일 관리자 사용</label>
         <label class="check"><input name="fm_readonly" type="checkbox">읽기 전용(탐색·내려받기만)</label>
         <label class="check"><input name="fm_trash" type="checkbox">삭제하면 휴지통(.trash)으로 옮김</label>
         <label class="check"><input name="fm_show_hidden" type="checkbox">숨김·임시(.part) 파일 보기</label>
+        <label>일괄 다운로드 최대 크기(GiB)<input name="fm_zip_max_gib" type="number" min="1" max="10000" step="1"></label>
+        <label class="check beside"><input name="dotdir_quarantine_enabled" type="checkbox">알 수 없는 점 폴더 격리(7일 후 삭제)</label>
         <label class="span2">추가 허용 루트(절대 경로, 한 줄에 하나. 채널<!-- lr-slot:fm-roots --> 폴더는 자동으로 들어갑니다)
           <textarea name="fm_roots" rows="2" spellcheck="false"></textarea></label>
       </div>
@@ -335,26 +399,28 @@
         <span id="settings-general-result" class="muted" data-result></span>
       </div>
     </form>
-    <!-- 켜야 쓰는 플랫폼(예: 외부 도구가 필요한 플랫폼)의 켜기·끄기. 그런 플랫폼이 없으면 보이지 않는다 -->
-    <div id="optin-group" hidden></div>
-    <!-- 플랫폼 모듈이 쓰는 외부 도구(판·출처·갱신). 도구가 없으면 보이지 않는다 -->
-    <div id="tools-group" hidden></div>
-    <!-- 확장 켜고 끄기. 등록된 확장이 없으면 보이지 않는다 -->
-    <section id="extensions-group" class="panel" hidden>
-      <h2>확장</h2>
-      <form id="extensions-form" autocomplete="off">
-        <div id="extensions-list" class="grid"></div>
-        <p id="extensions-note" class="muted"></p>
-        <div class="row form-actions"><button class="btn primary" type="submit">확장 설정 저장</button></div>
-      </form>
-    </section>
+    </div>
+    <div id="gspanel-platform" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-platform" tabindex="0" hidden>
+      <div id="platform-list-host"></div>
+    </div>
+    <div id="gspanel-common" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-common" tabindex="0" hidden>
+      <div id="common-card-host"></div>
+    </div>
+    <div id="general-platform-panels"></div>
     </div>
     <!-- 정보: 주요 요소의 판과 로그 내려받기. 저장할 설정은 없다 -->
     <div id="spanel-about" class="subpanel" role="tabpanel" aria-labelledby="stab-about" tabindex="0" hidden>
+    <div id="about-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="정보 분류">
+      <button class="subtab" id="abstab-main" type="button" role="tab" data-abstab="main" aria-controls="abspanel-main" aria-selected="true" tabindex="0">정보</button>
+      <button class="subtab" id="abstab-export" type="button" role="tab" data-abstab="export" aria-controls="abspanel-export" aria-selected="false" tabindex="-1">로그 내려받기</button>
+    </div>
+    <div id="abspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="abstab-main" tabindex="0">
     <section id="about-panel" class="panel">
       <h2>정보</h2>
       <div id="about-list" class="about-list"><p class="muted">불러오는 중…</p></div>
     </section>
+    </div>
+    <div id="abspanel-export" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="abstab-export" tabindex="0" hidden>
     <form id="export-form" class="panel" autocomplete="off">
       <h2>로그 내려받기</h2>
       <p class="muted">로그 파일, <!-- lr-slot:export-files -->진단 요약을 zip 하나로 묶어 내려받습니다. 서버에는 묶음을 남기지 않습니다.</p>
@@ -365,8 +431,9 @@
         <label class="check"><input id="export-strict" name="strict" type="checkbox">더 가리기(채널·제목·파일 이름을 익명화합니다)</label>
       </div>
       <div class="row form-actions"><button class="btn primary" id="export-button" type="submit">로그 내려받기</button><span id="export-result" class="muted"></span></div>
-      <p id="export-info" class="muted field-note export-info">채널 이름·방송 제목·파일 이름이 들어갑니다. 쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다. 무엇이 들어가는지는 프로그램 저장소의 <code>docs/LOG-EXPORT.md</code> 문서에 있습니다. 공개된 곳에 올리면 누구나 볼 수 있으니, 꺼려지면 "더 가리기"를 켜거나 올리기 전에 zip을 직접 열어 확인하십시오.</p>
+      <p id="export-info" class="muted field-note export-info">채널 이름·방송 제목·파일 이름이 들어갑니다. 쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다.<br>무엇이 들어가는지는 프로그램 저장소의 <code>docs/LOG-EXPORT.md</code> 문서에 있습니다.<br>공개된 곳에 올리면 누구나 볼 수 있으니, 꺼려지면 "더 가리기"를 켜거나 올리기 전에 zip을 직접 열어 확인하십시오.</p>
     </form>
+    </div>
     </div>
   </section>
 </main>
@@ -392,6 +459,7 @@
       <p class="muted field-note span2">고른 코덱이 방송에 없으면 있는 코덱으로 녹화합니다. 녹화 중에 코덱이 바뀌면 새 파일로 나눕니다.</p>
     </div>
     <label class="check"><input name="auto_record" type="checkbox" checked>자동 녹화</label>
+    <div id="channel-ext-edit" class="ext-edit" hidden></div>
     <p id="channel-error" class="form-error" role="alert" hidden></p>
     <div class="row end form-actions">
       <button class="btn danger push-left" type="button" id="channel-delete" hidden>채널 삭제</button>

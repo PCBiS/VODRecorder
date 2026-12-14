@@ -162,6 +162,10 @@ def site_login(tmp_path, server, tools):
 
 def run_format(cases):
     """app.js의 formatWhen을 Node에서 돌린다."""
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node가 없다")
     js = all_js()
     start = js.index("const DISPLAY_DATE_SHAPES")
     end = js.index("\n}\n", js.index("function formatWhen(")) + 3

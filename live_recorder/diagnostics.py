@@ -43,13 +43,13 @@ SESSION_KEYS = ("started_at", "ended_at", "end_reason", "exit_code", "media_seco
                 "clean_exit", "time_machine_active")
 
 
-def _platform_tools(enabled: list[str]) -> dict[str, str]:
+def _platform_tools(enabled: list[str], disabled: list[str] = ()) -> dict[str, str]:
     """플랫폼 모듈이 쓰는 외부 도구의 판 + 출처."""
     from .platforms import registry
 
     out: dict[str, str] = {}
     for platform in registry.all_platforms():
-        if not platform.tool_names or not _usable(platform, enabled):
+        if not platform.tool_names or not _usable(platform, enabled, disabled):
             continue
         try:
             out.update(platform.tool_versions())
@@ -58,7 +58,7 @@ def _platform_tools(enabled: list[str]) -> dict[str, str]:
     return out
 
 
-def _gates(store, enabled: list[str]) -> dict:
+def _gates(store, enabled: list[str], disabled: list[str] = ()) -> dict:
     """플랫폼별 스캔 주기·채널 사이 간격·감시 중인 채널 수·한 바퀴 시간·멈춤 상태(이 프로세스의 창구)."""
     from .core import gate as gate_mod
     from .platforms import registry
@@ -68,7 +68,7 @@ def _gates(store, enabled: list[str]) -> dict:
     channels = store.list_channels()
     out = {}
     for platform in registry.all_platforms():
-        if not _usable(platform, enabled):
+        if not _usable(platform, enabled, disabled):
             continue
         values = store.gate_settings(platform.id)
         n = sum(1 for ch in channels if ch.platform == platform.id and ch.auto_record)
@@ -79,19 +79,23 @@ def _gates(store, enabled: list[str]) -> dict:
     return out
 
 
-def _usable(platform, enabled: list[str]) -> bool:
-    """꺼진 "켜야 쓰는 플랫폼"의 도구는 읽지도 부르지도 않는다."""
-    return not platform.opt_in or (platform.id in enabled and not platform.enable_blocked())
+def _usable(platform, enabled: list[str], disabled: list[str] = ()) -> bool:
+    """꺼진 플랫폼의 도구는 읽지도 부르지도 않는다."""
+    if platform.opt_in:
+        return platform.id in enabled and not platform.enable_blocked()
+    if getattr(platform, "opt_out", False):
+        return platform.id not in disabled and not platform.enable_blocked()
+    return True
 
 
-def _platform_tool_status(cfg: AppConfig, enabled: list[str]) -> list[dict]:
+def _platform_tool_status(cfg: AppConfig, enabled: list[str], disabled: list[str] = ()) -> list[dict]:
     from .platforms import registry
 
     out: list[dict] = []
     for platform in registry.all_platforms():
         if not platform.tool_names:
             continue
-        if not _usable(platform, enabled):
+        if not _usable(platform, enabled, disabled):
             out.append({"platform": platform.id, "platform_enabled": False})
             continue
         try:
@@ -206,6 +210,7 @@ def build(cfg: AppConfig, symptom: str = "other", *, session_limit: int = 200) -
     code = read_setup_code(cfg.setup_code_path)
     store = st.Store(cfg.db_path, cfg.record_root) if cfg.db_path.exists() else None
     enabled = store.enabled_platforms() if store else []
+    disabled = store.disabled_platforms() if store else []
     try:
         summary = {
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -213,9 +218,9 @@ def build(cfg: AppConfig, symptom: str = "other", *, session_limit: int = 200) -
             "program": PROGRAM_NAME,
             "versions": {"live_recorder": __version__, "python": sys.version.split()[0], "platform": platform.platform(),
                          "ffmpeg": _tool_version(cfg.ffmpeg), "ffprobe": _tool_version(cfg.ffprobe),
-                         **_platform_tools(enabled)},
-            "tools": _platform_tool_status(cfg, enabled),
-            "gates": _gates(store, enabled),  # 요청 창구. 외부 도구의 판·출처·받아 둔 판·마지막 갱신
+                         **_platform_tools(enabled, disabled)},
+            "tools": _platform_tool_status(cfg, enabled, disabled),
+            "gates": _gates(store, enabled, disabled),  # 요청 창구. 외부 도구의 판·출처·받아 둔 판·마지막 갱신
             "disk": {"data": _disk(cfg.data_dir), "recordings": _disk(cfg.record_root), "logs": _disk(cfg.log_dir)},
         }
         parts = {"summary.json": summary, "log_summary.json": _log_summary(records)}

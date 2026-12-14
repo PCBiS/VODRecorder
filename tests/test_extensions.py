@@ -216,6 +216,10 @@ def test_disabled_fake_extension_leaves_no_trace(tmp_path, server, tools, fake_e
         assert "ext" not in site.client.get("/api/channels").json()["channels"][0]
         z = export_zip(site)
         assert not [n for n in z.namelist() if n.startswith("ext/") or n == "diagnostics/extensions.json"]
+        # 꺼진 확장은 알림 경로가 없고 텔레그램으로 아무것도 가지 않는다
+        site.h.enable_telegram()
+        assert site.call("POST", "/api/fakeext/notify", json={"title": "가짜"}).status_code == 404
+        assert server.tg_paths == []
         # 켜도 다음 서버 시작부터다
         assert site.call("PUT", "/api/extensions", json={"enabled": ["fakechild"]}).status_code == 400  # 필요한 확장이 꺼져 있다
         r = site.call("PUT", "/api/extensions", json={"enabled": ["fakeext"]}).json()
@@ -224,8 +228,61 @@ def test_disabled_fake_extension_leaves_no_trace(tmp_path, server, tools, fake_e
         assert site.call("PUT", "/api/extensions", json={"enabled": ["nope"]}).status_code == 400
 
 
+def test_fake_extension_notify(tmp_path, server, tools, fake_ext):
+    """확장 알림: 루프·다른 스레드에서 보내기, 알림 꺼짐, 억제, 글 다듬기, 토큰 숨김, 확장별 상한.
+    상한을 넘은 뒤에도 중심부 알림은 나간다. 멈춘 확장은 알림을 내지 못한다."""
+    from live_recorder import PROGRAM_NAME
+
+    token = "123456:TEST-TOKEN-sentinel"
+    with Site(tmp_path, server, tools, enabled=["fakeext"]) as site:
+        def send(**body):
+            r = site.call("POST", "/api/fakeext/notify", json=body)
+            assert r.status_code == 200, r.text
+            return r.json()["result"]
+
+        def texts():
+            return [m["text"] for m in server.tg_messages]
+
+        # (2) 알림 전체 스위치가 꺼져 있으면 off이고 아무것도 가지 않는다
+        assert send(title="가짜", body="본문") == "off"
+        assert send(title="가짜", body="본문", thread=True) == "off"
+        site.h.enable_telegram(token)
+        # (1) 루프와 다른 스레드 모두 대기열에 들어가고 가짜 서버가 받는다
+        assert send(title="가짜", body="본문") == "queued"
+        assert send(title="가짜", body="본문", thread=True) == "queued"
+        site.wait(lambda: len(server.tg_messages) >= 2, what="확장 알림 2건")
+        assert all(t.startswith(f"[{PROGRAM_NAME}] 가짜\n본문") for t in texts()), texts()
+        sent = 2
+        # (3) 같은 key는 억제 시간 안에 다시 보내지 않는다
+        assert send(title="가짜", body="억제", key="k1", dedupe=60) == "queued"
+        assert send(title="가짜", body="억제", key="k1", dedupe=60, thread=True) == "repeat"
+        sent += 1
+        assert send(title="가짜", body="틀린 억제", dedupe=-1) == "error"
+        # (4) 제어 문자를 빼고 3500자에서 자른다
+        assert send(title="제\x07목\x1b", body="첫줄\n" + "가" * 5000) == "queued"
+        sent += 1
+        site.wait(lambda: len(server.tg_messages) >= 4, what="확장 알림 4건")
+        long = texts()[-1]
+        assert long.startswith(f"[{PROGRAM_NAME}] 제목\n첫줄\n") and len(long) == 3500 and long.endswith("…")
+        # (6) 확장 하나는 10분에 20건까지. 넘으면 limited이고 중심부 알림은 그대로 나간다
+        results = [send(title="가짜", body=f"상한 {i}", key=f"r{i}") for i in range(20 - sent + 1)]
+        assert results[:-1] == ["queued"] * (20 - sent) and results[-1] == "limited", results
+        assert send(title="가짜", body="상한 뒤", thread=True) == "limited"
+        before = len(server.tg_messages)
+        engine = site.app.state.engine
+        assert engine.notifier.notify(site.h.store.get_settings(), "start_failed", CHANNEL, "중심부채널", "중심부 사유") is True
+        site.wait(lambda: any("녹화 시작 실패" in t for t in texts()), what="중심부 알림")
+        assert len(server.tg_messages) > before
+        assert sum(t.startswith(f"[{PROGRAM_NAME}] 가짜") for t in texts()) == 20 - 1  # 제목이 다른 (4) 한 건을 뺀 확장 알림
+        # (5) 토큰은 로그에 남지 않는다
+        log = site.h.log_text()
+        assert token not in log and "TEST-TOKEN" not in log and '"event": "notify_limited"' in log
+        ctx = fake_ext.ctx
+    assert ctx.notifier is None and ctx.notify("가짜", "멈춘 뒤") == "off"  # 멈춘 확장은 알림을 내지 못한다
+
+
 def test_extensions_group_lists_the_builtin_extensions(site_plain):
-    """설정 > 일반의 "확장" 묶음에 들어 있는 세 확장이 이름·설명·필요한 확장과 함께 나온다. 처음 설치는 모두 꺼짐."""
+    """설정 > 일반 > 플랫폼의 공통·플랫폼 카드에 들어 있는 확장이 이름·설명·필요한 확장과 함께 나온다. 처음 설치는 모두 꺼짐."""
     # 유튜브 영상(youtube_video)이 넷째로, 씨미 다시보기·클립(cime_media)이 다섯째로 더해졌다.
     # 후처리(reencode)가 여섯째다. 작업기 설정이 없는 이 시험에서는 목록에 나오지 않는다
     assert list(extensions.BUILTIN) == ["downloads", "replay", "clips", "youtube_video", "cime_media", "reencode"]
@@ -235,11 +292,17 @@ def test_extensions_group_lists_the_builtin_extensions(site_plain):
     assert [rows[n]["enabled"] for n in ("downloads", "replay", "clips", "youtube_video", "cime_media")] == [False] * 5
     assert rows["replay"]["requires"] == ["downloads"] and rows["clips"]["requires"] == ["downloads"]
     assert rows["youtube_video"]["requires"] == ["downloads"] and rows["cime_media"]["requires"] == ["downloads"]
+    assert rows["downloads"]["requires_platform_ids"] == []
+    assert rows["replay"]["requires_platform_ids"] == ["chzzk"] and rows["clips"]["requires_platform_ids"] == ["chzzk"]
+    assert rows["youtube_video"]["requires_platform_ids"] == ["youtube"] and rows["cime_media"]["requires_platform_ids"] == ["cime"]
     assert set(rows["downloads"]["required_by"]) == {"replay", "clips", "youtube_video", "cime_media"} and all(rows[n]["description"] for n in rows)
     html = site_plain.client.get("/").text
-    assert '<section id="extensions-group" class="panel" hidden>' in html
+    assert 'id="gstab-main"' in html and 'id="gstab-platform"' in html and 'id="gstab-common"' in html
+    assert 'id="general-platform-panels"' in html
+    assert 'id="gstab-ext"' not in html and 'id="gspanel-ext"' not in html and 'id="extensions-group"' not in html and 'id="platform-pills"' not in html
     from webui_files import all_js
-    assert '$("extensions-group").hidden = list.length === 0;' in all_js()
+    js = all_js()
+    assert "extensionGroupKey" in js and "이 플랫폼의 확장" in js and "plat-card-common" in js
 
 
 @pytest.fixture

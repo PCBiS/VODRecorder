@@ -45,21 +45,30 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/api/channels", KEY_VIEW),
     ("GET", "/api/view/channels", KEY_VIEW),
     ("GET", "/api/sessions", KEY_VIEW),
+    ("GET", "/api/sessions/missing", KEY_VIEW),
     ("GET", "/api/view/sessions", KEY_VIEW),
     ("GET", "/api/platforms", KEY_VIEW),
     ("GET", "/api/extensions", KEY_VIEW),
     ("GET", "/api/files/roots", KEY_VIEW),
     ("GET", "/api/files/list", KEY_VIEW),
     ("GET", "/api/files/download", KEY_VIEW),  # 녹화 파일을 읽는 것
+    ("POST", "/api/files/download-zip", KEY_VIEW),  # 여러 파일·폴더를 무압축 ZIP으로 읽는 것
+    ("GET", "/api/merges", KEY_VIEW),
+    ("GET", "/api/merges/fragments", KEY_VIEW),
+    ("GET", "/api/merges/{merge_id}", KEY_VIEW),
+    ("POST", "/api/merges/check", KEY_VIEW),
     ("GET", "/api/openapi.json", KEY_VIEW),
     ("GET", "/api/guide", KEY_VIEW),
-    # 운영: 채널 추가·수정·삭제, 녹화 시작·중지(지금 확인 포함)
+    # 운영: 채널 추가·수정·삭제, 녹화 시작·중지(지금 확인 포함), 나뉜 녹화 합치기·조각 정리
     ("POST", "/api/channels/resolve", KEY_OPERATE),
     ("POST", "/api/channels", KEY_OPERATE),
     ("PATCH", "/api/channels/{channel_id}", KEY_OPERATE),
     ("DELETE", "/api/channels/{channel_id}", KEY_OPERATE),
     ("POST", "/api/channels/{channel_id}/start", KEY_OPERATE),
     ("POST", "/api/channels/{channel_id}/stop", KEY_OPERATE),
+    ("POST", "/api/merges", KEY_OPERATE),
+    ("POST", "/api/merges/fragments/delete", KEY_OPERATE),
+    ("POST", "/api/sessions/clean-missing", KEY_OPERATE),
     # 키로는 불가(사람이 화면에서만): 로그인·화면 문서, 설정, 쿠키, 플랫폼·확장 켜고 끄기, 확인 간격, 파일 바꾸기,
     # 계정·비밀번호, 접근 키 관리, 로그 보기·내려받기, 도구 갱신, 텔레그램
     ("GET", "/", KEY_NONE),

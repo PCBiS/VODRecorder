@@ -20,18 +20,30 @@ import hashlib
 import os
 import shutil
 import stat
+import struct
+import threading
 import time
 import unicodedata
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 TRASH_DIR = ".trash"
+QUARANTINE_DIR = ".recorder-quarantine"
 PART_SUFFIXES = (".part",)
 FORBIDDEN_ROOTS = ("/", "/proc", "/sys", "/dev", "/etc", "/boot", "/run", "/bin", "/sbin", "/lib", "/lib64", "/usr",
                    "/System", "/Library", "/Applications", "/cores")  # 뒤의 넷은 macOS의 시스템 경로
 MAX_NAME_BYTES = 255
 MAX_ITEMS = 200
+ZIP_MAX_KEEP_FDS = 64
+_ZIP64_LIMIT = 0xFFFFFFFF
+_ZIP_DD_SIG = 0x08074B50
+_ZIP_FLAGS = 0x0808  # bit 3: data descriptor, bit 11: UTF-8 filename
+_ZIP_VERSION = 45
+_MISSING_ENTRY_NAME = "_빠진_파일.txt"
+ZIP_ENTRY_OVERHEAD = 148  # LFH(30) + ZIP64 extra(20) + DD(24) + CDH(46) + ZIP64 extra(28)
+ZIP_FOOTER_BYTES = 98     # ZIP64 EOCD(56) + ZIP64 Locator(20) + EOCD(22)
 RENAME_NOREPLACE = 1
 RENAME_EXCL_DARWIN = 0x00000004  # macOS <sys/stdio.h>의 RENAME_EXCL
 _AT_FDCWD = -100
@@ -41,6 +53,7 @@ _AT_FDCWD = -100
 FIELDS: dict[str, tuple[str, ...]] = {
     "list": ("root", "path"),
     "download": ("root", "path"),
+    "download_zip": ("root", "paths"),
     "mkdir": ("root", "path", "name"),
     "rename": ("root", "path", "new_name"),
     "move": ("root", "paths", "dest_root", "dest_path"),
@@ -160,13 +173,14 @@ def is_hidden(name: str) -> bool:
 class FileManager:
     def __init__(self, data_dir: Path, roots: Callable[[], list[tuple[str, str, str]]],
                  locked_paths: Callable[[], list[str]], *, after_check: Callable[[Root, list[str]], None] | None = None,
-                 log_dir: Path | None = None):
+                 log_dir: Path | None = None, on_change: Callable[[str, str, str | None], None] | None = None):
         """roots: (실제 경로, 표시 이름, 출처) 목록을 돌려주는 함수. locked_paths: 진행 중인 파일 경로 목록."""
         self.data_dir = Path(os.path.realpath(data_dir))
         self.log_dir = Path(os.path.realpath(log_dir)) if log_dir else None
         self._roots_source = roots
         self._locked_source = locked_paths
         self.after_check = after_check  # 시험용. 검사와 사용 사이에 끼어들 자리
+        self.on_change = on_change
 
     # ---- 루트 ----
     def root_problem(self, path: str) -> str | None:
@@ -345,6 +359,269 @@ class FileManager:
             os.set_blocking(fd, True)
             return fd, st.st_size, t.name
 
+    # ---- 일괄 ZIP 내려받기 ----
+    def prepare_zip(self, root_key: object, rels: object, show_hidden: bool = False,
+                    max_bytes: int = 100 * 1024 ** 3) -> "ZipPlan":
+        """고른 파일·폴더를 재귀로 모아 무압축 ZIP 스트리밍 계획과 Content-Length를 만든다."""
+        if not isinstance(rels, list) or not rels or not all(isinstance(r, str) for r in rels):
+            raise FileError(400, "내려받을 항목을 고르십시오")
+        targets: list[Target] = []
+        try:
+            for rel in rels:
+                self._check_hidden(rel, show_hidden)
+                t = self.resolve(root_key, rel)
+                targets.append(t)
+                self._check_hidden(t.rel, show_hidden)
+                if not t.name:
+                    raise FileError(400, "허용 루트 자체는 내려받을 수 없습니다")
+
+            parent_lists = [t.rel.split("/")[:-1] for t in targets]
+            if len({t.root.key for t in targets}) == 1:
+                base_parts = list(parent_lists[0])
+                for pl in parent_lists[1:]:
+                    limit = min(len(base_parts), len(pl))
+                    i = 0
+                    while i < limit and base_parts[i] == pl[i]:
+                        i += 1
+                    base_parts = base_parts[:i]
+            else:
+                base_parts = []
+
+            single_dir = len(targets) == 1 and stat.S_ISDIR(self._lstat(targets[0]).st_mode)
+            if single_dir:
+                folder_raw = targets[0].name
+            elif base_parts:
+                folder_raw = base_parts[-1]
+            else:
+                folder_raw = Path(targets[0].root.path).name or "files"
+            folder_name = _safe_zip_label(folder_raw)
+
+            locked = self.locked_ids()
+            entries: list[ZipEntry] = []
+            missing: list[tuple[str, str]] = []
+            seen_arcnames: set[str] = set()
+            total_data_bytes = 0
+            kept_fds = 0
+
+            def add_regular_file(parent_fd: int, name: str, rel_parts: tuple[str, ...], arcname: str,
+                                 root: Root, top_level: bool) -> None:
+                nonlocal total_data_bytes, kept_fds
+                if arcname in seen_arcnames:
+                    return
+                try:
+                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    seen_arcnames.add(arcname)
+                    missing.append((arcname, "항목이 없습니다" if top_level else "열 수 없는 파일"))
+                    return
+                except OSError:
+                    seen_arcnames.add(arcname)
+                    missing.append((arcname, "열 수 없는 파일"))
+                    return
+                if stat.S_ISLNK(st.st_mode):
+                    return
+                if (st.st_dev, st.st_ino) in locked:
+                    seen_arcnames.add(arcname)
+                    missing.append((arcname, "잠긴 파일"))
+                    return
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent_fd)
+                except OSError as e:
+                    if top_level and e.errno == errno.ELOOP:
+                        raise FileError(409, "경로가 바뀌었습니다(심볼릭 링크)") from None
+                    seen_arcnames.add(arcname)
+                    missing.append((arcname, "열 수 없는 파일"))
+                    return
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        os.close(fd)
+                        seen_arcnames.add(arcname)
+                        missing.append((arcname, "일반 파일이 아닙니다"))
+                        return
+                    os.set_blocking(fd, True)
+                    size = fst.st_size
+                    if total_data_bytes + size > max_bytes:
+                        limit_label = (f"{max_bytes // (1024 ** 3)} GiB"
+                                       if max_bytes >= 1024 ** 3 and max_bytes % (1024 ** 3) == 0
+                                       else f"{max_bytes} bytes")
+                        raise FileError(413, f"고른 파일의 전체 크기가 최대 한도({limit_label})를 넘습니다")
+                    total_data_bytes += size
+                    dostime, dosdate = _dos_datetime(fst.st_mtime)
+                    keep_fd: int | None = None
+                    if kept_fds < ZIP_MAX_KEEP_FDS:
+                        keep_fd = fd
+                        kept_fds += 1
+                    else:
+                        os.close(fd)
+                except BaseException:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                seen_arcnames.add(arcname)
+                name_bytes = arcname.encode("utf-8")
+                entries.append(ZipEntry(
+                    arcname=arcname,
+                    name_bytes=name_bytes,
+                    size=size,
+                    dostime=dostime,
+                    dosdate=dosdate,
+                    root=root,
+                    rel_parts=rel_parts,
+                    fd=keep_fd,
+                ))
+
+            def walk_dir(dir_fd: int, rel_prefix: tuple[str, ...], arc_prefix: tuple[str, ...], root: Root) -> None:
+                try:
+                    with os.scandir(dir_fd) as it:
+                        children = list(it)
+                except OSError:
+                    return
+                children.sort(key=lambda e: (unicodedata.normalize("NFC", e.name).casefold(), e.name))
+                for child in children:
+                    if not show_hidden and is_hidden(child.name):
+                        continue
+                    try:
+                        cst = child.stat(follow_symlinks=False)
+                    except OSError:
+                        arc = "/".join((*arc_prefix, child.name))
+                        if arc not in seen_arcnames:
+                            seen_arcnames.add(arc)
+                            missing.append((arc, "열 수 없는 파일"))
+                        continue
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
+                    child_rel = (*rel_prefix, child.name)
+                    child_arc = (*arc_prefix, child.name)
+                    if stat.S_ISDIR(cst.st_mode):
+                        try:
+                            sub_fd = _open_dir(child.name, dir_fd)
+                        except OSError:
+                            arc = "/".join(child_arc)
+                            if arc not in seen_arcnames:
+                                seen_arcnames.add(arc)
+                                missing.append((arc, "열 수 없는 폴더"))
+                            continue
+                        try:
+                            walk_dir(sub_fd, child_rel, child_arc, root)
+                        finally:
+                            os.close(sub_fd)
+                    else:
+                        add_regular_file(dir_fd, child.name, child_rel, "/".join(child_arc), root, top_level=False)
+
+            try:
+                for t in targets:
+                    rel_parts = tuple(t.rel.split("/"))
+                    if base_parts and len(rel_parts) > len(base_parts) and list(rel_parts[:len(base_parts)]) == base_parts:
+                        arc_parts = rel_parts[len(base_parts):]
+                    else:
+                        arc_parts = rel_parts
+                    arcname = "/".join(arc_parts)
+                    try:
+                        st = os.stat(t.name, dir_fd=t.parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        if arcname not in seen_arcnames:
+                            seen_arcnames.add(arcname)
+                            missing.append((arcname, "항목이 없습니다"))
+                        continue
+                    except OSError:
+                        if arcname not in seen_arcnames:
+                            seen_arcnames.add(arcname)
+                            missing.append((arcname, "열 수 없는 파일"))
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        try:
+                            dir_fd = _open_dir(t.name, t.parent_fd)
+                        except OSError as e:
+                            if e.errno == errno.ELOOP:
+                                raise FileError(409, "경로가 바뀌었습니다(심볼릭 링크)") from None
+                            if arcname not in seen_arcnames:
+                                seen_arcnames.add(arcname)
+                                missing.append((arcname, "열 수 없는 폴더"))
+                            continue
+                        try:
+                            walk_dir(dir_fd, rel_parts, arc_parts, t.root)
+                        finally:
+                            os.close(dir_fd)
+                    else:
+                        add_regular_file(t.parent_fd, t.name, rel_parts, arcname, t.root, top_level=True)
+
+                if not entries:
+                    if missing and all(r == "항목이 없습니다" for _, r in missing):
+                        raise FileError(404, "항목이 없습니다")
+                    if missing and any(r == "잠긴 파일" for _, r in missing):
+                        raise FileError(423, "잠긴 파일뿐이라 내려받을 파일이 없습니다")
+                    raise FileError(400, "내려받을 파일이 없습니다")
+
+                file_count = len(entries)
+                if missing:
+                    missing_name = _MISSING_ENTRY_NAME
+                    idx = 1
+                    while missing_name in seen_arcnames:
+                        missing_name = f"_빠진_파일_{idx}.txt"
+                        idx += 1
+                    missing_bytes = "".join(f"{p}\t{reason}\n" for p, reason in missing).encode("utf-8")
+                    dostime, dosdate = _dos_datetime(time.time())
+                    entries.append(ZipEntry(
+                        arcname=missing_name,
+                        name_bytes=missing_name.encode("utf-8"),
+                        size=len(missing_bytes),
+                        dostime=dostime,
+                        dosdate=dosdate,
+                        inline_data=missing_bytes,
+                    ))
+
+                total_bytes = zip_total_bytes((len(e.name_bytes), e.size) for e in entries)
+                return ZipPlan(
+                    folder_name=folder_name,
+                    entries=entries,
+                    total_bytes=total_bytes,
+                    file_count=file_count,
+                    missing_count=len(missing),
+                    file_manager=self,
+                )
+            except BaseException:
+                for entry in entries:
+                    if entry.fd is not None:
+                        try:
+                            os.close(entry.fd)
+                        except OSError:
+                            pass
+                        entry.fd = None
+                raise
+        finally:
+            for t in targets:
+                t.close()
+
+    def reopen_zip_entry(self, root: Root, rel_parts: tuple[str, ...]) -> int | None:
+        if not rel_parts:
+            return None
+        try:
+            parent_fd = self._walk(root, list(rel_parts[:-1]))
+        except FileError:
+            return None
+        try:
+            fd = os.open(rel_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent_fd)
+        except OSError:
+            return None
+        finally:
+            os.close(parent_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None
+            os.set_blocking(fd, True)
+            return fd
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+
     # ---- 변경 ----
     def mkdir(self, root_key: object, rel: object, name: object) -> None:
         name = check_name(name)
@@ -364,11 +641,15 @@ class FileManager:
             if not t.name:
                 raise FileError(400, "허용 루트 자체는 바꿀 수 없습니다")
             self._check_unlocked(t, locked)
+            old_real = os.path.join(t.root.path, t.rel)
             try:
                 _renameat2(t.parent_fd, t.name, t.parent_fd, new_name)
             except OSError as e:
                 raise self._os_error(e) from None
-            return "/".join(p for p in (t.rel.rsplit("/", 1)[0] if "/" in t.rel else "", new_name) if p)
+            new_rel = "/".join(p for p in (t.rel.rsplit("/", 1)[0] if "/" in t.rel else "", new_name) if p)
+            if self.on_change:
+                self.on_change("rename", old_real, os.path.join(t.root.path, new_rel))
+            return new_rel
 
     def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object) -> int:
         items = self._items(rels)
@@ -376,6 +657,7 @@ class FileManager:
         moved = 0
         with self.resolve(dest_root, dest_rel) as d:
             dest_fd = _open_dir(d.name, d.parent_fd) if d.name else os.dup(d.parent_fd)
+            dest_real = os.path.join(d.root.path, d.rel) if d.rel else d.root.path
             try:
                 for rel in items:
                     with self.resolve(root_key, rel, follow_last=False) as t:
@@ -385,10 +667,13 @@ class FileManager:
                         src = self._lstat(t)
                         if stat.S_ISDIR(src.st_mode) and self._inside(dest_fd, (src.st_dev, src.st_ino)):
                             raise FileError(400, "폴더를 자기 안으로 옮길 수 없습니다")
+                        old_real = os.path.join(t.root.path, t.rel)
                         try:
                             _renameat2(t.parent_fd, t.name, dest_fd, t.name)
                         except OSError as e:
                             raise self._os_error(e) from None
+                        if self.on_change:
+                            self.on_change("move", old_real, os.path.join(dest_real, t.name))
                         moved += 1
             finally:
                 os.close(dest_fd)
@@ -429,12 +714,15 @@ class FileManager:
                     raise FileError(400, "휴지통 안의 항목은 휴지통으로 옮길 수 없습니다")
                 self._check_unlocked(t, locked)
                 st = self._lstat(t)
+                old_real = os.path.join(t.root.path, t.rel)
                 if trash_enabled:
                     self._to_trash(t)
                 elif stat.S_ISDIR(st.st_mode):
                     shutil.rmtree(t.name, dir_fd=t.parent_fd)  # 심볼릭 링크를 따라가지 않는 구현(Linux)
                 else:
                     os.unlink(t.name, dir_fd=t.parent_fd)
+                if self.on_change:
+                    self.on_change("delete", old_real, None)
                 done += 1
         return done
 
@@ -497,3 +785,247 @@ def iter_fd(fd: int, chunk: int = 1 << 20) -> Iterator[bytes]:
             yield data
     finally:
         os.close(fd)
+
+
+def _dos_datetime(mtime: float) -> tuple[int, int]:
+    tm = time.localtime(mtime)
+    if tm.tm_year < 1980:
+        return 0, (1 << 5) | 1
+    if tm.tm_year > 2107:
+        return (23 << 11) | (59 << 5) | 29, ((2107 - 1980) << 9) | (12 << 5) | 31
+    dostime = (tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec // 2)
+    dosdate = ((tm.tm_year - 1980) << 9) | (tm.tm_mon << 5) | tm.tm_mday
+    return dostime, dosdate
+
+
+def _safe_zip_label(name: str) -> str:
+    cleaned = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32 or ord(c) == 127) else c for c in name).strip(" .")
+    return cleaned or "files"
+
+
+def zip_total_bytes(items: Iterable[tuple[int, int]]) -> int:
+    """UTF-8 경로 길이와 파일 크기 목록으로 무압축 ZIP64 전체 바이트 길이를 정확히 센다."""
+    return ZIP_FOOTER_BYTES + sum(ZIP_ENTRY_OVERHEAD + 2 * name_len + size for name_len, size in items)
+
+
+@dataclass
+class ZipEntry:
+    arcname: str
+    name_bytes: bytes
+    size: int
+    dostime: int
+    dosdate: int
+    root: Root | None = None
+    rel_parts: tuple[str, ...] = ()
+    fd: int | None = None
+    inline_data: bytes | None = None
+
+
+@dataclass
+class ZipPlan:
+    folder_name: str
+    entries: list[ZipEntry]
+    total_bytes: int
+    file_count: int
+    missing_count: int
+    file_manager: FileManager
+    _closed: bool = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for entry in self.entries:
+            if entry.fd is not None:
+                try:
+                    os.close(entry.fd)
+                except OSError:
+                    pass
+                entry.fd = None
+
+
+class ZipStreamer:
+    """무압축(STORE) ZIP64 스트림을 1 MiB 조각으로 만든다. Content-Length와 실제 길이를 반드시 맞춘다."""
+
+    def __init__(self, plan: ZipPlan, chunk_size: int = 1 << 20):
+        self.plan = plan
+        self.chunk_size = chunk_size
+        self.sent_bytes = 0
+        self._lock = threading.Lock()
+        self._closed = False
+        self._phase = "entries"
+        self._idx = 0
+        self._entry_started = False
+        self._header_offset = 0
+        self._offset = 0
+        self._remaining = 0
+        self._crc = 0
+        self._cur_fd: int | None = None
+        self._inline_pos = 0
+        self._cd_records: list[bytes] = []
+        self._zero_buf: bytes | None = None
+
+    def next_chunk(self) -> bytes | None:
+        with self._lock:
+            if self._closed or self._phase == "done":
+                return None
+            out = self._step()
+            if out is not None:
+                self.sent_bytes += len(out)
+            return out
+
+    def _step(self) -> bytes | None:
+        if self._phase == "cd":
+            parts = self._cd_records
+            self._cd_records = []
+            cd_offset = self._offset
+            cd_size = sum(len(r) for r in parts)
+            eocd64_offset = cd_offset + cd_size
+            count = len(self.plan.entries)
+            eocd64 = struct.pack(
+                "<4sQ2H2L4Q",
+                b"PK\x06\x06",
+                44,
+                _ZIP_VERSION,
+                _ZIP_VERSION,
+                0,
+                0,
+                count,
+                count,
+                cd_size,
+                cd_offset,
+            )
+            loc64 = struct.pack("<4sLQL", b"PK\x06\x07", 0, eocd64_offset, 1)
+            eocd = struct.pack(
+                "<4s4H2LH",
+                b"PK\x05\x06",
+                0,
+                0,
+                min(count, 0xFFFF),
+                min(count, 0xFFFF),
+                min(cd_size, _ZIP64_LIMIT),
+                min(cd_offset, _ZIP64_LIMIT),
+                0,
+            )
+            parts.extend((eocd64, loc64, eocd))
+            tail = b"".join(parts)
+            self._offset += len(tail)
+            self._phase = "done"
+            self.plan.close()
+            return tail
+
+        entry = self.plan.entries[self._idx]
+        if not self._entry_started:
+            self._header_offset = self._offset
+            lfh = struct.pack(
+                "<4s2B4H3L2H",
+                b"PK\x03\x04",
+                _ZIP_VERSION,
+                0,
+                _ZIP_FLAGS,
+                0,
+                entry.dostime,
+                entry.dosdate,
+                0,
+                _ZIP64_LIMIT,
+                _ZIP64_LIMIT,
+                len(entry.name_bytes),
+                20,
+            )
+            extra_lfh = struct.pack("<HHQQ", 0x0001, 16, 0, 0)
+            head = lfh + entry.name_bytes + extra_lfh
+            self._offset += len(head)
+            self._crc = 0
+            self._remaining = entry.size
+            self._inline_pos = 0
+            if entry.inline_data is None:
+                fd = entry.fd
+                entry.fd = None
+                if fd is None and entry.root is not None:
+                    fd = self.plan.file_manager.reopen_zip_entry(entry.root, entry.rel_parts)
+                self._cur_fd = fd
+            self._entry_started = True
+            return head
+
+        if self._remaining > 0:
+            if entry.inline_data is not None:
+                end = min(len(entry.inline_data), self._inline_pos + min(self.chunk_size, self._remaining))
+                buf = entry.inline_data[self._inline_pos:end]
+                self._inline_pos = end
+                if buf:
+                    self._crc = zlib.crc32(buf, self._crc)
+                    self._remaining -= len(buf)
+                    self._offset += len(buf)
+                    return buf
+            elif self._cur_fd is not None:
+                try:
+                    buf = os.read(self._cur_fd, min(self.chunk_size, self._remaining))
+                except OSError:
+                    buf = b""
+                if buf:
+                    self._crc = zlib.crc32(buf, self._crc)
+                    self._remaining -= len(buf)
+                    self._offset += len(buf)
+                    return buf
+                self._close_cur_fd()
+
+            # 전송 중 파일이 줄거나 읽을 수 없게 되어도 미리 계산한 길이를 0으로 채워 맞춘다
+            n = min(self.chunk_size, self._remaining)
+            if n == self.chunk_size:
+                if self._zero_buf is None:
+                    self._zero_buf = b"\x00" * self.chunk_size
+                pad = self._zero_buf
+            else:
+                pad = b"\x00" * n
+            self._crc = zlib.crc32(pad, self._crc)
+            self._remaining -= n
+            self._offset += n
+            return pad
+
+        self._close_cur_fd()
+        crc = self._crc & 0xFFFFFFFF
+        dd = struct.pack("<LLQQ", _ZIP_DD_SIG, crc, entry.size, entry.size)
+        self._offset += len(dd)
+        cdh = struct.pack(
+            "<4s4B4H3L5H2L",
+            b"PK\x01\x02",
+            _ZIP_VERSION,
+            3,
+            _ZIP_VERSION,
+            0,
+            _ZIP_FLAGS,
+            0,
+            entry.dostime,
+            entry.dosdate,
+            crc,
+            _ZIP64_LIMIT,
+            _ZIP64_LIMIT,
+            len(entry.name_bytes),
+            28,
+            0,
+            0,
+            0,
+            0o100644 << 16,
+            _ZIP64_LIMIT,
+        )
+        extra_cdh = struct.pack("<HHQQQ", 0x0001, 24, entry.size, entry.size, self._header_offset)
+        self._cd_records.append(cdh + entry.name_bytes + extra_cdh)
+        self._idx += 1
+        self._entry_started = False
+        if self._idx >= len(self.plan.entries):
+            self._phase = "cd"
+        return dd
+
+    def _close_cur_fd(self) -> None:
+        if self._cur_fd is not None:
+            try:
+                os.close(self._cur_fd)
+            except OSError:
+                pass
+            self._cur_fd = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._close_cur_fd()
+            self.plan.close()

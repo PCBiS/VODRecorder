@@ -37,7 +37,7 @@ def _row(label: str, value: Any) -> dict[str, str]:
     return {"label": label, "value": str(value)[:200]}
 
 
-def collect(cfg, enabled_platforms: list[str]) -> dict[str, Any]:
+def collect(cfg, enabled_platforms: list[str], disabled_platforms: list[str] = ()) -> dict[str, Any]:
     """{groups: [{title, rows: [{label, value}]}]}. 확장 줄은 부르는 쪽(ExtensionHost.about)이 붙인다."""
     groups = [
         {"title": "프로그램", "rows": [_row(PROGRAM_NAME, __version__)]},
@@ -52,7 +52,7 @@ def collect(cfg, enabled_platforms: list[str]) -> dict[str, Any]:
             _row("FFprobe", _version_word(_tool_version(cfg.ffprobe))),
         ]},
     ]
-    tools = _platform_tools(enabled_platforms)  # 켜진 플랫폼 모듈이 밝힌 외부 도구의 "판 (출처)"
+    tools = _platform_tools(enabled_platforms, disabled_platforms)  # 켜진 플랫폼 모듈이 밝힌 외부 도구의 "판 (출처)"
     if tools:
         groups.append({"title": "플랫폼 외부 도구", "rows": [_row(k, v) for k, v in tools.items()]})
     groups.append({"title": "웹 서버 묶음", "rows": [_row(name, _package(name)) for name in PACKAGES]})

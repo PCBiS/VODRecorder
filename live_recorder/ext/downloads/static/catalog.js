@@ -312,7 +312,7 @@ function openVideoMenu(v, tr, x, y) {
     { id: "download", icon: "↓", label: "이 영상 받기", sub: "기본 화질", group: 2, disabled: VL_BUSY[v.state] || false,
       run: () => {
         if (v.adult) toast("연령 제한 영상입니다. 그 플랫폼의 쿠키가 없으면 받을 수 없습니다"); //
-        downloadVideos([vlItem(v)], `"${v.title || `영상 ${v.video_no}`}"을(를) 기본 화질로 받을까요?`, false);
+        downloadVideos([vlItem(v)], `"${v.title || `영상 ${v.video_no}`}"을(를) 기본 화질로 받을까요?`, false, { anchor: tr, trigger: tr });
       } },
   ];
   if (n && !(n === 1 && picked)) {
@@ -352,14 +352,21 @@ function videoOptions(v) {
 async function downloadSelected() {
   const items = [...vl.selected.values()];
   if (!items.length) { toast("받을 영상을 고르십시오", true); return; }
-  await downloadVideos(items, `고른 ${items.length}개를 기본 화질로 받을까요?`, true);
+  const anchor = $("vl-download").closest(".form-actions") || $("vl-download");
+  await downloadVideos(items, `고른 ${items.length}개를 기본 화질로 받을까요?`, true, { anchor, trigger: $("vl-download") });
 }
 
 // clearPicked: 고른 것 전체를 받았으면 고른 표시를 비운다. 줄 메뉴에서 한 개만 받을 때는 고른 것을 그대로 둔다
-async function downloadVideos(items, question, clearPicked) {
-  if (!confirm(question)) return;
-  const res = await withDuplicateConfirm((confirmed) => api("POST", "/api/replay/select",
-    { items, ...(confirmed ? { confirm: true } : {}) }), (r) => `${r.queued}개를 대기열에 넣었습니다`);
+async function downloadVideos(items, question, clearPicked, opts) {
+  const btn = $("vl-download");
+  const { anchor = (btn && btn.closest(".form-actions")) || btn, trigger = anchor } = opts || {};
+  if (!(await inlineConfirm(anchor, question, "받기", { trigger }))) return;
+  const dupAnchor = anchor.tagName === "TR" && !anchor.isConnected ? ((btn && btn.closest(".form-actions")) || btn) : anchor;
+  const res = await withDuplicateConfirm(
+    (confirmed) => api("POST", "/api/replay/select", { items, ...(confirmed ? { confirm: true } : {}) }),
+    (r) => `${r.queued}개를 대기열에 넣었습니다`,
+    { anchor: dupAnchor, trigger },
+  );
   if (res) { if (clearPicked) vl.selected.clear(); loadVideos(); loadJobs(); loadReplayState(); }
 }
 
@@ -370,7 +377,11 @@ async function startCollect(mode) {
     const c = vl.collect || {};
     const pages = c.total_pages || (c.count ? Math.ceil(c.count / 30) : 0);
     const time = pages ? `${pages}쪽이라 약 ${Math.max(1, Math.round((pages * VL_SECONDS_PER_PAGE) / 60))}분 걸립니다` : "쪽수를 아직 몰라 걸리는 시간을 알 수 없습니다";
-    if (!confirm(`이 채널의 다시보기 목록을 처음부터 다시 수집할까요? ${time}(쪽마다 약 ${VL_SECONDS_PER_PAGE}초). 수집 중에도 받은 달은 볼 수 있습니다.`)) return;
+    const fullBtn = $("vl-full");
+    const ok = await inlineConfirm(fullBtn.closest(".row") || fullBtn,
+      `이 채널의 다시보기 목록을 처음부터 다시 수집할까요? ${time}(쪽마다 약 ${VL_SECONDS_PER_PAGE}초). 수집 중에도 받은 달은 볼 수 있습니다.`,
+      "전체 수집", { trigger: fullBtn });
+    if (!ok) return;
   }
   const res = await act(() => api("POST", vlPath("/collect?") + vlParams(), { mode }),
     (r) => (r.started ? (mode === "full" ? "전체 수집을 시작했습니다" : "새 영상 확인을 시작했습니다") : "이미 수집 중입니다"));
@@ -419,7 +430,11 @@ async function removeReplayChannel() {
   const count = vl.collect ? vl.collect.count : 0;
   const busy = vlCollecting() ? " 지금 수집 중인 것은 먼저 취소합니다." : "";
   const rec = info.recording ? " 녹화 채널은 그대로 녹화하고, 이 목록에는 스스로 다시 들어오지 않습니다." : "";
-  if (!confirm(`"${info.name}" 다시보기 채널을 지울까요? 수집한 영상 목록 ${count}개도 함께 지워집니다(받은 파일과 받은 기록은 남습니다).${busy}${rec}`)) return;
+  const remBtn = $("vl-remove");
+  const ok = await inlineConfirm(remBtn.closest(".vl-channel-row") || remBtn,
+    `"${info.name}" 다시보기 채널을 지울까요? 수집한 영상 목록 ${count}개도 함께 지워집니다(받은 파일과 받은 기록은 남습니다).${busy}${rec}`,
+    "삭제", { danger: true, trigger: remBtn });
+  if (!ok) return;
   const res = await act(() => api("DELETE", vlPath() + vlParams()), "다시보기 채널을 지웠습니다");
   if (res) { vl.channel = ""; vl.month = null; loadVideoChannels(); }
 }
@@ -473,5 +488,5 @@ if (document.getElementById("replay-list-pane")) registerDownloadsMode({
   bind: bindReplayList,
   load: loadVideoChannels,
   // 수집 중에는 달 단추의 수가 늘어난다
-  tick: () => { if (vlCollecting() && !$("replay-list-pane").hidden) refreshVideoList(false); },
+  tick: () => { if (vlCollecting() && !$("replay-list-pane").hidden && !isInlineConfirmInside($("replay-list-pane"))) refreshVideoList(false); },
 });

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 
 from ...core import gate as gate_mod
@@ -113,8 +113,14 @@ def build(ctx: "WebContext") -> APIRouter:
 
     @r.get("/api/platforms")
     async def platforms():
-        """화면이 쓰는 플랫폼 정보(이름, 선택 기능, 채널 주소 규칙, 자격 이름). 비밀 값은 없다."""
-        enabled = await ctx.db(engine.store.enabled_platforms)
+        """화면이 쓰는 플랫폼 정보(이름, 선택 기능, 채널 주소 규칙, 자격 이름, 끌 수 없는 까닭 `disable_blocked`). 비밀 값은 없다."""
+        enabled, disabled, open_sessions = await ctx.db(
+            lambda: (
+                engine.store.enabled_platforms(),
+                engine.store.disabled_platforms(),
+                engine.store.open_sessions(),
+            )
+        )
         out = []
         for p in registry.all_platforms():
             info = platform_info(p)
@@ -122,9 +128,17 @@ def build(ctx: "WebContext") -> APIRouter:
             info["gate_warning"] = gate_mod.WARNING
             if p.opt_in:
                 # 꺼져 있어도 알린다(화면이 켜기 단추를 보인다). 고지 문장은 도구를 불러오지 않고 만든다
-                info.update(opt_in=True, enabled=engine._platform_on(p, enabled), notice=p.opt_in_notice(ctx.cfg))
+                is_on = engine._platform_on(p, enabled, disabled)
+                info.update(opt_in=True, opt_out=False, enabled=is_on,
+                            notice=p.opt_in_notice(ctx.cfg),
+                            disable_blocked=engine.disable_block_reason(p.id, open_sessions) if is_on else None)
+            elif getattr(p, "opt_out", False):
+                is_on = engine._platform_on(p, enabled, disabled)
+                info.update(opt_in=False, opt_out=True, enabled=is_on,
+                            notice=p.opt_in_notice(ctx.cfg),
+                            disable_blocked=engine.disable_block_reason(p.id, open_sessions) if is_on else None)
             else:
-                info.update(opt_in=False, enabled=True)
+                info.update(opt_in=False, opt_out=False, enabled=True, disable_blocked=None)
             out.append(info)
         return {"platforms": out, "default": registry.DEFAULT}
 
@@ -140,10 +154,10 @@ def build(ctx: "WebContext") -> APIRouter:
         return log_change
 
     @r.post("/api/platforms/{platform_id}/enable")
-    async def platform_enable(platform_id: str, body: PlatformEnable):
-        """고지에 동의(agree)해야 한다. 자체 점검을 통과하면 바로 켜진다."""
+    async def platform_enable(platform_id: str, body: PlatformEnable = Body(default_factory=PlatformEnable)):
+        """켜야 쓰는 플랫폼은 고지에 동의(agree)해야 한다. 자체 점검을 통과하면 바로 켜진다."""
         platform = ctx.need_platform(platform_id)
-        if not body.agree:
+        if platform.opt_in and not body.agree:
             raise HTTPException(422, "고지에 동의해야 켤 수 있습니다")
         try:
             await engine.enable_platform(platform.id)

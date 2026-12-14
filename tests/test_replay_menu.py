@@ -80,10 +80,13 @@ def test_row_menu_pick_and_download(browser_site):
     items = {x["id"]: x for x in menu_items(page)}
     assert items["pick"]["label"] == "고르기" and items["download-selected"]["label"] == "고른 1개 받기"
     assert page.inner_text("#vl-selected").startswith("1개 선택")
-    page.click('#vl-menu button[data-action="download"]')  # 이 영상 하나만 받는다(확인 창은 받아들인다)
+    page.click('#vl-menu button[data-action="download"]')  # 이 영상 하나만 받는다(페이지 안 확인 줄)
+    page.wait_for_selector("#vl-body .inline-confirm")
+    confirm_msg = page.inner_text("#vl-body .inline-confirm")
+    assert "둘째 영상" in confirm_msg and "기본 화질" in confirm_msg
+    page.click("#vl-body .inline-confirm button.primary")
     until(page, "document.querySelectorAll('#vl-body tr[data-video]').length === 3")
     assert len(sent) == 1 and [i["video_no"] for i in sent[0]["items"]] == [102]
-    assert any("둘째 영상" in d and "기본 화질" in d for d in page.dialogs)
     until(page, "document.querySelector('#vl-body tr[data-video=\"101\"] input[type=checkbox]').checked")
     assert page.inner_text("#vl-selected").startswith("1개 선택")  # 고른 것은 그대로
     # 고른 줄의 메뉴는 고르기 해제. 고른 것이 그 줄 하나뿐이면 "고른 N개 받기"는 없다
@@ -101,9 +104,11 @@ def test_row_menu_pick_and_download(browser_site):
     # 고른 것 받기는 기존 "선택 다운로드"와 같은 길이다
     row(page, 102).locator("td").nth(1).click(button="right")
     page.click('#vl-menu button[data-action="download-selected"]')
+    page.wait_for_selector("#replay-list-pane .inline-confirm")
+    page.click("#replay-list-pane .inline-confirm button.primary")
     until(page, "document.getElementById('vl-selected').textContent.startsWith('0개')")
     assert [i["video_no"] for i in sent[-1]["items"]] == [101]
-    assert page.errors == []
+    assert page.dialogs == [] and page.errors == []
 
 
 def test_row_menu_long_press_on_phone(browser_site):

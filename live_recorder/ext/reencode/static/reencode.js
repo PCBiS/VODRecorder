@@ -61,6 +61,8 @@ function reConfigPanel() {
   const whileRec = reSel("while_recording", Object.entries(RE_WHILE), c.while_recording || "pause");
   const whileNote = el("p", { class: "muted field-note span2" });
   const keep = reSel("keep_original", [["1", "그대로 둠(옆에 새 파일을 만듦)"], ["0", "검증을 통과하면 원본 삭제"]], c.keep_original ? "1" : "0");
+  const minSaving = el("input", { name: "min_saving", type: "number", min: "0", max: "90", step: "1", value: String(c.min_saving ?? 20) });
+  const minBox = el("label", {}, "최소 절감률(%, 0이면 안 봄)", minSaving);
   const containers = c.containers || ["mp4"];
   const container = el("select", { name: "container" }, ...RE_CONTAINERS.map(([v, t]) => el("option", { value: v, text: containers.includes(v) ? t : `${t} — 작업기가 아직 못 만듦`, disabled: !containers.includes(v) && v !== c.container })));
   container.value = c.container || "mp4";
@@ -101,6 +103,9 @@ function reConfigPanel() {
     const rr = r && r.rates ? r.rates.find((x) => x.rate === rate.value) : null;
     const usesBitrate = ["vbr", "cbr"].includes(rate.value);
     qualityBox.hidden = usesBitrate; bitrateBox.hidden = !usesBitrate;
+    const noSpeed = Boolean(r) && r.speed_ok === false;
+    speed.disabled = noSpeed;
+    speed.title = noSpeed ? "이 방식은 속도를 정할 수 없어 드라이버 기본값으로 인코딩합니다" : "";
     rateNote.textContent = (RE_RATE_HELP[rate.value] || "") + (rr && !rr.ok ? ` 이 서버에서는 시험 인코딩을 통과하지 못했습니다: ${rr.detail}` : "");
     whileNote.textContent = whileRec.value === "pause" ? "녹화를 잡은 때부터 마무리가 끝날 때까지 인코딩을 멈춰 두었다가 잇습니다."
       : "녹화·마무리 중에도 계속합니다. 작업기의 CPU 몫은 compose 설정(cpu_shares)으로 낮춰 두었지만 디스크는 녹화와 같이 씁니다. 녹화가 밀릴 수 있습니다.";
@@ -117,33 +122,35 @@ function reConfigPanel() {
     save.disabled = !r || r.state !== "ok" || (rr && !rr.ok) || (keepIt && Boolean(tBad));
     note.textContent = !r ? "" : r.state === "ok"
       ? `인코더 ${r.encoder}. 결과를 끝까지 풀어 확인한 뒤에만 완료로 봅니다.`
+        + (noSpeed ? " 이 방식은 속도를 정할 수 없어 드라이버 기본값으로 인코딩합니다." : "")
         + (keep.value === "0" ? " 검증을 통과하면 원본을 지웁니다. 되돌릴 수 없습니다." : "")
+        + (Number(minSaving.value) > 0 ? ` 결과가 원본보다 ${Number(minSaving.value)}% 이상 작지 않으면 원본을 지우지 않고 로그에 경고합니다.` : "")
       : r.state === "mock" ? "모의 항목은 장치 선택 화면을 보이기 위한 것이라 쓸 수 없습니다." : `이 조합은 이 서버에서 쓸 수 없습니다: ${r.detail}`;
   }
   codec.addEventListener("change", () => { quality.value = codec.value === "h264" ? "23" : "26"; fillMethods(null); });
   method.addEventListener("change", () => fillDevices(null));
   device.addEventListener("change", () => fillRates(rate.value)); keep.addEventListener("change", explain);
   container.addEventListener("change", explain); nameT.addEventListener("input", explain);
-  rate.addEventListener("change", explain); whileRec.addEventListener("change", explain);
+  rate.addEventListener("change", explain); whileRec.addEventListener("change", explain); minSaving.addEventListener("input", explain);
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const saved = await act(() => api("PUT", "/api/reencode/config", { enabled: enabled.checked, codec: codec.value, method: method.value,
       device: device.value || null, speed: speed.value, quality: Number(quality.value), rate: rate.value, bitrate: Number(bitrate.value),
-      while_recording: whileRec.value, keep_original: keep.value === "1", container: container.value, name_template: nameT.value.trim(),
+      while_recording: whileRec.value, keep_original: keep.value === "1", min_saving: Number(minSaving.value), container: container.value, name_template: nameT.value.trim(),
       ...adv.values() }), "후처리 설정을 저장했습니다");
     if (saved) { reConfig = saved; reRender(); }
   });
   form.append(...[el("h2", { text: "자동 후처리" }),
     el("label", { class: "check" }, enabled, "녹화 마무리가 끝나면 아래 설정으로 바로 후처리"),
     el("h2", { text: "변환" }),
-    el("div", { class: "grid" },
+    el("div", { class: "grid re-conv-grid" },
       el("label", {}, "바꿀 코덱", codec), el("label", {}, "인코딩 방식", method),
       el("label", {}, "가속 장치", device), el("label", {}, "속도", speed),
       el("label", {}, "품질 방식", rate), qualityBox, bitrateBox, rateNote,
-      el("label", {}, "파일 형식", container), el("label", {}, "원본", keep), nameBox, nameNote,
+      el("label", {}, "파일 형식", container), el("label", {}, "원본", keep), minBox, nameBox, nameNote,
       el("label", {}, "녹화·마무리 중일 때", whileRec), whileNote, note),
     reCaps.rows.length ? null : el("p", { class: "bad-text field-note", text: "작업기가 인코더 목록을 아직 보내지 않아 설정을 저장할 수 없습니다. 아래 '작업기와 인코더'를 확인하세요." }),
-    el("p", { class: "muted field-note", text: "한 번에 한 파일만 처리합니다. 파일 탭에서 고른 파일에 '이번만 다르게'로 처리할 수도 있습니다." }),
+    el("p", { class: "muted field-note", text: "한 번에 한 파일만 처리합니다. 파일 탭에서 영상을 오른쪽 클릭해 '다른 설정으로 후처리…'를 고르면 그 작업에만 다른 설정을 쓸 수 있습니다." }),
     adv.node, reCapsPanel(),
     el("div", { class: "row end form-actions" }, save)].filter(Boolean));
   fillMethods(c.method);
@@ -618,6 +625,8 @@ async function rePostDialog(items, mode) {
     rateSel.replaceChildren(...rates.map((x) => el("option", { value: x.rate, text: x.label || x.rate.toUpperCase() })));
     const want = rates.some((x) => x.rate === prev) ? prev : rates.some((x) => x.rate === cfg.rate) ? cfg.rate : (row && row.default_rate) || (rates[0] || {}).rate || "";
     rateSel.value = want;
+    speed.disabled = Boolean(row) && row.speed_ok === false;
+    speed.title = speed.disabled ? "이 방식은 속도를 정할 수 없어 드라이버 기본값으로 인코딩합니다" : "";
   }
   fillEnc(false); fillRates();
   codec.addEventListener("change", () => { fillEnc(false); fillRates(); });

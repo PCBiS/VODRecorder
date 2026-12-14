@@ -68,7 +68,10 @@ class Worker:
         self.closing = True
 
     async def run(self) -> None:
-        ensure_dirs(self.q)
+        try:
+            ensure_dirs(self.q)
+        except ProtocolError as e:
+            raise SystemExit(str(e)) from None
         if not self.staging.is_dir():
             raise SystemExit(f"staging 폴더가 없습니다: {self.staging} (compose에서 원본 위에 읽기·쓰기로 붙여야 합니다)")
         self._recover()
@@ -106,7 +109,7 @@ class Worker:
         job["seq"] = job.get("seq", 0) + 1
         try:
             write_json(self._state_path(job["key"]), {k: job.get(k) for k in PUBLIC})
-        except OSError as e:
+        except (OSError, ProtocolError) as e:
             self.log.error("상태 파일을 쓰지 못했다: %s", e)
 
     def _terminal(self, k: str, state: str, detail: str, **extra: Any) -> None:
@@ -151,7 +154,7 @@ class Worker:
                 "custom_allowed": custom.allowed(custom.WORKER_ALLOW_ENV), "containers": list(CONTAINERS), "stopped": bool(self.stop_ack) and self.stop_ack == self.stop_nonce,
                 "stop_ack": self.stop_ack, "rescan_ack": self.rescan_ack, "running": self.job["key"] if self.job else None,
                 "paused": self.paused, "pause_reason": self.pause_reason, "cpu_weight": weight})
-        except OSError as e:
+        except (OSError, ProtocolError) as e:
             self._once("hello", "hello를 쓰지 못했다: %s", e)
 
     async def _hello_loop(self) -> None:

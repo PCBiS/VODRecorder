@@ -13,15 +13,18 @@
 키는 `<작업 번호>-<무작위 토큰 32자>`다. 녹화기는 자기가 발급한 토큰과 맞는 상태만 받는다
 (저장해 둔 작업 목록이 초기화돼도 옛 결과가 새 작업에 붙지 않게).
 
-양쪽 모두 상대가 쓴 파일을 믿지 않는다: 일반 파일인지(심볼릭 링크 거부), 크기, 판, 필드의 형과 범위를 본다.
+양쪽 모두 상대가 쓴 파일을 믿지 않는다: 일반 파일인지(심볼릭 링크 거부), 링크 수, 크기, 판, 필드의 형과 범위를 본다.
+하위 폴더(requests·control 등)가 심볼릭 링크이면 읽지도 쓰지도 않는다(작업 폴더 밖에 파일을 만들지 않게).
 심장박동은 벽시계가 아니라 순번으로 본다. 읽는 쪽이 자기 단조 시계로 "순번이 마지막으로 바뀐 때"를 잰다(시계 차이에 흔들리지 않게).
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import secrets
 import stat
 import time
 from pathlib import Path, PurePosixPath
@@ -62,45 +65,137 @@ def parse_key(name: str) -> tuple[int, str] | None:
 
 
 # ---- 파일 ----
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_subdir(root: int, name: str) -> int:
+    """작업 폴더 안의 하위 폴더를 링크를 따라가지 않고 연다. 링크·폴더 아님은 ProtocolError, 없으면 FileNotFoundError."""
+    try:
+        fd = os.open(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=root)
+    except FileNotFoundError:
+        raise
+    except OSError:  # 링크(ELOOP)·폴더 아님(ENOTDIR) 등
+        raise ProtocolError(f"작업 폴더가 올바르지 않습니다: {name}") from None
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise ProtocolError(f"작업 폴더가 올바르지 않습니다: {name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def ensure_dirs(queue: Path) -> None:
-    for d in DIRS:
-        (queue / d).mkdir(parents=True, exist_ok=True, mode=0o700)
+    """작업 폴더와 하위 폴더를 만든다. 하위 폴더가 링크이거나 폴더가 아니면 ProtocolError(디스크 오류 등은 OSError)."""
+    Path(queue).mkdir(parents=True, exist_ok=True, mode=0o700)
+    root = os.open(queue, _DIR_FLAGS)
+    try:
+        for d in DIRS:
+            try:
+                os.mkdir(d, 0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+            os.close(_open_subdir(root, d))
+    finally:
+        os.close(root)
 
 
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    """임시 이름으로 쓴 뒤 rename한다(반쯤 쓴 파일을 읽지 않게)."""
+def _open_parent(path: Path) -> int | None:
+    """path가 든 하위 폴더(DIRS 가운데 하나)를 폴더 fd로 연다. 작업 폴더나 하위 폴더가 없으면 None."""
+    path = Path(path)
+    sub = path.parent.name
+    if sub not in DIRS or not path.name or path.name in (".", ".."):
+        raise ProtocolError("작업 폴더 밖의 경로입니다")
+    try:
+        root = os.open(path.parent.parent, _DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ProtocolError(f"열 수 없는 파일입니다: {e.strerror}") from None
+    try:
+        return _open_subdir(root, sub)
+    except FileNotFoundError:
+        return None
+    finally:
+        os.close(root)
+
+
+def write_json(path: Path, data: dict[str, Any], *, sync: bool = True) -> None:
+    """임시 이름으로 다 쓰고 fsync한 뒤 rename한다(반쯤 쓴 파일을 읽지 않게). 하위 폴더 링크는 ProtocolError.
+    임시 이름은 무작위이고 O_EXCL로 만든다(미리 둔 링크·파일을 열지 않는다). 본문 바이트는 판 1 그대로다.
+    sync=False면 fsync를 건너뛴다(rename은 그대로라 반쯤 쓴 파일은 보이지 않는다). 이벤트 루프에서 자주 쓰고
+    잃어도 다음 주기에 다시 쓰는 파일(busy.json)용이다. 디스크가 바쁠 때 루프가 fsync를 기다리지 않게 한다."""
+    path = Path(path)
     body = json.dumps({"version": VERSION, **data}, ensure_ascii=False).encode("utf-8")
     if len(body) > MAX_BYTES:
         raise ProtocolError("파일이 너무 큽니다")
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    dfd = _open_parent(path)
+    if dfd is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path.parent))
     try:
-        os.write(fd, body)
+        tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
+                     dir_fd=dfd)
+        try:
+            try:
+                view = memoryview(body)
+                while view:
+                    view = view[os.write(fd, view):]
+                if sync:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
     finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        os.close(dfd)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
-    """상대가 쓴 JSON. 없으면 None. 일반 파일이 아니거나 크거나 판이 다르면 ProtocolError."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
+    """상대가 쓴 JSON. 없으면 None. 일반 파일이 아니거나, 링크 수가 1이 아니거나, 크거나, 판이 다르면 ProtocolError.
+    파일·하위 폴더 없음 말고는 OSError를 내지 않는다."""
+    dfd = _open_parent(Path(path))
+    if dfd is None:
         return None
-    except OSError as e:  # 심볼릭 링크(ELOOP) 등
-        raise ProtocolError(f"열 수 없는 파일입니다: {e.strerror}") from None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ProtocolError("일반 파일이 아닙니다")
-        if st.st_size > MAX_BYTES:
-            raise ProtocolError("파일이 너무 큽니다")
-        raw = os.read(fd, MAX_BYTES + 1)
+        try:
+            fd = os.open(Path(path).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError as e:  # 심볼릭 링크(ELOOP) 등
+            raise ProtocolError(f"열 수 없는 파일입니다: {e.strerror}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ProtocolError("일반 파일이 아닙니다")
+            if st.st_nlink != 1:
+                raise ProtocolError("링크 수가 1이 아닌 파일입니다")
+            if st.st_size > MAX_BYTES:
+                raise ProtocolError("파일이 너무 큽니다")
+            chunks, size = [], 0
+            while size <= MAX_BYTES:
+                chunk = os.read(fd, MAX_BYTES + 1 - size)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            if size > MAX_BYTES:
+                raise ProtocolError("파일이 너무 큽니다")
+            raw = b"".join(chunks)
+        except OSError as e:
+            raise ProtocolError(f"열 수 없는 파일입니다: {e.strerror}") from None
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dfd)
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         raise ProtocolError("JSON이 아닙니다") from None
     if not isinstance(data, dict):
         raise ProtocolError("JSON 객체가 아닙니다")

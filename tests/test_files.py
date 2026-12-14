@@ -51,7 +51,7 @@ def test_disabled_rejects_every_file_route(tmp_path, server, tools):
     with Web(tmp_path, server, tools, extensions=REPLAY_EXTENSIONS) as w:  # 다시보기 저장 폴더도 허용 루트다(downloads 확장)
         w.login()
         file_routes = [(m, p) for m, p in all_routes(w.app) if p.startswith("/api/files")]
-        assert len(file_routes) == 7
+        assert len(file_routes) == 8
         for method, path in file_routes:
             if method == "GET":
                 r = w.client.get(path, params={"root": "x", "path": ""})
@@ -320,7 +320,8 @@ def test_field_names_are_shared_with_screen():
     assert {k: tuple(v) for k, v in screen.items()} == files.FIELDS
     from live_recorder.web.routes import files as fm_routes
 
-    models = {"mkdir": fm_routes.MkdirBody, "rename": fm_routes.RenameBody, "move": fm_routes.MoveBody, "delete": fm_routes.DeleteBody}
+    models = {"download_zip": fm_routes.DownloadZipBody, "mkdir": fm_routes.MkdirBody, "rename": fm_routes.RenameBody,
+              "move": fm_routes.MoveBody, "delete": fm_routes.DeleteBody}
     for op, model in models.items():
         assert tuple(model.model_fields) == files.FIELDS[op], op
 

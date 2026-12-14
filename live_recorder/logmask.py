@@ -39,7 +39,7 @@ FIELDS: dict[str, str] = {
     # 모든 줄(logs.JsonFormatter)
     "ts": "code", "level": "code", "logger": "code", "msg": "drop", "tmpl": "template", "exc": "exc",
     # extra로 더하는 필드
-    "event": "code", "channel_id": "channel", "session_id": "keep", "client": "address", "fails": "keep", "header_present": "keep",
+    "event": "code", "channel_id": "channel", "session_id": "keep", "merge_id": "keep", "client": "address", "fails": "keep", "header_present": "keep",
     "error_flag": "keep", "source": "code", "pid": "keep", "rewind": "keep", "kind": "code", "exit_code": "keep",
     "bytes": "keep", "end_reason": "code", "live_id": "live", "result": "code", "reason": "code",
     "notify_event": "code", "status": "code",
@@ -55,6 +55,10 @@ FIELDS: dict[str, str] = {
     "quality_wanted": "code", "codec_prefer": "code", "track_height": "keep", "track_fps": "keep", "track_codec": "code",
     "track_bitrate": "keep", "codec": "code", "codecs": "code", "width": "keep", "height": "keep", "frame_rate": "keep",
     "bandwidth": "keep", "separate_audio": "keep", "start_seq": "keep", "offered": "code",
+    # 일괄 ZIP 다운로드
+    "file_count": "keep", "missing_count": "keep", "disconnected": "keep",
+    # 점 폴더 격리와 파일 없는 기록 보정
+    "path": "keep", "count": "keep",
 }
 
 

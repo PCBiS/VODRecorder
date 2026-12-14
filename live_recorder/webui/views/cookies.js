@@ -8,9 +8,24 @@ function cookieQuery() {
   return cookiePlatform && cookiePlatform !== defaultPlatform ? `?platform=${encodeURIComponent(cookiePlatform)}` : "";
 }
 
+function defaultCookiePlatform() {
+  const usable = usablePlatforms();
+  const def = usable.find((p) => p.id === defaultPlatform);
+  return (def || usable[0] || {}).id || null;
+}
+
 function buildCookieForm() {
-  const p = platformOf(cookiePlatform);
-  if (!p) return;
+  const p = cookiePlatform ? platformOf(cookiePlatform) : null;
+  if (!p) {
+    $("cookie-title").textContent = "켜진 플랫폼이 없습니다";
+    $("cookie-help").textContent = "설정 › 일반 › 플랫폼에서 사용할 플랫폼을 먼저 켜 주십시오.";
+    $("cookie-platform-field").hidden = true;
+    $("cookie-badges").replaceChildren();
+    $("cookie-fields").replaceChildren();
+    $("cookie-check").hidden = true;
+    $("cookie-last").hidden = true;
+    return;
+  }
   const spec = p.credentials;
   $("cookie-title").textContent = spec.title;
   $("cookie-help").textContent = spec.help;
@@ -39,7 +54,6 @@ function buildCookieForm() {
   $("cookie-check").hidden = !spec.checkable;
   $("cookie-last").hidden = !spec.checkable;
   // 유튜브처럼 쿠키 파일 글 전체를 쓰는 플랫폼은 그 플랫폼의 안내(시크릿 창 절차)를 따른다
-  $("cookie-upload-extra").textContent = spec.kind === "file" ? "이 플랫폼은 위 안내의 절차대로 내보낸 파일을 올리십시오." : "";
   $("cookie-upload-result").textContent = "";
 }
 
@@ -59,13 +73,15 @@ function showCookies(state) {
 }
 
 async function loadCookies() {
+  if (!cookiePlatform) { buildCookieForm(); return; }
   const state = await act(() => api("GET", "/api/cookies" + cookieQuery()));
   if (state) showCookies(state);
 }
 
 function bindCookies() {
-  cookiePlatform = defaultPlatform;
+  cookiePlatform = defaultCookiePlatform();
   $("cookie-platform").replaceChildren(...usablePlatforms().map((p) => el("option", { value: p.id, text: p.name })));
+  if (cookiePlatform) $("cookie-platform").value = cookiePlatform;
   buildCookieForm();
   $("cookie-platform").addEventListener("change", (event) => { cookiePlatform = event.target.value; buildCookieForm(); loadCookies(); });
   $("cookie-form").addEventListener("submit", async (event) => {
@@ -102,8 +118,9 @@ function bindCookies() {
     $("cookie-result").textContent = result ? `확인 결과: ${result.label}` : "";
     if (result) loadCookies();
   });
-  $("cookie-clear").addEventListener("click", async () => {
-    if (!confirm("저장한 쿠키를 지울까요?")) return;
+  $("cookie-clear").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    if (!(await inlineConfirm(btn.closest(".row") || btn, "저장한 쿠키를 지울까요?", "지우기", { danger: true, trigger: btn }))) return;
     const state = await act(() => api("DELETE", "/api/cookies" + cookieQuery()), "쿠키를 지웠습니다");
     if (state) showCookies(state);
   });

@@ -70,7 +70,7 @@
 |---|---|---|
 | `ts` | 기록 시각. UTC ISO 8601, 밀리초까지 | 남는다 |
 | `level` | `INFO`·`WARNING`·`ERROR`·`CRITICAL` | 남는다 |
-| `logger` | 로거 이름: `live_recorder.engine`(감시·녹화), `live_recorder.receiver`(녹화 수신 프로세스의 표준 오류 출력), `live_recorder.finalize`(마무리), `live_recorder.notify`(텔레그램), `live_recorder.web`(웹·로그인), `live_recorder.store`(설정 저장소), `live_recorder.replay.store`(downloads 확장의 다시보기 저장소 옮기기. 이름은 그대로 둡니다), `live_recorder.events`(사건 알림), `live_recorder.extensions`(확장 등록), `live_recorder.youtube`(유튜브 플랫폼 모듈의 yt-dlp 글), `live_recorder.ext.<이름>`(확장이 남기는 줄) | 남는다 |
+| `logger` | 로거 이름: `live_recorder.engine`(감시·녹화), `live_recorder.receiver`(녹화 수신 프로세스의 표준 오류 출력), `live_recorder.finalize`(마무리), `live_recorder.merge`(나뉜 녹화 합치기), `live_recorder.maintenance`(점 폴더 격리·파일 없는 기록 점검), `live_recorder.notify`(텔레그램), `live_recorder.web`(웹·로그인), `live_recorder.store`(설정 저장소), `live_recorder.replay.store`(downloads 확장의 다시보기 저장소 옮기기. 이름은 그대로 둡니다), `live_recorder.events`(사건 알림), `live_recorder.extensions`(확장 등록), `live_recorder.youtube`(유튜브 플랫폼 모듈의 yt-dlp 글), `live_recorder.ext.<이름>`(확장이 남기는 줄) | 남는다 |
 | `msg` | 값이 채워진 문장. 파일 이름, 방송 제목, 오류 문장, 도구 출력이 들어 있을 수 있다 | 빠진다 |
 | `tmpl` | 값을 채우기 전의 문장 틀(예: `녹화 시작 %s`). 인자가 있는 호출에만 있다 | 남는다. 인자가 없는 호출의 고정 문장(예: `종료 시작`)도 더 가리기에서는 `tmpl`로 남긴다. 코드에 적힌 고정 문장이 아닌 `msg`(수신기 출력, 값을 미리 채운 문장)는 틀 없이 빠진다 |
 | `exc` | 예외가 있을 때의 전체 traceback. 서버의 파일 경로와 예외 문장(값이 들어 있을 수 있다)이 들어 있다 | 빠지고 `exc_type`(예외 형식 이름, 예: `ValueError`)만 남는다 |
@@ -84,6 +84,7 @@
 | `channel_id` | 채널 ID(치지직은 32자리 16진수). 어느 플랫폼의 채널인지는 `platform`에 있다 | `채널-N`. 묶음 안에서 같은 채널은 모든 파일에서 같은 번호다. 녹화 채널을 채널 목록 순서로 먼저 번호를 매기고(진단 요약의 채널 순서와 같다), 다시보기 채널, 그 밖에 나온 ID 순이다 |
 | `platform` | 채널에 관한 줄의 플랫폼 식별자(예: `chzzk`). 프로그램이 정한 값이다 | 남는다. 식별 정보가 아니고, 빼면 채널 번호가 어느 플랫폼의 것인지 알 수 없다 |
 | `session_id` | 녹화 저장소의 세션 번호(정수) | 남는다 |
+| `merge_id` | 나뉜 녹화 합치기 작업 번호(정수) | 남는다 |
 | `live_id` | 방송 ID(치지직 방송 번호 liveId, 유튜브 영상 ID) | `방송-N` |
 | `client` | 로그인·첫 설정을 한 접속 주소(IPv4·IPv6. 신뢰한 프록시 뒤면 전달된 주소) | `[주소]`(기본 수준에서도 늘 `[주소]`입니다) |
 | `fails` | 같은 채널의 연속 실패 횟수 | 남는다 |
@@ -98,7 +99,7 @@
 | `end_reason` | 세션 종료 사유: `broadcast_end`, `user_stop`, `stalled`, `error`, `server_shutdown` | 남는다 |
 | `result` | 쿠키 확인 결과: `valid`, `expired`, `missing`, `failed` | 남는다 |
 | `reason` | 쿠키 확인을 한 까닭: `daily`(하루 한 번), `button`(화면의 확인 단추). 저장소 옮기기 실패(`store_migration_failed`)에서는 SQLite 예외 형식 이름 | 남는다 |
-| `notify_event` | 텔레그램 알림 종류: `start_failed`, `abnormal_end`, `timemachine_fallback`, `codec_changed`, `finalize_failed`, `disk_low`, `cookie_expired`, `record_start`, `record_end`, `user_stop`, `finalize_done` 등 | 남는다 |
+| `notify_event` | 텔레그램 알림 종류: `start_failed`, `abnormal_end`, `timemachine_fallback`, `codec_changed`, `finalize_failed`, `disk_low`, `cookie_expired`, `record_start`, `record_end`, `user_stop`, `finalize_done`, `merge_done`, `merge_failed` 등 | 남는다 |
 | `status` | 마무리 결과: `done`, `skipped`, `failed`, `pending`. 접근 키 요청(`api_key_request`)에서는 HTTP 결과 코드 | 남는다 |
 | `key_name` | 접근 키에 관리자가 붙인 이름 | 더 가리기의 값 규칙을 따른다 |
 | `key_prefix` | 접근 키 값의 앞 8자(`vr_` + 5자. 키로 쓸 수 없는 길이) | 남는다 |
@@ -122,6 +123,11 @@
 | `channels` | 요청 창구 사건의 감시 중인 채널 수 | 남는다 |
 | `interval` | 요청 창구 사건의 채널 사이 간격(초) | 남는다 |
 | `cycle` | 요청 창구 사건의 한 바퀴 시간(초) | 남는다 |
+| `file_count` | 일괄 ZIP 다운로드(`files_zip_start`·`files_zip_end`)에 담은 파일 수 | 남는다 |
+| `missing_count` | 일괄 ZIP 다운로드에서 잠김·열기 실패로 뺀 파일 수 | 남는다 |
+| `disconnected` | 일괄 ZIP 다운로드가 끝까지 가지 못하고 연결이 끊겼는지(참·거짓) | 남는다 |
+| `path` | 점 폴더 격리(`dotdir_*`)나 파일 없는 기록 점검(`file_missing`·`file_reappeared`)의 대상 경로 | 더 가리기에서 `[파일]`로 바꾼다 |
+| `count` | 파일 없는 기록 정리(`missing_records_cleaned`)에서 지운 기록 수 | 남는다 |
 
 이 표에 없는 필드가 줄에 있으면 더 가리기에서는 빼고 `manifest.json`의 `masked.unknown_field`에 센다.
 
@@ -166,6 +172,13 @@
 | engine | `platform_disabled` | INFO | `플랫폼을 껐다` | — | `platform` |
 | engine | `platform_enable_failed` | WARNING | `플랫폼 켜기 실패: %s` | 자체 점검이 실패한 까닭 | `platform` |
 | engine | `control_exception` | ERROR | `조작 처리 중 예외` | — (`exc`) | — |
+| engine | `maintenance_exception` | ERROR | `기동 시 점 폴더·기록 점검 중 예외`, `점 폴더·기록 점검 중 예외` | — (`exc`) | — |
+| maintenance | `dotdir_quarantined` | INFO | `앱이 만들지 않은 점 폴더를 격리했다: %s (%d bytes)` | 원래 경로, 크기(바이트) | `path`, `bytes`, `result` |
+| maintenance | `dotdir_quarantine_failed` | WARNING | `점 폴더 격리에 실패했다: %s (%s)` | 원래 경로, 실패 사유 코드 | `path`, `bytes`, `result` |
+| maintenance | `dotdir_purged` | INFO | `7일 지난 격리 항목을 삭제했다: %s (%d bytes)` | 원래 경로, 크기(바이트) | `path`, `bytes`, `result` |
+| maintenance | `dotdir_purge_failed` | WARNING | `격리 항목 삭제에 실패했다: %s (%s)` | 원래 경로, 실패 사유 코드 | `path`, `bytes`, `result` |
+| maintenance | `file_missing` | WARNING | `녹화 파일이 없어졌다: %s`, `합본 파일이 없어졌다: %s` | 파일 이름 | `session_id` 또는 `merge_id`, `channel_id`, `platform`, `path` |
+| maintenance | `file_reappeared` | INFO | `없어졌던 녹화 파일이 다시 나타났다: %s`, `없어졌던 합본 파일이 다시 나타났다: %s` | 파일 이름 | `session_id` 또는 `merge_id`, `channel_id`, `platform`, `path` |
 | youtube | `ytdlp_message` | WARNING 또는 INFO | `yt-dlp: %s` | yt-dlp가 낸 경고·오류 문장(최대 300자). 주소가 들어 있을 수 있다(서명·만료 값은 가린다) | — |
 | youtube | `ytdlp_no_js_runtime` | WARNING | `yt-dlp를 자바스크립트 실행기 없이 씁니다(deno를 찾지 못했습니다). 생방송 확인에는 없어도 됩니다` | — (이미지의 deno를 찾지 못했을 때만, 시작할 때 한 번) | — |
 | youtube | `ytdlp_selected` | INFO 또는 WARNING | `yt-dlp 고름: %s %s %s` | 서버가 시작할 때 고른 판, 출처(설치된 기본 판·교체한 판), 까닭 문장 | `reason`(`vendor`·`default`) |
@@ -181,8 +194,19 @@
 | finalize | `lowprio_failed` | WARNING | `변환 우선순위를 낮추지 못했다. 그대로 변환한다: %s` | 실행기 경고 문장 | — |
 | finalize | (없음) | WARNING | `길이 측정 실패 rc=%s %s` | ffprobe 종료코드, 오류 출력 끝 200자 | — |
 | finalize | (없음) | ERROR | `마무리 중 예외 session=%s` | 세션 번호 (`exc`에 traceback) | — |
+| merge | `merge_recovered_done` | INFO | `합치기 최종 이름 변경 후 중단된 작업을 완료 처리했다 merge=%s` | 합치기 번호 | `merge_id` |
+| merge | `merge_recover_failed` | ERROR | `합치기 재시작 복구 실패 merge=%s: %s` | 합치기 번호, 실패 사유 | `merge_id` |
+| merge | `merge_requeued` | INFO | `합치기 작업을 재시작 후 다시 대기열에 넣었다 merge=%s` | 합치기 번호 | `merge_id` |
+| merge | `merge_loop_error` | ERROR | `합치기 작업 루프 오류` | — (`exc`) | — |
+| merge | `merge_auto_enqueued` | INFO | `자동 합치기를 대기열에 넣었다: %s %s` | 채널 ID, 방송 ID | `channel_id`, `platform` |
+| merge | `merge_auto_delete_skipped` | WARNING | `조각 자동 삭제 건너뜀 merge=%s: %s` | 합치기 번호, 건너뛴 사유 | `merge_id` |
+| merge | `merge_auto_deleted` | INFO | `조각 폴더를 자동 삭제했다 merge=%s` | 합치기 번호 | `merge_id` |
+| merge | `merge_done` | INFO | `나뉜 녹화 합치기 완료 merge=%s %s (%d bytes)` | 합치기 번호, 파일 이름, 크기 | `merge_id`, `channel_id`, `platform` |
+| merge | `lowprio_failed` | WARNING | `합치기 우선순위를 낮추지 못했다: %s` | 실행기 경고 문장 | — |
 | notify | `notify_dropped` | WARNING | `알림 대기열이 가득 차 버렸다` | — | `notify_event` |
 | notify | `notify_error` | WARNING | `알림 준비 실패: %s` | 예외 형식 이름 | — |
+| notify | `notify_error` | WARNING | `확장 알림 준비 실패: %s` | 예외 형식 이름 (확장이 보낸 알림) | — |
+| notify | `notify_limited` | WARNING | `확장 알림 상한을 넘어 버렸다: %d초에 %d건` | 창 길이(초), 그 창의 상한 건수 (확장 하나가 상한을 넘을 때 창마다 한 번) | `notify_event` (`ext:<확장 이름>`) |
 | notify | `notify_failed` | WARNING | `알림 전송 실패: %s` | 실패 상세(HTTP 상태·텔레그램 설명. 토큰이 든 주소는 찍지 않는다) | `notify_event` |
 | web | `setup_code_created` | INFO | `첫 설정 코드를 만들었다. 코드는 컨테이너 로그에만 찍었다` | — | — |
 | web | `setup_code_disabled` | WARNING | `설정 코드를 끈 상태입니다. 이 주소에 접속할 수 있는 누구나 관리자 계정을 만들 수 있습니다. 계정을 먼저 만드십시오` | — (환경변수 `LIVE_RECORDER_SETUP_CODE=off`로 켠 채 계정 없이 시작할 때마다) | — |
@@ -198,12 +222,15 @@
 | web | `login_failed`(로그인), `password_check_failed`(비밀번호 변경의 현재 비밀번호) | WARNING | `비밀번호 확인 실패` | — | `client` |
 | web | `password_changed` | INFO | `비밀번호 변경` | — | — |
 | web | `log_export` | INFO | `로그 묶음을 내려 줬다` | — | — |
+| web | `files_zip_start` | INFO | `일괄 다운로드 시작 %s (파일 %d개, 빠진 %d개, %d bytes)` | ZIP 파일 이름, 파일 수, 빠진 수, 전체 바이트 | `file_count`, `missing_count`, `bytes` |
+| web | `files_zip_end` | INFO 또는 WARNING | `일괄 다운로드 끝 %s (파일 %d개, 보낸 %d bytes, 빠진 %d개, 끊김=%s)` | ZIP 파일 이름, 파일 수, 보낸 바이트, 빠진 수, 끊김 여부 | `file_count`, `missing_count`, `bytes`, `disconnected` |
 | web | `api_key_created`, `api_key_revoked` | INFO | `접근 키 발급`, `접근 키 폐기` | — | `key_name`, `key_prefix`(발급은 `scope`도) |
 | web | `api_key_failed` | WARNING | `접근 키 실패` | — (키 값은 남기지 않는다) | `client` |
 | web | `api_key_locked` | WARNING | `접근 키 잠금` | — | `client` |
 | web | `api_keys_revoked_all` | INFO | `접근 키 모두 폐기 %s개` | 폐기한 키 수(비밀번호 변경에서 고른 경우) | — |
 | web | `secret_file_broken` | ERROR | `비밀 파일을 읽지 못함` | — (파일 내용은 남기지 않는다) | — |
 | web | `api_key_request` | INFO | `접근 키 요청 %s %s → %s` | 방법, 경로의 꼴, 결과 코드 | `key_name`, `key_prefix`, `method`, `route`, `status` |
+| web | `missing_records_cleaned` | INFO | `파일 없는 기록을 정리했다: 총 %d건(녹화 %d건, 합치기 %d건)` | 지운 전체·녹화·합치기 수 | `count` |
 | store | `store_backup` | INFO | `저장소를 옮기기 전 사본을 남겼다` | — (사본은 같은 폴더의 `recorder.sqlite3.schema<옛 형식>.bak`, 권한 0600, 한 번만) | `from_version` |
 | store | `store_migrated` | INFO | `저장소를 새 형식으로 옮겼다` | — | `from_version` |
 | store | `store_migration_failed` | ERROR | `저장소를 새 형식으로 옮기지 못했다. 원래대로 두었다` | — (서버는 뜨지 않는다) | `from_version`, `reason` |

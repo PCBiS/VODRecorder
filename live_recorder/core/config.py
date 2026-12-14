@@ -231,6 +231,7 @@ def _choice(choices: Any, what: str):
 # 화면의 날짜·시각 모양(파일 이름 모양과 따로다). 화면(app.js의 formatWhen)이 같은 이름을 안다
 DISPLAY_DATE_SHAPES = ("YYYY-MM-DD", "YYYY.MM.DD", "YYYY/MM/DD", "YY.MM.DD", "MM/DD", "M월 D일")
 DISPLAY_TIME_SHAPES = ("HH:MM", "HH:MM:SS", "오전/오후 H:MM")
+MERGE_PAUSE_MODES = ("global", "channel", "none")
 
 
 # 기본값은 실제 방송을 녹화해 본 값에 맞췄다.
@@ -248,6 +249,10 @@ class Settings:
     rewind_seconds: int = 3600
     remux_enabled: bool = True
     delete_original: bool = True
+    merge_auto: bool = False  # 방송이 끝나면 나뉜 파일 자동 합치기(기본 꺼짐)
+    merge_pause_mode: str = "global"  # 녹화 중 합치기 정지 범위(global|channel|none)
+    merge_fragment_auto_delete: bool = False  # 합친 뒤 남은 조각 자동 삭제(기본 꺼짐)
+    merge_fragment_delete_days: int = 30  # N일 뒤 조각 삭제(기본 30일, 0이면 무제한 보관)
     min_free_bytes: int = 5 * 1024**3
     stall_seconds: int = 120
     finalize_concurrency: int = 2
@@ -268,6 +273,8 @@ class Settings:
     notify_record_end: bool = True
     notify_user_stop: bool = True
     notify_finalize_done: bool = True
+    notify_merge_done: bool = True
+    notify_merge_failed: bool = True
     # 웹
     session_minutes: int = 60  # 쓰지 않은 시간 기준. 0이면 제한 없음
     login_limit_enabled: bool = True
@@ -278,6 +285,8 @@ class Settings:
     fm_readonly: bool = False
     fm_trash: bool = False
     fm_show_hidden: bool = False
+    fm_zip_max_gib: int = 100  # 일괄 ZIP 다운로드 최대 크기(GiB)
+    dotdir_quarantine_enabled: bool = True  # 앱이 만들지 않은 점 폴더 격리(기본 켜짐)
 
     VALIDATORS = {
         "check_interval": _int_range(MIN_CHECK_INTERVAL, 86400),
@@ -290,6 +299,10 @@ class Settings:
         "rewind_seconds": _int_range(0, 3600),
         "remux_enabled": _bool,
         "delete_original": _bool,
+        "merge_auto": _bool,
+        "merge_pause_mode": _choice(MERGE_PAUSE_MODES, "녹화 중 합치기 범위"),
+        "merge_fragment_auto_delete": _bool,
+        "merge_fragment_delete_days": _int_range(0, 36500),  # 0이면 무제한 보관(자동 삭제 안 함)
         "min_free_bytes": _int_range(0, None),
         "stall_seconds": _int_range(5, 3600),
         "finalize_concurrency": _int_range(1, 8),
@@ -300,7 +313,7 @@ class Settings:
         "notify_dedupe_seconds": _int_range(0, 86400),
         **{f"notify_{name}": _bool for name in (
             "start_failed", "abnormal_end", "timemachine_fallback", "codec_changed", "finalize_failed", "disk_low", "cookie_expired",
-            "record_start", "record_end", "user_stop", "finalize_done")},
+            "record_start", "record_end", "user_stop", "finalize_done", "merge_done", "merge_failed")},
         "session_minutes": _int_range(0, 525600),
         "login_limit_enabled": _bool,
         "trusted_proxies": _proxies,
@@ -309,6 +322,8 @@ class Settings:
         "fm_readonly": _bool,
         "fm_trash": _bool,
         "fm_show_hidden": _bool,
+        "fm_zip_max_gib": _int_range(1, 10000),
+        "dotdir_quarantine_enabled": _bool,
     }
 
     @classmethod

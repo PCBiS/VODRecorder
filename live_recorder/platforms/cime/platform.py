@@ -322,6 +322,7 @@ class CimePlatform:
     url_refresh_max = 0.0
     tool_names: tuple[str, ...] = ()  # 외부 도구 없음(자체 점검 없음)
     opt_in = True
+    opt_out = False
 
     def parse_channel(self, text: str) -> str:
         return parse_channel(text)
