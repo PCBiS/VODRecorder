@@ -1,0 +1,25 @@
+# 시청 작업기: Docker에서 이미지를 빌드해 docs/WATCH.md대로 띄워 보고 버립니다.
+# 이미지에 Google Chrome이 들어가므로 어디에도 올리지 않습니다(읽기 권한만 있고 레지스트리에 로그인하지 않습니다).
+name: watch
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false  # 저장소 토큰을 작업 폴더의 git 설정에 남기지 않는다
+      - name: 녹화기 이미지(이 소스로 빌드, 올리지 않음)
+        run: docker build -t ghcr.io/pcbis/vodrecorder:latest .
+      - name: 설치·샌드박스·프록시·켜고 끄기
+        run: python3 .github/watch_check.py

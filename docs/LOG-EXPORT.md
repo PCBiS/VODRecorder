@@ -258,6 +258,15 @@
 | extensions | `extension_skipped` | WARNING | `필요한 확장이 꺼져 있어 켜지 않았다: %s` | 확장 이름 | `extension` |
 | extensions | `extension_stop_failed`, `extension_failed` | ERROR | `확장 종료 중 오류`, `확장 잠금 대상 조회 오류`·`확장 채널 정보 오류` 등 | — (`exc`) | `extension` |
 | store | `filename_pattern_invalid` | WARNING | `저장된 파일명 패턴을 쓸 수 없어 기본 패턴을 쓴다` | — (저장된 값과 까닭은 화면의 설정에 보입니다) | — |
+| ext.chzzk_log_ssalmuk | `watch_link` | INFO, WARNING 또는 ERROR | `작업기 연결 상태: %s`, 작업기 폴더·시청 저장소 경고 문장(열쇠마다 한 번) | 연결 상태 또는 경고 열쇠 | `status`, `reason` |
+| ext.chzzk_log_ssalmuk | `watch_config` | INFO | `시청 설정을 저장했다`, `큐에 설정을 썼다`, `큐의 설정을 이어받았다`, `녹화 채널로 1순위를 다시 만들었다(%s개)`, `옛 시청 채널 %s개를 버리고 녹화 채널로 바꾼다` | 채널 수 | `result`, `source` |
+| ext.chzzk_log_ssalmuk | `watch_rest` | INFO | `쉬기를 걸었다`, `쉬기를 풀었다`, `쉬기가 끝났다`, `작업기 상태의 쉬기를 이어받았다` | — | `result`, `source` |
+| ext.chzzk_log_ssalmuk | `watch_cmd` | INFO | `명령을 보냈다`, `명령 결과를 받았다` | — | `kind`, `result` |
+| ext.chzzk_log_ssalmuk | `watch_cookie` | INFO | `녹화기 치지직 로그인이 있다`·`바뀌었다`·`없어졌다`, `녹화기 로그인을 작업기로 넘겼다`, `작업기가 쿠키를 받았다`, `작업기가 받지 않은 쿠키를 지웠다`, `녹화기 로그인이 없어져 넘기던 쿠키를 거뒀다` | — (쿠키 값은 찍지 않는다) | `result` |
+| ext.chzzk_log_ssalmuk | `watch_follow` | INFO 또는 WARNING | `팔로잉 %s개를 받았다`, `팔로잉을 받지 못했다(%s). 한 시간 뒤 다시 받는다` | 채널 수 또는 결과 코드(응답 본문·쿠키는 찍지 않는다) | `result` |
+| ext.chzzk_log_ssalmuk | `watch_notify` | INFO | `시청 알림` | — | `kind`, `result` |
+| ext.chzzk_log_ssalmuk | `watch_broken` | ERROR | `시청 확장을 시작하지 못했다: %s %s` | 단계, 예외 형식 이름 | `reason` |
+| ext.chzzk_log_ssalmuk | `watch_store` | ERROR | `시청 저장소를 열 수 없다: %s` | 예외 형식 이름(저장소 파일이 깨져 확장이 저장소 없이 뜬 경우) | `reason` |
 
 첫 설정 코드 자체는 로그 파일에 쓰지 않는다. 컨테이너 표준 오류(`docker logs`)에만 한 번 찍힌다. 그 출력은 묶음에 들어가지 않는다.
 

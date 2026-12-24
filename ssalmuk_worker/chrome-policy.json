@@ -1,0 +1,16 @@
+{
+  "ProxySettings": {"ProxyMode": "fixed_servers", "ProxyServer": "ssalmuk-proxy:3128"},
+  "URLBlocklist": [
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "169.254.169.254",
+    "host.docker.internal",
+    "host.containers.internal",
+    "192.168.0.1",
+    "192.168.1.1",
+    "10.0.0.1"
+  ],
+  "QuicAllowed": false,
+  "WebRtcIPHandling": "disable_non_proxied_udp"
+}

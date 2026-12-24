@@ -1,0 +1,160 @@
+/* 시청 확장. 배치만 두고 색·글꼴은 녹화기 토큰을 쓴다 */
+html:has(body[data-view="watch"]),
+body[data-view="watch"] { height: 100%; }
+body[data-view="watch"] { display: flex; flex-direction: column; overflow: hidden; }
+body[data-view="watch"] main {
+  flex: 1; min-height: 0; width: 100%; max-width: 1180px; margin: 0 auto;
+  padding: .9rem 1.25rem 1rem; display: flex; flex-direction: column; overflow: hidden;
+}
+body[data-view="watch"] #view-watch:not([hidden]) {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+#view-watch .watch-head { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin-bottom: .6rem; flex: 0 0 auto; }
+#view-watch .watch-head h1 { font-size: 1.5rem; margin: 0; }
+#view-watch .watch-head-state { flex: 1; min-width: 10rem; }
+#view-watch .watch-head .row { display: flex; gap: .35rem; flex-wrap: wrap; }
+#view-watch .banner.inline { margin: 0 0 .5rem; padding: .5rem .85rem; flex: 0 0 auto; }
+#view-watch .watch-rec-note { margin: 0 0 .45rem; font-size: .82rem; flex: 0 0 auto; }
+#view-watch .subtabs { margin-bottom: .7rem; align-self: flex-start; flex: 0 0 auto; }
+
+.watch-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .7rem; }
+.watch-panel[hidden] { display: none; }
+.watch-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .6rem; flex: 0 0 auto; }
+.watch-strip .panel { margin: 0; padding: .7rem .9rem; min-width: 0; }
+.watch-strip h3 { margin: 0 0 .15rem; font-size: .8rem; color: var(--muted); font-weight: 600; }
+.watch-strip-big { font-size: 1.05rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-strip-big.ok { color: var(--live); }
+.watch-strip-big.warn { color: var(--warn); }
+.watch-strip-big.bad { color: var(--rec); }
+.watch-strip-sub { font-size: .8rem; color: var(--muted); margin-top: .15rem; overflow-wrap: anywhere; }
+.watch-strip-sub.ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#watch-hour-slots { margin-top: .3rem; }
+
+.watch-box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: .8rem 1rem; min-width: 0; }
+.watch-box h2 { margin: 0 0 .5rem; font-size: .95rem; }
+.watch-worker-bar { padding: .6rem 1rem; flex: 0 0 auto; }
+.watch-kv { display: flex; justify-content: space-between; align-items: center; gap: .25rem .8rem; flex-wrap: wrap; font-size: .88rem; padding: .12rem 0; }
+.watch-kv > span:last-child { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.watch-table-box { padding: 0; display: flex; flex-direction: column; }
+.watch-table-note { margin: 0; padding: .5rem .8rem; border-top: 1px solid var(--line); font-size: .82rem; flex: 0 0 auto; }
+.watch-scroll { flex: 1; min-height: 0; overflow: auto; }
+.watch-scroll .table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+#view-watch .table td, #view-watch .table th { padding: .4rem .7rem; }
+#view-watch .watch-nowrap td, #view-watch .watch-nowrap th { white-space: nowrap; }
+#view-watch .watch-log-table th:not(:last-child),
+#view-watch .watch-log-table td:not(:last-child) { white-space: nowrap; }
+#view-watch .watch-log-table td:last-child { overflow-wrap: anywhere; }
+
+.watch-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 15rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: .7rem; }
+.watch-cols-act { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+.watch-cols > * { min-height: 0; display: flex; flex-direction: column; }
+.watch-col-fill { min-height: 0; display: flex; flex-direction: column; }
+.watch-bal-meta { font-weight: 400; font-size: .8rem; }
+.watch-bal-list { flex: 1 1 auto; min-height: 4rem; }
+.watch-daily-head { margin: .8rem 0 .4rem !important; display: flex; align-items: center; gap: .4rem; flex: 0 0 auto; }
+.watch-daysel { font-size: .8rem; padding: .1rem .35rem; width: auto; min-height: 0 !important; }
+.watch-daily-box { flex: 0 1 7.5rem; min-height: 3.5rem; }
+.watch-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; margin: 0; font-family: inherit; }
+
+.watch-filters { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; flex: 0 0 auto; }
+.watch-filters label { display: flex; align-items: center; gap: .45rem; margin: 0; white-space: nowrap; }
+.watch-filters select { width: auto; min-height: 2.1rem; padding: .25rem .6rem; }
+.watch-filters .watch-grow, .watch-grow { flex: 1; }
+.watch-pager { display: flex; justify-content: space-between; align-items: center; gap: .5rem; font-size: .82rem; color: var(--muted); padding: .4rem .8rem; border-top: 1px solid var(--line); flex: 0 0 auto; }
+.watch-pager .row { gap: .35rem; }
+
+.watch-act-card { display: flex; flex-direction: column; gap: .5rem; min-height: 0; }
+.watch-note-sm { font-size: .8rem; flex: 0 0 auto; }
+.watch-note-xs { font-size: .78rem; margin: 0; flex: 0 0 auto; }
+.watch-shot-box { flex: 1; min-height: 0; display: grid; place-items: center; background: var(--surface-2); border: 1px dashed var(--line); border-radius: var(--radius); color: var(--muted); overflow: hidden; padding: .25rem; }
+.watch-shot-img { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; border-radius: 6px; min-height: 0; min-width: 0; }
+.watch-dev { border-top: 1px solid var(--line); padding-top: .5rem; flex: 0 0 auto; }
+.watch-dev h3 { margin: 0 0 .35rem; font-size: .82rem; color: var(--muted); }
+.watch-dev select { width: auto; min-height: 2rem; padding: .2rem .5rem; }
+
+.watch-pin { width: 32px; height: 32px; border-radius: 10px; border: 1px solid transparent; background: none; color: var(--muted); display: inline-grid; place-items: center; cursor: pointer; padding: 0; }
+.watch-pin svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.watch-pin:hover { color: var(--ink); background: var(--idle-bg); border-color: var(--line); }
+.watch-pin.on { color: var(--accent); background: var(--ok-bg); }
+.watch-pin.on svg { fill: currentColor; }
+#watch-channels .table td:last-child { width: 1%; text-align: center; padding-top: .2rem; padding-bottom: .2rem; }
+
+.watch-lv { display: inline-flex; align-items: center; gap: .35rem; font-size: .8rem; font-weight: 600; border-radius: var(--radius-pill); padding: .1rem .55rem; white-space: nowrap; }
+.watch-lv::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
+.watch-lv.on { color: var(--live); background: var(--live-bg); }
+.watch-lv.unknown { color: var(--idle-y); background: var(--idle-y-bg); }
+.watch-lv.off { color: var(--rec); background: var(--rec-bg); }
+
+.watch-line { display: block; }
+.watch-current td { background: var(--ok-bg); }
+.watch-off td { color: var(--muted); }
+.watch-chan { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.watch-chan code { font-size: .8rem; color: var(--muted); }
+
+@media (max-width: 800px) {
+  .watch-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .watch-cols { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .watch-cols-act { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+  .watch-balances .watch-bal-list { max-height: 7.5rem; }
+  .watch-balances .watch-daily-box { max-height: 4.5rem; flex-basis: auto; }
+}
+@media (max-width: 640px) {
+  body[data-view="watch"] main { padding: .75rem 1rem .85rem; }
+  #view-watch .subtabs { width: 100%; }
+  #view-watch .subtab { flex: 1 1 auto; padding: .35rem .5rem; font-size: .85rem; }
+}
+
+/* 채널 카드 펼친 창의 시청 칸(게이지 판·5분 시간표·그림). 배치는 중심부 격자, 여기는 칸 안의 모양만 */
+.expand-board.watch-gauge-flat { grid-template-columns: minmax(0, 1fr); }
+.watch-ring { position: relative; width: 96px; height: 96px; display: grid; place-items: center; }
+.watch-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.watch-ring-track { stroke: var(--track); }
+.watch-ring-bar { stroke: var(--live); }
+.watch-ring-v { position: absolute; text-align: center; line-height: 1.1; }
+.watch-ring-n { font-size: 1.3rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.watch-ring-n small { font-size: .55em; color: var(--muted); }
+.watch-gauge-text { display: grid; gap: 4px; align-content: center; }
+.watch-gauge-line { font-weight: 400; }
+.watch-pill { justify-self: start; display: inline-flex; align-items: center; font-size: .8rem; font-weight: 600; border-radius: var(--radius-pill); padding: .1rem .55rem; white-space: nowrap; }
+.watch-pill.ok { background: var(--live-bg); color: var(--live); }
+.watch-pill.warn { background: var(--warn-bg); color: var(--warn); }
+.watch-pill.off { background: var(--idle-bg); color: var(--muted); }
+.watch-slot-head { display: flex; justify-content: space-between; gap: .6rem; margin-bottom: 6px; }
+.watch-slot-note { font-weight: 400; }
+.watch-slots { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; }
+.watch-slots i { height: 10px; border-radius: 3px; background: var(--track); }
+.watch-slots i.on { background: var(--live); }
+.watch-slots i.now { background: transparent; outline: 1.5px dashed var(--live); outline-offset: -1.5px; }
+.watch-expand-shot { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.expand.narrow .watch-ring { width: 76px; height: 76px; }
+.expand.squeeze .watch-ring { width: 72px; height: 72px; }
+/* 설정 > 시청의 1순위·2순위 목록 */
+.watch-sub { margin: .9rem 0 .2rem; font-size: .95rem; }
+.watch-chan .grow { flex: 1; }
+.watch-rank { min-width: 1.6rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.watch-chan-name { font-weight: 600; }
+.watch-collect { margin: 0; }
+.watch-off .watch-chan-name { color: var(--muted); }
+.watch-follow-box summary { cursor: pointer; margin: .3rem 0; }
+#spanel-watch .subtabs { margin-bottom: .6rem; }
+#spanel-watch .panel { padding: .85rem 1.05rem; margin-bottom: .75rem; }
+#spanel-watch #watch-set-worker,
+#spanel-watch .watch-set-panel > form.panel { margin-bottom: 0; }
+#watch-set-broken, #watch-set-applied { margin: 0 0 .45rem; }
+.watch-set-scroll {
+  max-height: clamp(7.5rem, 20vh, 11.5rem); overflow: auto; margin-bottom: .65rem;
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 0 .7rem .45rem;
+}
+.watch-set-head {
+  position: sticky; top: 0; background: var(--surface); z-index: 1;
+  padding: .45rem 0 .25rem; border-bottom: 1px solid var(--line); margin-bottom: .25rem;
+}
+.watch-set-head .watch-sub { margin: 0 0 .15rem; }
+/* 2순위 팔로우 목록 칸은 1순위보다 약 90px 더 높게 */
+.watch-set-scroll.watch-set-follow-scroll { max-height: clamp(12.5rem, 28vh, 16.5rem); }
+.watch-set-head p { margin: 0 0 .2rem; font-size: .85rem; }
+#watch-set-channels .grid { margin-top: .2rem; }
+@media (max-width: 640px) {
+  #spanel-watch .subtabs { width: 100%; }
+  #spanel-watch .subtab { flex: 1 1 auto; padding: .35rem .5rem; font-size: .85rem; }
+}

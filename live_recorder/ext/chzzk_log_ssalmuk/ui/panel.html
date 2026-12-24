@@ -1,0 +1,81 @@
+    <div id="spanel-watch" class="subpanel" role="tabpanel" aria-labelledby="stab-watch" tabindex="0" hidden>
+      <form id="watch-set-form" hidden></form>
+      <p id="watch-set-broken" class="banner inline" role="alert" hidden></p>
+      <p id="watch-set-applied" class="muted" role="status"></p>
+      <nav id="watch-set-tabs" class="subtabs" role="tablist" aria-label="시청 설정 항목">
+        <button type="button" id="watch-set-stab-login" class="subtab" role="tab" aria-selected="true" tabindex="0" aria-controls="watch-set-spanel-login">로그인·작업기</button>
+        <button type="button" id="watch-set-stab-channels" class="subtab" role="tab" aria-selected="false" tabindex="-1" aria-controls="watch-set-spanel-channels">시청 채널</button>
+        <button type="button" id="watch-set-stab-mode" class="subtab" role="tab" aria-selected="false" tabindex="-1" aria-controls="watch-set-spanel-mode">시청 방식</button>
+        <button type="button" id="watch-set-stab-notify" class="subtab" role="tab" aria-selected="false" tabindex="-1" aria-controls="watch-set-spanel-notify">알림</button>
+      </nav>
+      <div id="watch-set-spanel-login" class="watch-set-panel" role="tabpanel" aria-labelledby="watch-set-stab-login" tabindex="0">
+        <section id="watch-set-login" class="panel">
+          <h2>로그인</h2>
+          <p class="muted">녹화기의 치지직 로그인(쿠키 탭)을 그대로 씁니다. 바꾸면 작업기에 자동으로 넘깁니다. 로그인이 없으면 시청을 멈춥니다.</p>
+          <div id="watch-set-login-rows" class="watch-lines"></div>
+          <div class="row"><a class="btn small" href="#cookies">쿠키 탭으로</a></div>
+        </section>
+        <section id="watch-set-worker" class="panel">
+          <h2>작업기</h2>
+          <div id="watch-set-worker-rows" class="watch-lines"></div>
+        </section>
+      </div>
+      <div id="watch-set-spanel-channels" class="watch-set-panel" role="tabpanel" aria-labelledby="watch-set-stab-channels" tabindex="0" hidden>
+        <form id="watch-set-channels" class="panel" autocomplete="off">
+          <h2>시청 채널</h2>
+          <div class="watch-set-scroll">
+            <div class="watch-set-head">
+              <h3 class="watch-sub">1순위: 녹화 채널</h3>
+              <p class="muted">치지직 녹화 채널 중 자동 녹화가 켜진 채널을 녹화 화면 순서대로 씁니다.<br>채널마다 통나무 모으기를 끌 수 있습니다(채널 수정 창에도 있습니다).</p>
+              <p id="watch-set-group-note" class="muted"></p>
+            </div>
+            <div id="watch-set-group" class="watch-lines"></div>
+          </div>
+          <div class="watch-set-scroll watch-set-follow-scroll">
+            <div class="watch-set-head">
+              <h3 class="watch-sub">2순위: 팔로우한 채널</h3>
+              <label class="check"><input id="watch-set-include-followings" type="checkbox">팔로우한 채널도 후보에 넣기</label>
+              <p id="watch-set-follow-note" class="muted"></p>
+            </div>
+            <details id="watch-set-follow-box" class="watch-follow-box"><summary>팔로우 목록</summary><div id="watch-set-follow" class="watch-lines"></div></details>
+          </div>
+          <div class="grid">
+            <label>고정 채널<select id="watch-set-pin"></select></label>
+            <label>고정 채널이 방송을 켜면<select id="watch-set-pin-switch"><option value="immediate">바로 옮김(보이는 1시간 보상은 받고)</option><option value="instant">바로 옮김(보상도 누르지 않음)</option><option value="preempt">아래 "옮기기" 설정을 따름</option></select></label>
+          </div>
+          <div class="row form-actions"><button class="btn primary" type="submit">이 묶음 저장</button><span id="watch-set-channels-result" class="muted"></span></div>
+        </form>
+      </div>
+      <div id="watch-set-spanel-mode" class="watch-set-panel" role="tabpanel" aria-labelledby="watch-set-stab-mode" tabindex="0" hidden>
+        <form id="watch-set-mode" class="panel" autocomplete="off">
+          <h2>시청 방식</h2>
+          <div class="grid">
+            <label>화질<select id="watch-set-quality"><option value="lowest">360p(기본)</option><option value="144p-rewrite">144p(시험용)</option></select></label>
+            <label>시청 시간대<input id="watch-set-active-hours" spellcheck="false" placeholder="00:00-24:00"></label>
+            <label>옮기기<select id="watch-set-preempt"><option value="after_claim">1시간 보상을 받은 뒤 옮김</option><option value="immediate">바로 옮김</option><option value="never">옮기지 않음</option></select></label>
+            <label>음량(0~1)<input id="watch-set-volume" type="number" min="0" max="1" step="0.01"></label>
+            <label class="check span2"><input id="watch-set-claim-others" type="checkbox">1시간 보상 외 다른 보상도 받기</label>
+            <label class="check span2"><input id="watch-set-paused" type="checkbox">시청 멈춤(풀 때까지)</label>
+            <p class="muted span2">쉬기와 달리 시간이 지나도 풀리지 않습니다.</p>
+          </div>
+          <div class="row form-actions"><button class="btn primary" type="submit">이 묶음 저장</button><span id="watch-set-mode-result" class="muted"></span></div>
+        </form>
+      </div>
+      <div id="watch-set-spanel-notify" class="watch-set-panel" role="tabpanel" aria-labelledby="watch-set-stab-notify" tabindex="0" hidden>
+        <form id="watch-set-notify" class="panel" autocomplete="off">
+          <h2>알림</h2>
+          <div class="grid">
+            <label class="check span2"><input id="watch-set-notify-hourly" type="checkbox">1시간 보상 받음</label>
+            <label class="check span2"><input id="watch-set-notify-hour-lost" type="checkbox">보상 만료·사라짐</label>
+            <label class="check span2"><input id="watch-set-notify-hour-elsewhere" type="checkbox">다른 기기에서 받으세요</label>
+            <label class="check span2"><input id="watch-set-notify-accrual" type="checkbox">적립 정지·재개</label>
+            <label>일일 요약 시각<input id="watch-set-daily-summary" spellcheck="false" placeholder="00:05"></label>
+            <p class="muted">비우면 일일 요약을 만들지 않습니다.</p>
+            <label class="check span2"><input id="watch-set-daily-notify" type="checkbox">일일 요약 알림 보내기</label>
+          </div>
+          <p class="muted">로그인 필요, 버튼 깨짐, 복구 실패, 작업기 응답 없음은 늘 알립니다. 텔레그램 설정은 설정 &gt; 알림을 따릅니다.</p>
+          <p id="watch-set-notify-off" class="field-note" hidden>설정 &gt; 알림에서 알림이 꺼져 있어 보내지 않습니다.</p>
+          <div class="row form-actions"><button class="btn primary" type="submit">이 묶음 저장</button><span id="watch-set-notify-result" class="muted"></span></div>
+        </form>
+      </div>
+    </div>

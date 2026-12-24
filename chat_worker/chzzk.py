@@ -34,7 +34,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def fetch(url, cookie=None):
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    opener.addheaders = [("User-Agent", "VODRecorder-Chat/0.4.0"), ("Accept", "application/json")]
+    opener.addheaders = [("User-Agent", "VODRecorder-Chat/0.4.1"), ("Accept", "application/json")]
     if cookie:
         opener.addheaders.append(("Cookie", cookie))
     try:

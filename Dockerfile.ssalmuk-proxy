@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+# 시청 작업기 거름 프록시. 사설·루프백 목적지와 80·443 밖 포트를 거부한다. 캐시·로그 파일 없음.
+# 기반 이미지는 작업기(Dockerfile.ssalmuk)·녹화기와 같은 태그·다이제스트에 Debian squid를 깐다. 빌드할 때마다 REFRESH 값을 바꾼다.
+#   docker build --pull --build-arg REFRESH=$(date +%Y%m%d) -f Dockerfile.ssalmuk-proxy -t vodrecorder-watch-proxy:local .
+# 실행: 비루트(proxy, uid/gid 13), read_only, cap_drop ALL, no-new-privileges, tmpfs /tmp·/run, 볼륨·공개 포트 없음.
+ARG PYTHON_IMAGE=python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM ${PYTHON_IMAGE}
+ARG REFRESH=
+ENV DEBIAN_FRONTEND=noninteractive
+RUN echo "REFRESH=${REFRESH}" && apt-get update && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends squid \
+ && rm -rf /var/lib/apt/lists/* \
+ && squid -v | head -1 | tee /usr/share/squid-version.txt \
+ && test "$(id -u proxy):$(id -g proxy)" = "13:13"
+COPY ssalmuk_proxy/squid.conf /etc/squid/squid.conf
+COPY ssalmuk_proxy/parse_check.sh /usr/local/lib/ssalmuk-proxy/parse_check.sh
+# 설정 검사: rc와 ACL 겹침 경고(is a subnetwork of·is ignored)를 따로 보고, 허용 밖 경고가 있으면 빌드를 멈춘다
+RUN chmod 0644 /etc/squid/squid.conf && chmod 0755 /usr/local/lib/ssalmuk-proxy/parse_check.sh \
+ && sh /usr/local/lib/ssalmuk-proxy/parse_check.sh /etc/squid/squid.conf \
+ && grep -q '^max_filedescriptors 4096$' /etc/squid/squid.conf \
+ && grep -q '^shutdown_lifetime 2 seconds$' /etc/squid/squid.conf \
+ && ! grep -qi 'ffff:' /etc/squid/squid.conf
+USER proxy:proxy
+STOPSIGNAL SIGTERM
+# 상태 검사(Podman OCI 형식은 HEALTHCHECK를 버리므로 compose에도 적는다)
+HEALTHCHECK --interval=60s --timeout=10s --retries=3 CMD ["squid", "-k", "check", "-f", "/etc/squid/squid.conf"]
+ENTRYPOINT ["squid", "-N", "-f", "/etc/squid/squid.conf"]

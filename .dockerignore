@@ -16,3 +16,5 @@ compose.*.yaml
 /data
 /logs
 /recordings
+/watchq
+/watch-data

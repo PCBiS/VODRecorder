@@ -111,7 +111,7 @@ def test_cooldown_is_shared_and_counts_down():
     assert _node()["cool"] == [True, False, 30, 1, False, True, 30, 10, False]
 
 
-# ---- 브라우저(확장 없음: 공개판과 같은 화면) ----
+# ---- 브라우저(확장 없음: 작업기를 붙이지 않은 화면) ----
 CH = "ab" * 16
 
 

@@ -252,6 +252,7 @@ BUILTIN: dict[str, str] = {
     "cime_media": "live_recorder.ext.cime_media.extension",
     "chzzk_chat": "live_recorder.ext.chzzk_chat.extension",
     "reencode": "live_recorder.ext.reencode.extension",
+    "chzzk_log_ssalmuk": "live_recorder.ext.chzzk_log_ssalmuk.extension",
 }
 _known: dict[str, Extension] = {}
 

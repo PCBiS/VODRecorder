@@ -40,6 +40,20 @@
 - **라이선스 전문**: 작업기 이미지 안의 `/usr/share/licenses/ffmpeg/`에 `COPYING.GPLv2`와 `LICENSE.md`가, `/usr/share/doc/<패키지>/copyright`에 각 라이브러리의 고지가 있습니다.
 - 작업기는 녹화기와 별도 프로그램(별도 컨테이너)이며 녹화기 코드와 섞이지 않습니다. VOD Recorder 자체의 라이선스(Unlicense)는 바뀌지 않습니다.
 
+## 치지직 자동 시청 작업기 이미지 (직접 빌드)
+
+자동 시청을 쓸 때만 직접 빌드하는 이미지 두 개입니다. 저장소는 이 이미지를 올리지 않습니다. 녹화기 이미지에는 아래 소프트웨어가 들어가지 않습니다.
+
+| 구성요소 | 위치 | 라이선스 |
+|---|---|---|
+| Google Chrome | 작업기 이미지 | Google Chrome 서비스 약관. **재배포할 수 없습니다.** 빌드할 때 Google 저장소에서 받습니다 |
+| 시청 핵심 소스 | `vendor/chzzk-log-ssalmuk/`, 이미지의 `/opt/ssalmuk/lib/chzzk_log_ssalmuk` | [MIT](../vendor/chzzk-log-ssalmuk/LICENSE). 이미지의 `/usr/share/licenses/chzzk-log-ssalmuk/`에도 있습니다 |
+| Playwright(파이썬) | 작업기 이미지 | Apache-2.0. 꾸러미에 든 Node.js와 드라이버의 고지는 꾸러미 안에 있습니다 |
+| greenlet | 작업기 이미지 | MIT, PSF-2.0 |
+| Xvfb, PulseAudio, tini, Noto CJK 글꼴 | 작업기 이미지 | Debian 꾸러미. 각 고지는 이미지의 `/usr/share/doc/<패키지>/copyright` |
+| Squid | 프록시 이미지 | GPL 2 이상. Debian 꾸러미 |
+| `seccomp/chrome-docker.json` | 저장소(이미지에 넣지 않음) | Apache-2.0(`seccomp/LICENSE-Apache-2.0`). moby 프로젝트의 Docker 기본 seccomp 프로필에 규칙 하나를 더했습니다 |
+
 ## 기반 이미지 (Debian, Python)
 
 이미지는 Docker 공식 이미지 `python:3.15.2-slim-trixie`를 바탕으로 합니다. 여기에는 Debian 13의 기본 패키지(GNU C 라이브러리, coreutils, bash, OpenSSL, zlib 등)와 CPython이 들어 있습니다. 이미지를 만들 때 `apt-get upgrade`로 그 시점까지 나온 Debian 보안 갱신을 받습니다.

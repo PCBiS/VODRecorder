@@ -1,0 +1,76 @@
+# 치지직 자동 시청(통나무 파워) 작업기. 쓰기 전에 docs/WATCH.md의 경고를 읽어 주십시오.
+#   mkdir -m 700 watchq watch-data && sudo chown 10001:10001 watchq watch-data
+#   docker compose -f compose.yaml -f compose.watch.yaml build --pull --build-arg REFRESH=$(date +%Y%m%d) ssalmuk-worker ssalmuk-proxy
+#   docker compose -f compose.yaml -f compose.watch.yaml up -d
+# 이미지에 Google Chrome이 들어갑니다. 재배포가 허락되지 않으므로 레지스트리에 올리지 말고 쓰는 곳에서 빌드합니다.
+# linux/amd64 전용, Docker 28 이상. rootless Podman은 compose.watch.podman.yaml을 씁니다.
+services:
+  vodrecorder:
+    environment:
+      SSALMUK_WORKER_QUEUE: /watchq
+    volumes:
+      - ./watchq:/watchq
+
+  ssalmuk-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.ssalmuk
+    image: vodrecorder-watch:local
+    pull_policy: never
+    platform: linux/amd64
+    restart: unless-stopped
+    user: "10001:10001"           # 녹화기와 같은 사용자. 다르면 /watchq의 파일을 서로 읽지 못합니다. root로 바꾸지 않습니다
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    shm_size: "1gb"
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.5                     # CPU가 1개인 호스트면 1로 낮춥니다
+    cpu_shares: 128               # 녹화기에 CPU를 먼저 내어 줍니다
+    pids_limit: 384
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp/chrome-docker.json   # Chrome 샌드박스용(seccomp/README.md). unconfined로 바꾸지 않습니다
+    environment:
+      TZ: Asia/Seoul
+      # 두 이름을 모두 둡니다. HTTP_PROXY·ALL_PROXY·NO_PROXY를 더하면 작업기가 뜨지 않습니다
+      HTTPS_PROXY: "http://ssalmuk-proxy:3128"
+      https_proxy: "http://ssalmuk-proxy:3128"
+    volumes:
+      - ./watch-data:/data        # 네이버 로그인 쿠키와 로그인된 Chrome 프로필. 비밀번호처럼 다룹니다
+      - ./watchq:/watchq
+    networks: [watch_int]         # 바깥으로 나가는 길은 아래 프록시뿐입니다. 다른 망을 더하지 않습니다
+    depends_on: [ssalmuk-proxy]
+    stop_grace_period: 120s
+
+  # 사설·루프백 주소와 80·443 밖의 포트를 거부하는 프록시. 작업기가 내부망에 닿지 못하게 합니다
+  ssalmuk-proxy:                  # 이름을 바꾸지 않습니다(Chrome 정책 파일이 이 이름을 씁니다)
+    build:
+      context: .
+      dockerfile: Dockerfile.ssalmuk-proxy
+    image: vodrecorder-watch-proxy:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+      - /run:size=8m,mode=1777
+    mem_limit: 128m
+    pids_limit: 32
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "2"}
+    networks: [watch_int, watch_ext]
+    stop_grace_period: 15s
+
+networks:
+  watch_int:
+    internal: true
+    driver_opts:
+      # 호스트에도 이 망의 주소를 두지 않습니다. 작업기가 호스트에서 열린 서비스에 닿지 못합니다(Docker 28 이상)
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  watch_ext: {}

@@ -1,0 +1,135 @@
+  <section id="view-watch" class="view" data-boot-hide hidden>
+    <div class="watch-head">
+      <h1 id="watch-title">시청</h1>
+      <span id="watch-state" class="watch-head-state muted"></span>
+      <div class="row">
+        <button class="btn small" id="watch-rest-1" type="button">쉬기 1시간</button>
+        <button class="btn small" id="watch-rest-2" type="button">2시간</button>
+        <button class="btn small" id="watch-rest-4" type="button">4시간</button>
+        <button class="btn small" id="watch-rest-clear" type="button" hidden>쉬기 풀기</button>
+        <button class="btn small" id="watch-refresh" type="button">새로 보기</button>
+      </div>
+    </div>
+    <div id="watch-rest-banner" class="banner inline" role="status" hidden>
+      <span id="watch-rest-text"></span><span id="watch-rest-chrome" class="watch-line"></span><span id="watch-rest-error" class="watch-line"></span>
+    </div>
+    <div id="watch-alert" class="banner inline" role="alert" hidden></div>
+    <p id="watch-recording" class="muted watch-rec-note" hidden></p>
+
+    <div id="watch-subtabs" class="subtabs" role="tablist" aria-label="시청 분류">
+      <button class="subtab" id="watch-stab-now" type="button" role="tab" data-wstab="now" aria-controls="watch-spanel-now" aria-selected="true" tabindex="0">현황</button>
+      <button class="subtab" id="watch-stab-gain" type="button" role="tab" data-wstab="gain" aria-controls="watch-spanel-gain" aria-selected="false" tabindex="-1">적립</button>
+      <button class="subtab" id="watch-stab-log" type="button" role="tab" data-wstab="log" aria-controls="watch-spanel-log" aria-selected="false" tabindex="-1">기록</button>
+      <button class="subtab" id="watch-stab-act" type="button" role="tab" data-wstab="act" aria-controls="watch-spanel-act" aria-selected="false" tabindex="-1">화면·동작</button>
+    </div>
+
+    <section class="watch-panel subpanel" id="watch-spanel-now" role="tabpanel" aria-labelledby="watch-stab-now" tabindex="0">
+      <div class="watch-strip">
+        <div class="panel"><h3>지금 보는 채널</h3><div id="watch-now-name" class="watch-strip-big">-</div><div id="watch-now-sub" class="watch-strip-sub"></div></div>
+        <div class="panel"><h3>상태</h3><div id="watch-state-big" class="watch-strip-big">-</div><div id="watch-state-sub" class="watch-strip-sub"></div></div>
+        <div class="panel"><h3>1시간 보상</h3><div id="watch-hour-big" class="watch-strip-big">-</div><div id="watch-hour-slots" class="watch-slots" hidden></div><div id="watch-hour-sub" class="watch-strip-sub"></div></div>
+        <div class="panel"><h3>오늘</h3><div id="watch-today-big" class="watch-strip-big">-</div><div id="watch-today-sub" class="watch-strip-sub"></div></div>
+      </div>
+      <div class="watch-box watch-worker-bar">
+        <div class="watch-kv"><span>로그인·작업기</span><span id="watch-worker-line">-</span></div>
+      </div>
+      <div id="watch-channels" class="watch-box watch-scroll watch-table-box">
+        <table class="table">
+          <thead><tr><th>구분</th><th>이름</th><th>방송</th><th>시청자</th><th>잔액</th><th>순위</th><th></th></tr></thead>
+          <tbody id="watch-channels-body"></tbody>
+        </table>
+        <p id="watch-channels-note" class="muted watch-table-note" hidden></p>
+      </div>
+    </section>
+
+    <section class="watch-panel subpanel" id="watch-spanel-gain" role="tabpanel" aria-labelledby="watch-stab-gain" tabindex="0" hidden>
+      <div class="watch-cols">
+        <div class="watch-box watch-balances">
+          <h2>채널별 잔액 <span id="watch-balance-head" class="muted watch-bal-meta"></span></h2>
+          <div id="watch-balance-top" class="watch-scroll watch-bal-list"></div>
+          <h2 class="watch-daily-head">일일 요약 <select id="watch-daily-day" class="watch-daysel" aria-label="일일 요약 날짜"></select></h2>
+          <div id="watch-daily" class="watch-scroll watch-daily-box">
+            <pre id="watch-daily-text" class="watch-pre"></pre>
+            <p id="watch-daily-watched" class="muted"></p>
+          </div>
+        </div>
+        <div class="watch-box watch-table-box watch-col-fill">
+          <div id="watch-gain-wrap" class="watch-scroll">
+            <table class="table">
+              <thead><tr><th>시각</th><th>채널</th><th>종류</th><th>늘어난 양</th><th>잔액</th></tr></thead>
+              <tbody id="watch-gain-body"></tbody>
+            </table>
+          </div>
+          <div class="watch-pager">
+            <span id="watch-gain-count" class="muted"></span>
+            <div class="row">
+              <button class="btn small" id="watch-gain-latest" type="button" hidden>최근으로</button>
+              <button class="btn small" id="watch-gain-prev" type="button" hidden>이전 50줄</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="watch-panel subpanel" id="watch-spanel-log" role="tabpanel" aria-labelledby="watch-stab-log" tabindex="0" hidden>
+      <div class="watch-filters">
+        <label class="muted">묶음 <select id="watch-log-group">
+          <option value="">전체</option><option value="gain">적립·보상</option><option value="accrual">적립 정지</option>
+          <option value="channel">채널 상태</option><option value="session">세션</option><option value="maint">정비·오류</option>
+          <option value="notify">알림</option><option value="worker">작업기</option>
+        </select></label>
+        <span id="watch-log-count" class="muted watch-grow"></span>
+        <div class="row">
+          <button class="btn small" id="watch-log-latest" type="button" hidden>최근으로</button>
+          <button class="btn small" id="watch-log-prev" type="button" hidden>이전 50줄</button>
+        </div>
+      </div>
+      <div id="watch-log" class="watch-box watch-scroll watch-table-box">
+        <table class="table watch-log-table">
+          <thead><tr><th>시각</th><th>종류</th><th>채널</th><th>양</th><th>요약</th></tr></thead>
+          <tbody id="watch-log-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="watch-panel subpanel" id="watch-spanel-act" role="tabpanel" aria-labelledby="watch-stab-act" tabindex="0" hidden>
+      <div class="watch-cols watch-cols-act">
+        <div class="watch-box watch-act-card">
+          <div class="watch-filters">
+            <h2 class="watch-grow">화면 보기</h2>
+            <button class="btn small" id="watch-shot-get" type="button">화면 가져오기</button>
+          </div>
+          <div class="muted watch-note-sm">로그인한 계정 화면이 보일 수 있습니다. <span id="watch-shot-note"></span></div>
+          <div id="watch-shot" class="watch-shot-box">
+            <span id="watch-shot-empty" class="muted">작업기 화면 (16:9)</span>
+            <img id="watch-shot-img" class="watch-shot-img" alt="작업기 화면" hidden>
+          </div>
+        </div>
+        <div class="watch-box watch-act-card">
+          <h2>동작</h2>
+          <div class="row">
+            <button class="btn small" id="watch-cmd-reload" type="button">새로고침(페이지 다시 열기)</button>
+            <button class="btn small" id="watch-cmd-restart" type="button">Chrome 다시 띄우기</button>
+          </div>
+          <div id="watch-actions" class="watch-scroll">
+            <table class="table watch-nowrap">
+              <thead><tr><th>명령</th><th>보낸 시각</th><th>결과</th><th>메시지</th></tr></thead>
+              <tbody id="watch-actions-body"></tbody>
+            </table>
+          </div>
+          <p id="watch-account-note" class="muted watch-note-xs">같은 네이버 계정으로 다른 곳(휴대폰·PC)에서 방송을 보면 적립이 한쪽으로만 쌓입니다. 직접 보실 때는 쉬기를 눌러 주세요.</p>
+          <div id="watch-dev" class="watch-dev" hidden>
+            <h3>시험 명령(개발판 작업기)</h3>
+            <div class="row">
+              <select id="watch-dev-kind">
+                <option value="pause">pause</option><option value="stuck">stuck</option><option value="kill">kill</option>
+                <option value="logout">logout</option><option value="mark">mark</option><option value="balances">balances</option>
+                <option value="no_accrual">no_accrual</option><option value="offline">offline</option>
+              </select>
+              <button class="btn small" id="watch-dev-send" type="button">보내기</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </section>

@@ -59,6 +59,7 @@ def test_markup_groups_and_roles():
     # 후처리 확장의 하위 탭(작업기 설정이 있을 때만 켜진다)은 다시보기 다음 자리에 들어간다. 칸 검사는 중심부 탭만 한다
     expected = list(zip(PARTS, LABELS)) + [("about", "정보")]
     expected.insert(PARTS.index("replay") + 1, ("postprocess", "후처리"))
+    expected.insert(PARTS.index("replay") + 2, ("watch", "시청"))
     expected.insert(PARTS.index("replay") + 1, ("chat", "채팅"))
     assert tabs == expected
     for part in PARTS:
