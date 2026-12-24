@@ -109,7 +109,7 @@ class ResolverTests(unittest.TestCase):
         self.assert_unavailable(second={"content": {"BaseURL": URL}})
 
     def test_invalid_representations(self):
-        for key, value in [("@id", "unsafe/id"), ("@height", 0), ("@width", -1), ("@frameRate", "1/0"), ("BaseURL", ["https://example.com/file.mp4"])]:
+        for key, value in [("@id", "unsafe/id"), ("@height", 0), ("@width", -1), ("@frameRate", "1/0"), ("BaseURL", ["https://localhost/file.mp4"])]:  # 공개 주소가 아닌 호스트(이름 조회가 되는 환경에서도 같다)
             with self.subTest(key=key):
                 second = card()
                 representations(second)[0][key] = value
