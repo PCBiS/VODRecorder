@@ -6,6 +6,7 @@
 """
 
 import configparser
+import errno
 import io
 import json
 import os
@@ -38,6 +39,16 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _port_taken(port: int) -> bool:
+    """빈 포트를 고른 뒤 프로세스가 bind하기 전에 다른 쪽(병렬 시험의 다른 작업자·나가는 연결)이 가져갔는지."""
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError as e:
+            return e.errno == errno.EADDRINUSE
+        return False
+
+
 @pytest.fixture(scope="module")
 def installed(tmp_path_factory):
     base = tmp_path_factory.mktemp("install")
@@ -47,6 +58,8 @@ def installed(tmp_path_factory):
     shutil.copytree(ROOT / "reencode_worker", src / "reencode_worker", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy(ROOT / "pyproject.toml", src / "pyproject.toml")
     shutil.copy(ROOT / "LICENSE", src / "LICENSE")
+    shutil.copy(ROOT / "THIRD_PARTY_NOTICES", src / "THIRD_PARTY_NOTICES")
+    shutil.copytree(ROOT / "chat_worker", src / "chat_worker", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (src / "docs").mkdir()
     shutil.copy(ROOT / "docs" / "INSTALL.md", src / "docs" / "INSTALL.md")
     dist = base / "dist"
@@ -94,6 +107,8 @@ def test_wheel_holds_every_non_python_file(installed):
     want = {str(p.relative_to(ROOT)) for p in PKG.rglob("*")
             if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
     assert want - names == set()
+    assert "chat_worker/protocol.py" in names and "chat_worker/migrate.py" in names
+    assert any(n.endswith(".dist-info/licenses/THIRD_PARTY_NOTICES") for n in names)
     assert "Name: vod-recorder" in meta and f"Version: {__version__}" in meta and "Requires-Python: >=3.13" in meta
     # 라이선스: 메타데이터의 표현과 LICENSE 전문(dist-info/licenses/)
     assert "License-Expression: Unlicense" in meta and "License-File: LICENSE" in meta
@@ -122,22 +137,29 @@ def test_installed_command_version_and_doctor(installed, tools):
 
 
 def test_installed_server_starts_and_serves_the_screen(installed, tools):
-    port = _free_port()
-    env = run_env(installed, tools, LIVE_RECORDER_PORT=str(port))
-    proc = subprocess.Popen([str(installed["script"]), "web", "--quiet"], env=env, cwd=installed["base"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    try:
+    # 설치본은 따로 뜬 프로세스라 잡은 소켓을 넘길 수 없다. 고른 포트를 그사이 남이 가져가 bind에 실패했으면
+    # (그 포트가 지금 쓰이고 있으면) 새 포트로 다시 띄운다. 그 밖의 이유로 끝났으면 그대로 실패다(vodrecorder#15)
+    for attempt in range(3):
+        port = _free_port()
+        env = run_env(installed, tools, LIVE_RECORDER_PORT=str(port))
+        proc = subprocess.Popen([str(installed["script"]), "web", "--quiet"], env=env, cwd=installed["base"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         base = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 60
-        while True:
+        served = False
+        while proc.poll() is None and time.monotonic() < deadline:
             try:
                 if httpx.get(base + "/status", timeout=2).status_code == 200:
+                    served = True
                     break
             except httpx.HTTPError:
                 pass
-            assert proc.poll() is None, proc.stderr.read().decode()[-2000:]
-            assert time.monotonic() < deadline, "서버가 뜨지 않았다"
             time.sleep(0.3)
+        if proc.poll() is None or attempt == 2 or not _port_taken(port):
+            break
+    try:
+        assert proc.poll() is None, proc.stderr.read().decode()[-2000:]
+        assert served, "서버가 뜨지 않았다"
         assert httpx.get(base + "/setup", timeout=5).status_code == 200  # 계정이 없으면 첫 설정 화면
         for asset in ("/static/app.js", "/static/style.css", "/static/views/settings.js"):
             assert httpx.get(base + asset, timeout=5).status_code == 200, asset

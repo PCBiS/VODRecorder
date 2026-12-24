@@ -320,8 +320,8 @@ def test_uses_only_the_public_downloads_interface_and_the_gate():
     assert all(k.platform == "cime" for k in cx.EXTENSION.job_kinds)
     src = (PKG / "ext" / "downloads" / "manager.py").read_text(encoding="utf-8")
     assert "gate.slot(2)" in src and "_analysis_gate" in src
-    # 요청 호스트는 ci.me와 streaming.cf.ci.me뿐이다
-    assert cm.SITE_HOSTS == ("ci.me", "www.ci.me") and common.FILE_HOSTS == ("streaming.cf.ci.me",)
+    # 쿠키를 싣는 요청은 씨미 도메인으로만 간다
+    assert cm.SITE_HOSTS == ("ci.me", "www.ci.me") and common.FILE_HOSTS == ("ci.me",)
 
 
 def test_analysis_goes_through_the_cime_gate(cw, server):

@@ -795,6 +795,15 @@ class Store:
         row = self._one("SELECT * FROM sessions WHERE id=?", (session_id,))
         return dict(row) if row else None
 
+    def chat_recordings(self, ids):
+        result = set()
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            slots = ",".join("?" for _ in chunk)
+            rows = self._all(f"SELECT DISTINCT live_id FROM sessions WHERE platform=? AND live_id IN ({slots})", ("chzzk", *chunk))
+            result.update(str(row["live_id"]) for row in rows)
+        return result
+
     def list_sessions(self, channel_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         if channel_id:
             rows = self._all("SELECT * FROM sessions WHERE channel_id=? ORDER BY id DESC LIMIT ?", (channel_id, limit))

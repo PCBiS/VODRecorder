@@ -7,9 +7,9 @@
 - `client(cfg)`: 방송 확인·재생 정보·자격 확인을 하는 비동기 클라이언트(`PlatformClient`)
 - `features`: 선택 기능(타임머신·되감기)
 - `credential_spec`: 필요한 자격의 이름·모양·확인 방법
-- `allowed_hosts(cfg)`: 요청을 허용할 호스트(API·스트림). `thumbnail_hosts`: 화면이 그림을 불러도 되는 호스트
+- `allowed_hosts(cfg)`: 쿠키를 실어 요청해도 되는 호스트(API·스트림)
 - `request_headers(kind, credentials)`: API(`"api"`)·스트림(`"stream"`) 요청 머리글
-- `thumbnail_url(raw)`: 방송 확인 결과의 썸네일 주소를 화면이 쓸 주소로(허용 밖이면 None)
+- `thumbnail_url(raw)`: 방송 확인 결과의 썸네일 주소를 화면이 쓸 주소로(https가 아니거나 내부 주소면 None)
 - `log_mask`: 로그 내보내기가 가릴 이 플랫폼의 이름(쿠키 이름 꼴, 서명 질의 이름, 방송 ID 키)
 - `min_check_interval`: 이 플랫폼 채널의 가장 짧은 확인 간격(초). 엔진은 전역 확인 주기와 이 값 중 큰 쪽을 쓴다
 - `url_refresh_max`: 재생 주소를 늦어도 이만큼 지나면 새로 받는다(초, 0이면 전역 설정만 따른다)
@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..core import streamhost
 from ..core.quality import Track
 
 
@@ -186,7 +187,6 @@ class Platform(Protocol):
     name: str
     features: Features
     credential_spec: CredentialSpec
-    thumbnail_hosts: tuple[str, ...]
     channel_hint: str  # 채널 칸의 안내(예: 주소나 ID 꼴)
     channel_id_error: str  # 저장·API가 채널 ID의 꼴이 틀렸을 때 내는 문장
     channel_rule: dict[str, Any]  # 화면이 주소를 해석하는 규칙(id_pattern, hosts, path_prefix, error)
@@ -281,3 +281,9 @@ def host_allowed(url: str, allowed: tuple[str, ...] | list[str], allow_http: boo
         return False
     host = (parts.hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in allowed)
+
+
+def stream_allowed(url: str, known: tuple[str, ...] | list[str], allow_http: bool = False) -> bool:
+    """플랫폼이 준 영상 주소. 아는 호스트이거나 https 공인 주소면 받는다. 쿠키를 싣는 요청에는 쓰지 않는다.
+    처음 보는 호스트면 DNS를 묻는다."""
+    return host_allowed(url, known, allow_http) or streamhost.allowed(url)

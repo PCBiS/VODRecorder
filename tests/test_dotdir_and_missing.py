@@ -33,6 +33,12 @@ from conftest import CHANNEL, Harness, fast_timings
 from test_settings_tabs import browser_site, open_page, until
 from test_web import PASSWORD, USER, Web
 
+import datetime as _dt
+
+# 기록 화면은 최근 며칠만 보인다. 날짜를 고정하면 며칠 뒤 목록에서 빠져 시험이 깨진다. 어제(한국 시각)로 둔다
+RECENT_DAY = (_dt.datetime.now(_dt.timezone(_dt.timedelta(hours=9))) - _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 
 def _make_base(tmp_path: Path):
     data = tmp_path / "data"
@@ -599,13 +605,13 @@ def test_history_ui_missing_badge_disabled_merge_and_clean_button(browser_site, 
 
     # 같은 방송에 존재하는 조각 1개 + 파일 없는 조각 1개 -> 비활성 병합 버튼 표시
     store.create_session(channel_id=CHANNEL, live_id="L_MIX", title="혼합방송",
-                         started_at="2026-12-13T10:00:00+09:00", ended_at="2026-12-13T10:05:00+09:00",
+                         started_at=f"{RECENT_DAY}T10:00:00+09:00", ended_at=f"{RECENT_DAY}T10:05:00+09:00",
                          final_path=str(ok_file), finalize_status="done", bytes=ok_file.stat().st_size)
     store.create_session(channel_id=CHANNEL, live_id="L_MIX", title="혼합방송",
-                         started_at="2026-12-13T10:05:05+09:00", ended_at="2026-12-13T10:10:00+09:00",
+                         started_at=f"{RECENT_DAY}T10:05:05+09:00", ended_at=f"{RECENT_DAY}T10:10:00+09:00",
                          final_path=str(ch_dir / "gone1.mp4"), finalize_status="done", bytes=4)
     store.create_session(channel_id=CHANNEL, live_id="L_MISS", title="사라진방송",
-                         started_at="2026-12-13T11:00:00+09:00", ended_at="2026-12-13T11:05:00+09:00",
+                         started_at=f"{RECENT_DAY}T11:00:00+09:00", ended_at=f"{RECENT_DAY}T11:05:00+09:00",
                          final_path=str(ch_dir / "gone2.mp4"), finalize_status="done", bytes=4)
 
     page = open_page(browser_site, width=1280)

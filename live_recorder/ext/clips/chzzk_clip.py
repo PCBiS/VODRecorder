@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...core import naming
+from ...core import naming, streamhost
 from ..downloads import media
 from ..downloads.media import QUALITY_ID, Variant, Video, parse_master, parse_mpd, prefer_files
 from ..downloads.media import Failure as ReplayFailure
@@ -19,7 +19,7 @@ from . import clips
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36")
 SITE = "https://chzzk.naver.com"
-ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net", "navercorp.com")
+ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net", "navercdn.com", "navercorp.com")
 
 
 def _check_site(value: Any) -> str:
@@ -51,7 +51,7 @@ def key(parsed: dict[str, Any]) -> str:
 
 
 def thumbnail_ok(url: str) -> bool:
-    return bool(re.fullmatch(r"https://[a-z0-9.-]+\.pstatic\.net/[^\s\"<>]{1,500}", url or ""))
+    return streamhost.image_ok(url)
 
 
 def setup() -> None:

@@ -19,7 +19,7 @@ class ErrorTests(unittest.TestCase):
     def test_exception_codes_are_fixed(self):
         self.assertEqual(classify_exception(ReplayFailure('quality_changed')), 'quality_changed')
         self.assertEqual(classify_exception(TimeoutError()), 'network_timeout')
-        self.assertEqual(classify_exception(FileNotFoundError()), 'tool_missing')
+        self.assertEqual(classify_exception(FileNotFoundError()), 'storage_unavailable')
         self.assertEqual(classify_exception(ValueError('invalid_media')), 'invalid_media')
         self.assertEqual(safe_code('RAW_SECRET_URL'), 'engine_operation_failed')
         self.assertEqual(classify_exception(Exception('unclassified synthetic detail')), 'engine_operation_failed')

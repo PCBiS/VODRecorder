@@ -48,7 +48,7 @@ class CimeMediaExtension(Extension):
     job_kinds = (VOD, CLIP)
     # 채널 다시보기 목록의 공급자(화면 조각은 공급자가 있을 때만 들어간다)
     ui_dir = api.LIST_FRAGMENT.parent
-    html = {"downloads-modes": api.LIST_FRAGMENT.name}
+    html = dict(api.LIST_HTML)
 
     def open_storage(self, ctx: ExtensionContext) -> None:
         from .channel_list import CimeLists

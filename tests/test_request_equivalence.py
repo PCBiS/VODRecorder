@@ -48,7 +48,7 @@ def kinds(requests: list[dict]) -> dict:
         p = s["path"]
         if p.endswith("/live-detail"):
             kind = "live_detail"
-        elif p.endswith("/time-machine"):
+        elif p.endswith("/live-playback-json-meta"):
             kind = "time_machine"
         elif p.endswith("/user-status"):
             kind = "cookie_check"
@@ -85,6 +85,7 @@ def run_scenarios(make_harness, server) -> dict:
         asyncio.run(scenario())
         result["timemachine" if tm else "live"] = kinds(server.requests)
         server.broadcasts.clear()
+    # 처음 보는 호스트의 썸네일은 처음 판과 달리 그대로 준다
     result["thumbnail"] = [[raw, thumbnail_url(raw)] for raw in (
         "https://livecloud-thumb.akamaized.net/chzzk/livecloud/KR/stream/1/live/2/record/3/thumbnail/image_{type}.jpg",
         "https://x.akamaized.net/a.jpg", "https://nng-phinf.pstatic.net/b.jpg", "http://x.akamaized.net/a.jpg",

@@ -18,13 +18,13 @@ from urllib.parse import urlsplit
 import httpx
 
 from ...core import codec as codec_mod
-from ...core import httpread
+from ...core import httpread, streamhost
 
 MAX_RESPONSE = 4 * 1024 * 1024  # API 응답 상한(압축을 푼 양)
 
 from ...core.naming import KST
 from ...core.quality import Track
-from ..base import ApiError, ChannelParseError, CheckResult, LiveInfo, Playback, TimeMachineUnavailable, Verdict, host_allowed
+from ..base import ApiError, BroadcastChanged, ChannelParseError, CheckResult, LiveInfo, Playback, TimeMachineUnavailable, Verdict, host_allowed
 from ..credentials import cookie_header
 
 USER_AGENT = (
@@ -35,7 +35,7 @@ SITE = "https://chzzk.naver.com"
 CHANNEL_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # 기본값. 환경변수 LIVE_RECORDER_API_BASE·LIVE_RECORDER_ALLOWED_HOSTS·LIVE_RECORDER_USER_STATUS_URL이 이름 그대로 덮는다
 DEFAULT_API_BASE = "https://api.chzzk.naver.com"
-DEFAULT_ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net")
+DEFAULT_ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net", "navercdn.com")
 DEFAULT_USER_STATUS_URL = "https://comm-api.game.naver.com/nng_main/v1/user/getUserStatus"
 COOKIE_NAMES = ("NID_AUT", "NID_SES")
 
@@ -72,8 +72,12 @@ def live_detail_url(api_base: str, channel_id: str) -> str:
     return f"{api_base}/service/v3/channels/{channel_id}/live-detail"
 
 
-def time_machine_url(api_base: str, live_id: str) -> str:
-    return f"{api_base}/service/v1/live/{live_id}/playback/time-machine"
+def time_machine_url(api_base: str, channel_id: str) -> str:
+    return f"{api_base}/service/v1.1/channels/{channel_id}/live-playback-json-meta"
+
+
+def time_machine_params() -> dict[str, str]:
+    return {"tm": "true", **cache_buster()}
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -196,14 +200,25 @@ def parse_live_detail(status_code: int, payload: Any) -> CheckResult:
     return CheckResult(Verdict.LIVE, info=info)
 
 
-def parse_time_machine(status_code: int, payload: Any) -> str:
-    """마스터 재생목록 주소를 돌려준다. 없으면 ApiError."""
+def parse_time_machine(status_code: int, payload: Any, *, expected_live_id: str | None = None) -> str:
+    """마스터 재생목록 주소를 돌려준다. 타임머신 불가·없으면 ApiError, 다른 방송이면 BroadcastChanged."""
     if status_code != 200 or not isinstance(payload, dict):
         raise ApiError(f"time-machine http {status_code}")
     content = payload.get("content")
     if not isinstance(content, dict):
         raise ApiError("time-machine: empty content")
-    playback = _as_dict(content.get("playback"))
+    if content.get("tmp") is not True:
+        raise ApiError("time-machine: unavailable")
+    playback = _as_dict(content.get("playbackJson"))
+    live = playback.get("live") if isinstance(playback.get("live"), dict) else {}
+    if live.get("status") != "STARTED":
+        raise ApiError(f"time-machine: status {live.get('status')!r}")
+    if live.get("timeMachine") is not True:
+        raise ApiError("time-machine: disabled")
+    meta = playback.get("meta") if isinstance(playback.get("meta"), dict) else {}
+    raw_live_id = meta.get("liveId") if meta.get("liveId") not in (None, "") else content.get("playbackLiveId")
+    if expected_live_id and raw_live_id not in (None, "") and str(raw_live_id) != expected_live_id:
+        raise BroadcastChanged("치지직: 방송 ID가 바뀌었습니다")
     path = pick_hls_path(playback.get("media"))
     if not path:
         raise ApiError("time-machine: no HLS media")
@@ -243,7 +258,8 @@ class ChzzkClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _get_json(self, url: str, cookie_values: dict[str, str] | None) -> tuple[int, Any]:
+    async def _get_json(self, url: str, cookie_values: dict[str, str] | None, *,
+                        params: dict[str, str] | None = None) -> tuple[int, Any]:
         if not host_allowed(url, self.allowed_hosts, self.allow_http):
             raise ApiError("허용하지 않는 호스트")
         delay = self.retry.first_delay
@@ -254,7 +270,9 @@ class ChzzkClient:
                 await asyncio.sleep(delay)
                 delay *= self.retry.factor
             try:
-                resp = await httpread.aget(self._client, url, MAX_RESPONSE, params=cache_buster(), headers=api_headers(cookie_values))
+                resp = await httpread.aget(self._client, url, MAX_RESPONSE,
+                                           params=params if params is not None else cache_buster(),
+                                           headers=api_headers(cookie_values))
             except httpx.HTTPError as e:
                 error = e
                 continue
@@ -313,17 +331,26 @@ class ChzzkClient:
         """타임머신이면 타임머신 재생 정보, 아니면 방송 확인 결과의 재생 주소. 갱신 방법은 수신기가 같은 API를 다시 부른다."""
         if timemachine:
             try:
-                master = await self.time_machine(info.live_id, credentials)
+                master = await self.time_machine(channel_id, credentials, expected_live_id=info.live_id)
+            except BroadcastChanged:
+                raise
             except ApiError as e:
                 raise TimeMachineUnavailable(str(e)) from None
-            return Playback(master, "timemachine", {"kind": "timemachine", "url": time_machine_url(self.api_base, info.live_id)})
-        return Playback(info.hls_url or "", "live", {"kind": "live", "url": live_detail_url(self.api_base, channel_id)})
+            return Playback(
+                master, "timemachine",
+                {"kind": "timemachine", "url": time_machine_url(self.api_base, channel_id), "live_id": info.live_id},
+            )
+        return Playback(info.hls_url or "", "live", {
+            "kind": "live", "url": live_detail_url(self.api_base, channel_id), "live_id": info.live_id,
+        })
 
-    async def time_machine(self, live_id: str, cookie_values: dict[str, str] | None = None) -> str:
-        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", live_id or ""):
-            raise ApiError("bad live id")
-        status, body = await self._get_json(time_machine_url(self.api_base, live_id), cookie_values)
-        url = parse_time_machine(status, body)
-        if not host_allowed(url, self.allowed_hosts, self.allow_http):
-            raise ApiError("time-machine: 허용하지 않는 호스트")
+    async def time_machine(self, channel_id: str, cookie_values: dict[str, str] | None = None, *,
+                           expected_live_id: str | None = None) -> str:
+        if not valid_channel_id(channel_id):
+            raise ApiError("bad channel id")
+        status, body = await self._get_json(time_machine_url(self.api_base, channel_id), cookie_values,
+                                            params=time_machine_params())
+        url = parse_time_machine(status, body, expected_live_id=expected_live_id)
+        if not host_allowed(url, self.allowed_hosts, self.allow_http) and streamhost.host_of(url) is None:
+            raise ApiError("time-machine: 받을 수 없는 재생 주소")  # 공인 주소인지는 받기 직전에 본다
         return url

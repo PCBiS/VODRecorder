@@ -6,7 +6,7 @@
 
 // ---- 다시보기 ----
 let analysis = null;
-let openLog = null;
+let openLog = null; // 펼친 작업 줄
 const JOB_LABELS = {
   queued: "대기", running: "진행 중", cancelling: "취소 중", finalizing: "검증 중", completed: "완료",
   failed: "실패", cancelled: "취소", interrupted: "중단", paused: "일시정지",
@@ -15,6 +15,35 @@ const STAGE_LABELS = { analyzing: "주소 확인", downloading: "받는 중", va
 // 일시정지한 작업의 이름(멈춘 이유별)
 const PAUSE_LABELS = { user: "일시정지", global: "전체 정지", window: "시간대 밖", recording: "녹화 중 멈춤", space: "공간 부족", queue: "재개 대기", extension: "확장 꺼짐" };
 let replayGate = null; // 지금의 입장 상태(/api/replay/status의 admission)
+
+// ---- 단추 아이콘(24×24 SVG, 글자 색을 따른다). 작업 줄·영상 줄의 단추는 아이콘만 두고 이름은 접근성 이름과 풍선 도움말로 ----
+const DL_STROKE = { stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", fill: "none" };
+const DL_ICONS = {
+  pause: [["rect", { x: "6.5", y: "5", width: "3.5", height: "14", rx: "1", fill: "currentColor" }],
+    ["rect", { x: "14", y: "5", width: "3.5", height: "14", rx: "1", fill: "currentColor" }]],
+  // 재개(이어받기): 끊긴 원(받다 멈춘 진행)과 아래 화살표. 재생 단추(▶)로 보이지 않게 한다
+  resume: [["path", { d: "M12 3.5a8.5 8.5 0 1 1-7.36 4.25", ...DL_STROKE }], ["path", { d: "M12 8v7.6M8.7 12.4 12 15.7l3.3-3.3", ...DL_STROKE }]],
+  cancel: [["path", { d: "M6 6l12 12M18 6L6 18", ...DL_STROKE, "stroke-width": "2.2" }]],
+  retry: [["path", { d: "M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v4.2h4.2", ...DL_STROKE }]],
+  remove: [["path", { d: "M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.9 12.2a1 1 0 0 0 1 .8h7.2a1 1 0 0 0 1-.8L17.5 7M10.3 10.5v6M13.7 10.5v6", ...DL_STROKE, "stroke-width": "1.8" }]],
+  download: [["path", { d: "M12 4v11M7 10.5l5 5 5-5M5 19.5h14", ...DL_STROKE }]],
+  options: [["path", { d: "M5 7h9M18 7h1M5 17h3M12 17h7", ...DL_STROKE }], ["circle", { cx: "16", cy: "7", r: "2.2", ...DL_STROKE }],
+    ["circle", { cx: "10", cy: "17", r: "2.2", ...DL_STROKE }]],
+};
+
+// SVG 요소를 createElementNS로 직접 만든다(HTML 문자열을 넣지 않는다)
+function dlIcon(name) {
+  const NS = "http://www.w3.org/2000/svg";
+  const make = (tag, attrs) => { const node = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v); return node; };
+  const svg = make("svg", { class: "dl-icon", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false" });
+  for (const [tag, attrs] of DL_ICONS[name]) svg.append(make(tag, attrs));
+  return svg;
+}
+
+// 아이콘 단추: 이름은 aria-label과 풍선 도움말(data-tip)로. tone: ""·"danger"·"ghost danger"·"primary"
+function iconButton(icon, label, tone, onclick, action) {
+  return el("button", { class: `ico-btn ${tone || ""}`.trim(), type: "button", "aria-label": label, dataset: { tip: label, action: action || icon }, onclick }, dlIcon(icon));
+}
 
 async function loadReplayState() {
   const st = await act(() => api("GET", "/api/replay/status"));
@@ -48,7 +77,7 @@ function showAdmission(st) {
   $("replay-admission").hidden = !text;
   const paused = Boolean(replayGate && replayGate.paused);
   const button = $("replay-pause-all");
-  button.textContent = paused ? "전체 재개" : "전체 일시정지";
+  $("replay-pause-all-label").textContent = paused ? "전체 재개" : "전체 일시정지"; // 아이콘은 aria-pressed로 바뀐다(CSS)
   button.setAttribute("aria-pressed", String(paused));
 }
 
@@ -169,7 +198,7 @@ async function enqueueSelected() {
 
 async function removeUnfinishedJobs() {
   const btn = $("jobs-remove-unfinished");
-  const ok = await inlineConfirm(btn.closest(".section-head") || btn,
+  const ok = await inlineConfirm(btn.closest(".jobs-bar") || btn,
     "실패·취소·중단한 작업의 내역을 모두 지울까요? 받은 영상 파일은 그대로 둡니다.",
     "내역 지우기", { trigger: btn });
   if (!ok) return;
@@ -187,7 +216,7 @@ async function cancelAllJobs() {
   if (!st || !st.active) { toast("대기·진행 중인 작업이 없습니다"); return; }
   // 일시정지한 작업은 넣지 않는다(부분 파일이 실수로 지워지지 않게)
   const paused = st.paused_jobs ? ` 일시정지한 ${st.paused_jobs}개는 그대로 둡니다.` : "";
-  const ok = await inlineConfirm(btn.closest(".section-head") || btn,
+  const ok = await inlineConfirm(btn.closest(".jobs-bar") || btn,
     `대기·진행 중인 작업 ${st.active}개를 모두 취소할까요?${paused}`,
     "모두 취소", { danger: true, trigger: btn });
   if (!ok) return;
@@ -195,83 +224,197 @@ async function cancelAllJobs() {
   if (res) { loadJobs(); loadReplayState(); }
 }
 
-function jobRow(job) {
+// 멈춘 이유(줄 상세와 진행 칸의 한 줄)
+const PAUSE_REASONS = { user: "사용자", global: "전체 일시정지", window: "시간대 밖", recording: "실시간 녹화 중", space: "여유 공간 부족", extension: "확장 꺼짐" };
+
+function jobStatusClass(job) {
+  if (job.status === "completed") return "ok";
+  if (job.status === "failed") return "bad";
+  return ["running", "finalizing", "cancelling", "paused"].includes(job.status) ? "warn" : "";
+}
+
+// 진행 칸 아래 한 줄: 받는 중이면 양·속도·남은 시간, 멈췄으면 이유, 실패면 오류. 모두 보려면 줄을 펼친다.
+// 대기 줄마다 같은 "기다리는 이유"를 되풀이하지 않는다(위쪽 안내에 한 번 보인다)
+// 재개했지만 입장이 닫혀 기다리는 이유. 녹화·여유 공간·전체 정지는 지금의 입장 상태만 쓴다
+// (풀린 뒤 차례를 기다리는 작업에 지난 이유를 남기지 않는다). 시간대는 채널마다 달라 재개할 때 잰 이유를 쓴다
+function resumeWait(job) {
+  if (job.status !== "paused" || job.pause_reason !== "queue") return null;
+  const live = replayGate && !replayGate.open && replayGate.reason !== "window" ? replayGate.reason : null;
+  const wait = live || (job.resume_wait === "window" ? "window" : null);
+  return wait && PAUSE_REASONS[wait] ? wait : null;
+}
+
+// 작업 줄의 짧은 문구(상태 칸이 이미 "재개 대기"라 이유와 결과만). 긴 문장은 줄을 펼치면 보인다
+const RESUME_WAIT_SHORT = { recording: "녹화 끝나면 이어받음", window: "시간대 열리면 이어받음", space: "공간 생기면 이어받음", global: "전체 재개 때 이어받음" };
+
+function jobNote(job) {
   const paused = job.status === "paused";
-  const status = paused ? (PAUSE_LABELS[job.pause_reason] || JOB_LABELS.paused) : (JOB_LABELS[job.status] || job.status);
-  const stage = job.status === "running" ? (STAGE_LABELS[job.stage] || "") : "";
-  const cls = job.status === "completed" ? "ok" : job.status === "failed" ? "bad" : ["running", "finalizing", "cancelling", "paused"].includes(job.status) ? "warn" : "";
-  const statusCell = el("td", {}, el("span", { class: `badge ${cls}`, text: status }));
-  if (stage) statusCell.append(el("div", { class: "muted", text: stage }));
-  if (job.error) statusCell.append(el("div", { class: "muted", text: job.error }));
-  if (job.blocked) statusCell.append(el("div", { class: "muted", text: job.blocked })); // 꺼진 확장의 작업
-  // 멈춘 이유와 기다리는 이유. 이어받기·처음부터 받기 기록
-  if (paused && job.pause_reason !== "queue") statusCell.append(el("div", { class: "muted", text: `멈춘 이유: ${({ user: "사용자", global: "전체 일시정지", window: "시간대 밖", recording: "실시간 녹화 중", space: "여유 공간 부족", extension: "확장 꺼짐" })[job.pause_reason] || job.pause_reason}` }));
-  if ((job.status === "queued" || (paused && job.pause_reason !== "user")) && replayGate && !replayGate.open) {
-    statusCell.append(el("div", { class: "muted", text: `기다리는 이유: ${replayGate.reason_label}` }));
+  if (job.blocked) return job.blocked; // 꺼진 확장의 작업
+  if (job.error && ["failed", "interrupted", "cancelled"].includes(job.status)) return job.error;
+  const wait = resumeWait(job);
+  if (wait) {
+    return [RESUME_WAIT_SHORT[wait], job.partial_bytes ? `부분 파일 ${bytes(job.partial_bytes)}` : ""].filter(Boolean).join(" · ");
   }
-  if (paused && job.partial_bytes) statusCell.append(el("div", { class: "muted", text: `부분 파일 ${bytes(job.partial_bytes)}` }));
-  if (job.resume_note) statusCell.append(el("div", { class: "muted job-note", text: job.resume_note }));
+  if (paused && job.pause_reason !== "queue") {
+    return [`멈춘 이유: ${PAUSE_REASONS[job.pause_reason] || job.pause_reason}`, job.partial_bytes ? `부분 파일 ${bytes(job.partial_bytes)}` : ""].filter(Boolean).join(" · ");
+  }
+  const progress = job.progress == null ? null : Math.max(0, Math.min(100, job.progress));
+  const amount = job.downloaded_bytes ? (job.total_bytes ? `${bytes(job.downloaded_bytes)} / ${bytes(job.total_bytes)}` : bytes(job.downloaded_bytes)) : "";
+  const running = job.status === "running";
+  // 전송 속도와 남은 시간(모르면 비운다)
+  return [progress == null ? "" : `${progress.toFixed(1)}%`, amount,
+    running && job.speed_bps ? `${bytes(job.speed_bps)}/s` : "", running && job.eta_seconds != null ? `남은 ${hms(job.eta_seconds)}` : "",
+    job.attempt > 1 ? `${job.attempt}번째 시도` : ""].filter(Boolean).join(" · ");
+}
+
+function jobActions(job) {
+  const paused = job.status === "paused";
+  const running = job.status === "running";
+  const actions = el("div", { class: "actions" });
+  // 아이콘만 둔다. 취소·지우기는 빨간 아이콘, 내려받기는 파란 채움 아이콘
+  if (job.status === "queued" || (running && job.stage !== "validating")) {
+    actions.append(iconButton("pause", "일시정지", "", () => act(() => api("POST", `/api/replay/jobs/${job.id}/pause`), "일시정지했습니다").then(loadJobs)));
+  }
+  if (paused) {
+    actions.append(iconButton("resume", "재개(이어받기)", "", () => act(() => api("POST", `/api/replay/jobs/${job.id}/resume`), (r) => (r && r.notice) || "대기열 순서대로 이어받습니다").then(loadJobs)));
+  }
+  if (["queued", "running", "finalizing", "paused"].includes(job.status)) {
+    actions.append(iconButton("cancel", "취소", "danger", () => act(() => api("POST", `/api/replay/jobs/${job.id}/cancel`), paused ? "취소하고 부분 파일을 지웠습니다" : "취소했습니다").then(loadJobs)));
+  }
+  if (["failed", "cancelled", "interrupted"].includes(job.status)) {
+    actions.append(iconButton("retry", "재시도", "", () => act(() => api("POST", `/api/replay/jobs/${job.id}/retry`), "다시 대기열에 넣었습니다").then(loadJobs)));
+    actions.append(iconButton("remove", "내역 지우기", "ghost danger", () => act(() => api("DELETE", `/api/replay/jobs/${job.id}`), "내역을 지웠습니다").then(loadJobs)));
+  }
+  if (job.can_download) {
+    actions.append(el("a", { class: "ico-btn primary", href: `/api/replay/jobs/${job.id}/file`, "aria-label": "내려받기", dataset: { tip: "내려받기", action: "download" } }, dlIcon("download")));
+  }
+  return actions;
+}
+
+// 줄을 펼치면 보이는 상세: 종류·주소·단계·파일 이름·시도·멈춘 이유·부분 파일·이어받기 기록과 작업 로그
+function jobDetail(job) {
+  const paused = job.status === "paused";
+  const stage = job.status === "running" ? (STAGE_LABELS[job.stage] || "") : "";
+  const pairs = [
+    ["종류", kindTitle(job.kind)], ["주소", job.url], ["파일 이름", job.filename],
+    ["화질·구간", [job.quality_label || job.quality, job.section || "전체"].filter(Boolean).join(" · ")],
+    ["단계", stage], ["오류", job.error], ["확장", job.blocked],
+    ["멈춘 이유", paused && job.pause_reason !== "queue" ? (PAUSE_REASONS[job.pause_reason] || job.pause_reason) : ""],
+    ["재개 대기", resumeWait(job) ? `${PAUSE_REASONS[resumeWait(job)]} · 풀리면 자동으로 이어받습니다` : ""],
+    ["부분 파일", paused && job.partial_bytes ? bytes(job.partial_bytes) : ""],
+    ["이어받기", job.resume_note], ["시도", job.attempt > 1 ? `${job.attempt}번째` : ""],
+  ].filter(([, v]) => v);
+  const dl = el("dl", { class: "job-kv" });
+  for (const [k, v] of pairs) dl.append(el("dt", { text: k }), el("dd", { text: v }));
+  const log = el("div", { class: "log job-log", role: "log", "aria-label": "작업 로그", tabindex: "0",
+    text: jobLogCache.id === job.id ? jobLogCache.text : "로그를 읽는 중…" });
+  return el("tr", { class: "job-detail", dataset: { detail: job.id } }, el("td", { colspan: "5" }, dl, log));
+}
+
+function jobRow(job) {
+  const status = job.status === "paused" ? (PAUSE_LABELS[job.pause_reason] || JOB_LABELS.paused) : (JOB_LABELS[job.status] || job.status);
+  const open = openLog === job.id;
   const progress = job.progress == null ? null : Math.max(0, Math.min(100, job.progress));
   const bar = el("div", { class: "bar" }, el("span", {}));
   bar.firstChild.style.width = `${progress || 0}%`;
-  // 전송 속도와 남은 시간(모르면 비운다)
-  const amount = job.downloaded_bytes ? (job.total_bytes ? `${bytes(job.downloaded_bytes)} / ${bytes(job.total_bytes)}` : bytes(job.downloaded_bytes)) : "";
-  const running = job.status === "running";
-  const progressCell = el("td", { class: "num" }, bar,
-    el("div", { class: "muted", text: [progress == null ? "" : `${progress.toFixed(1)}%`, amount,
-      running && job.speed_bps ? `${bytes(job.speed_bps)}/s` : "", running && job.eta_seconds != null ? `남은 ${hms(job.eta_seconds)}` : "",
-      job.attempt > 1 ? `${job.attempt}번째 시도` : ""].filter(Boolean).join(" · ") }));
-  const actions = el("div", { class: "actions" });
-  if (job.status === "queued" || (running && job.stage !== "validating")) {
-    actions.append(el("button", { class: "btn small", text: "일시정지", dataset: { action: "pause" },
-      onclick: () => act(() => api("POST", `/api/replay/jobs/${job.id}/pause`), "일시정지했습니다").then(loadJobs) }));
-  }
-  if (paused) {
-    actions.append(el("button", { class: "btn small", text: "재개", dataset: { action: "resume" },
-      onclick: () => act(() => api("POST", `/api/replay/jobs/${job.id}/resume`), "대기열 순서대로 이어받습니다").then(loadJobs) }));
-  }
-  if (["queued", "running", "finalizing", "paused"].includes(job.status)) {
-    actions.append(el("button", { class: "btn small danger", text: "취소", dataset: { action: "cancel" },
-      onclick: () => act(() => api("POST", `/api/replay/jobs/${job.id}/cancel`), paused ? "취소하고 부분 파일을 지웠습니다" : "취소했습니다").then(loadJobs) }));
-  }
-  if (["failed", "cancelled", "interrupted"].includes(job.status)) {
-    actions.append(el("button", { class: "btn small", text: "재시도", dataset: { action: "retry" },
-      onclick: () => act(() => api("POST", `/api/replay/jobs/${job.id}/retry`), "다시 대기열에 넣었습니다").then(loadJobs) }));
-  }
-  if (["failed", "cancelled", "interrupted"].includes(job.status)) {
-    actions.append(el("button", { class: "btn small ghost", text: "지우기", dataset: { action: "remove" },
-      onclick: () => act(() => api("DELETE", `/api/replay/jobs/${job.id}`), "내역을 지웠습니다").then(loadJobs) }));
-  }
-  if (job.can_download) actions.append(el("a", { class: "btn small", href: `/api/replay/jobs/${job.id}/file`, text: "내려받기" }));
-  actions.append(el("button", { class: "btn small ghost", text: "로그", onclick: () => showLog(job) }));
-  return el("tr", { dataset: { job: job.id, status: job.status } },
-    el("td", { class: "file" }, el("div", { text: job.filename || job.title || job.url }),
-      el("div", { class: "muted", text: [kindTitle(job.kind), job.url].filter(Boolean).join(" · ") })),
-    el("td", { text: [job.quality_label || job.quality, job.section || "전체"].join(" · ") }),
-    statusCell, progressCell, el("td", {}, actions));
+  const name = job.filename || job.title || job.url;
+  const toggle = el("button", { class: "job-toggle", type: "button", "aria-expanded": String(open), title: `${name}\n${[kindTitle(job.kind), job.url].filter(Boolean).join(" · ")}`,
+    onclick: () => toggleJob(job.id) }, el("span", { class: "job-name", text: name }));
+  const quality = [job.quality_label || job.quality, job.section || "전체"].join(" · ");
+  const tr = el("tr", { class: `job-row${open ? " open" : ""}`, dataset: { job: job.id, status: job.status } },
+    el("td", { class: "file" }, toggle),
+    el("td", { class: "jq", text: quality, title: quality }),
+    el("td", {}, el("span", { class: `badge ${jobStatusClass(job)}`, text: status })),
+    el("td", { class: "num" }, bar, el("div", { class: "muted job-note", text: jobNote(job), title: jobNote(job) })),
+    el("td", {}, jobActions(job)));
+  // 줄의 빈 곳을 눌러도 펼친다(단추·링크는 제 일을 한다)
+  tr.addEventListener("click", (ev) => { if (!ev.target.closest("button, a, input, select")) toggleJob(job.id); });
+  return open ? [tr, jobDetail(job)] : [tr];
 }
 
 let jobFilter = "attention"; // 확인 필요가 기본이다
+const jobLogCache = { id: null, text: "" };
+
+function toggleJob(id) {
+  openLog = openLog === id ? null : id;
+  if (openLog !== jobLogCache.id) { jobLogCache.id = null; jobLogCache.text = ""; }
+  loadJobs();
+}
 
 async function loadJobs() {
   const data = await act(() => api("GET", `/api/replay/jobs?status=${jobFilter}`));
   if (!data) return;
   for (const span of document.querySelectorAll("[data-count]")) span.textContent = `(${data.counts[span.dataset.count] || 0})`;
+  // 작업 서브탭의 배지: 확인 필요(대기·진행·실패) 수
+  const attention = data.counts.attention || 0;
+  $("replay-jobs-count").textContent = attention ? String(attention) : "";
+  $("replay-jobs-count").hidden = !attention;
   $("jobs-cancel-all").disabled = !data.counts.active; // 취소할 대기·진행 작업이 없으면 누를 수 없다
   $("jobs-remove-unfinished").disabled = !data.counts.failed;
-  $("jobs-body").replaceChildren(...(data.jobs.length ? data.jobs.map(jobRow)
+  if (openLog && !data.jobs.some((j) => j.id === openLog)) openLog = null; // 펼친 작업이 이 거르기에서 빠졌다
+  const before = document.querySelector("#jobs-body .job-log");
+  const stick = !before || before.scrollTop + before.clientHeight >= before.scrollHeight - 4;
+  $("jobs-body").replaceChildren(...(data.jobs.length ? data.jobs.flatMap(jobRow)
     : [el("tr", {}, el("td", { colspan: "5", class: "muted", text: "작업이 없습니다." }))]));
-  if (openLog) showLog(data.jobs.find((j) => j.id === openLog) || null, true);
+  if (openLog) showLog(openLog, stick);
 }
 
-async function showLog(job, refresh) {
-  const box = $("job-log");
-  if (!job || (!refresh && openLog === job.id && !box.hidden)) { box.hidden = true; openLog = null; return; }
-  openLog = job.id;
-  const data = await act(() => api("GET", `/api/replay/jobs/${job.id}/logs`));
-  if (!data) return;
-  box.textContent = `${job.filename || job.title || job.url}\n` + data.logs.map((e) => `${formatWhen(e.at, { seconds: true })}  ${e.message}`).join("\n");
-  box.hidden = false;
+async function showLog(id, stick) {
+  const data = await act(() => api("GET", `/api/replay/jobs/${id}/logs`));
+  if (!data || openLog !== id) return;
+  jobLogCache.id = id;
+  jobLogCache.text = data.logs.map((e) => `${formatWhen(e.at, { seconds: true })}  ${e.message}`).join("\n") || "로그가 없습니다.";
+  const box = document.querySelector(`#jobs-body tr[data-detail="${CSS.escape(id)}"] .job-log`);
+  if (!box) return;
+  box.textContent = jobLogCache.text;
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+// ---- 안쪽 서브탭: 채널 목록 | 주소로 받기 | 작업. 주소는 #replay/list·#replay/url·#replay/jobs ----
+const REPLAY_PANES = ["list", "url", "jobs"];
+let replayPaneNow = null; // 지금 보이는 칸
+let replayPaneWanted = null; // 주소(#replay/…)로 고른 칸. 채널 목록 공급자를 받기 전에 정할 수 있다
+
+function replayPaneTab(name) {
+  return $(`replay-mode-${name}`);
+}
+
+function replayPanes() {
+  return REPLAY_PANES.filter((name) => { const tab = replayPaneTab(name); return tab && !tab.hidden; });
+}
+
+// opts.push: 사용자가 바꾼 것이면 방문 기록에 남긴다. opts.focus: 키보드로 옮기면 그 탭에 초점을 준다
+function replayMode(mode, opts = {}) {
+  const panes = replayPanes();
+  if (!panes.includes(mode)) mode = panes.includes("list") ? "list" : "url"; // 공급자가 없으면 목록 보기는 없다
+  const changed = mode !== replayPaneNow;
+  if (changed) cancelInlineConfirm();
+  replayPaneNow = mode;
+  for (const name of REPLAY_PANES) {
+    const tab = replayPaneTab(name);
+    if (tab) { tab.setAttribute("aria-selected", String(name === mode)); tab.setAttribute("tabindex", name === mode ? "0" : "-1"); }
+    const pane = $(`replay-${name}-pane`);
+    if (pane) pane.hidden = name !== mode;
+  }
+  if (opts.focus) replayPaneTab(mode).focus();
+  if (changed && opts.push && currentView === "replay") history.pushState(null, "", location.pathname + `#replay/${mode}`);
+  else if (currentView === "replay") history.replaceState(null, "", location.pathname + `#replay/${mode}`);
+}
+
+function bindReplayPanes() {
+  for (const name of REPLAY_PANES) {
+    const tab = replayPaneTab(name);
+    if (tab) tab.addEventListener("click", () => { replayPaneWanted = name; replayMode(name, { push: true }); });
+  }
+  $("replay-subtabs").addEventListener("keydown", (event) => {
+    const panes = replayPanes();
+    const i = Math.max(0, panes.indexOf(replayPaneNow));
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: panes.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    replayPaneWanted = panes[(next + panes.length) % panes.length];
+    replayMode(replayPaneWanted, { push: true, focus: true });
+  });
 }
 
 // ---- 작업 종류: 켜진 확장이 등록한 종류에 따라 탭·제목·주소 칸을 맞춘다 ----
@@ -325,14 +468,21 @@ async function bindDownloads() {
       loadJobs();
     });
   }
-  if (!DOWNLOAD_MODES.length) $("replay-url-pane").hidden = false; // 채널 목록이 없으면 주소로 받기만 있다
+  bindReplayPanes();
+  replayMode(replayPaneWanted || "url"); // 채널 목록이 없으면 주소로 받기와 작업만 있다. 목록은 공급자를 받은 뒤 연다
   for (const mode of DOWNLOAD_MODES) mode.bind();
   const info = await api("GET", "/api/replay/kinds");
   downloadKinds = (info && Array.isArray(info.kinds)) ? info.kinds : [];
   showKinds();
 }
 
-registerView("replay", { load: loadReplay, tick: tickReplay, bind: bindDownloads });
+registerView("replay", {
+  load: loadReplay, tick: tickReplay, bind: bindDownloads,
+  hash: () => (replayPaneNow ? `#replay/${replayPaneNow}` : "#replay"),
+  // #replay/list·url·jobs로 열면 그 칸을 연다(채널 목록은 공급자를 받은 뒤에 열린다)
+  fromHash: (part) => { if (REPLAY_PANES.includes(part)) { replayPaneWanted = part; if (replayPanes().includes(part)) replayMode(part); } },
+  hashChange: (part) => { if (REPLAY_PANES.includes(part)) { replayPaneWanted = part; replayMode(part); } },
+});
 // 탭 배지와 위쪽 안내는 어느 화면에서든 갱신한다(보기 전용 모드는 빼고)
 registerBackground(() => {
   api("GET", "/api/replay/status").then((st) => { showReplayBadge(st.active); showAdmission(st); }).catch(() => null);
@@ -463,6 +613,7 @@ registerSettingsPart("replay", {
       replay_connections: Number(f.replay_connections.value),
       replay_segment_connections: Number(f.replay_segment_connections.value),
       replay_pause_while_recording: f.replay_pause_while_recording.checked,
+      replay_preallocate: f.replay_preallocate.checked, //
       replay_window_enabled: f.replay_window_enabled.checked,
       replay_window_end_action: f.replay_window_end_action.value,
       replay_window_rules: collectWindowRules(),
@@ -477,6 +628,7 @@ registerSettingsPart("replay", {
     f.replay_segment_connections.value = s.replay_segment_connections;
     // 녹화 중 멈춤과 다운로드 허용 시간대
     f.replay_pause_while_recording.checked = s.replay_pause_while_recording;
+    f.replay_preallocate.checked = s.replay_preallocate !== false;
     f.replay_window_enabled.checked = s.replay_window_enabled;
     f.replay_window_end_action.value = s.replay_window_end_action;
     $("window-rules").replaceChildren(...s.replay_window_rules.map(windowRuleRow));

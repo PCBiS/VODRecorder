@@ -41,14 +41,47 @@ function leavingPage() {
   if (window.lrBoot) window.lrBoot.leaving();
 }
 
-async function api(method, path, body) {
+// 로그인 화면으로는 한 번만 넘어간다. 한 번의 주기 조회에서 401이 여럿 와도 이동은 하나다.
+// 비밀번호를 바꾸는 동안에는 붙잡아 둔다: 바꾸는 순간 세션이 끊겨 다른 조회가 401을 받는데,
+// 그때 넘어가면 안내 문구를 보여 주지 못하고 채워진 폼 때문에 미저장 확인창까지 뜬다
+let loginLeaving = false;
+let loginHeld = false;
+let loginWanted = false;
+
+function goLogin() {
+  if (loginHeld) { loginWanted = true; return; }
+  if (loginLeaving) return;
+  loginLeaving = true;
+  setTimeout(() => { loginLeaving = false; }, 3000); // 미저장 확인창에서 머물기를 고르면 다음 401에 다시 묻는다
+  leavingPage();
+  location.replace("/login");
+}
+
+function holdLogin() {
+  loginHeld = true;
+  loginWanted = false;
+}
+
+// go가 참이면 무조건 넘어가고, 아니면 붙잡아 둔 동안 401이 왔을 때만 넘어간다
+function releaseLogin(go) {
+  loginHeld = false;
+  if (go || loginWanted) { loginWanted = false; goLogin(); }
+}
+
+function stopRefresh() {
+  clearInterval(timer);
+  timer = null;
+}
+
+// own401: 이 요청의 401은 세션 만료가 아니라 요청의 답이다(현재 비밀번호가 틀림). 넘어가지 않고 오류로 돌려준다
+async function api(method, path, body, opts) {
   const headers = {};
   if (method !== "GET") headers["X-CSRF-Token"] = csrf;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const resp = await fetch(path, {
     method, headers, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (resp.status === 401) { leavingPage(); location.replace("/login"); throw new Error("로그인이 필요합니다"); }
+  if (resp.status === 401 && !(opts && opts.own401)) { goLogin(); throw new Error("로그인이 필요합니다"); }
   if (resp.status === 403 && !viewOnly) {
     const data = await resp.clone().json().catch(() => ({}));
     if (data.view_only) { leavingPage(); location.reload(); throw new Error(data.error); } // 계정이 지워져 보기 전용이 됐다
@@ -324,7 +357,7 @@ function createRowMenu(id) {
     if (first) first.focus({ preventScroll: true });
   }
 
-  function bindRow(tr, onOpen) {
+  function bindRow(tr, onOpen, { touchButton } = {}) {
     tr.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       if (Date.now() - pressedAt < 700) return; // 길게 누르기로 이미 열었다(안드로이드는 contextmenu도 낸다)
@@ -333,7 +366,8 @@ function createRowMenu(id) {
     // 휴대폰: 길게 누르면 메뉴(iOS는 contextmenu를 내지 않는다)
     let press = null;
     tr.addEventListener("touchstart", (ev) => {
-      if (ev.touches.length !== 1 || ev.target.closest("button, a, input, select, textarea")) return;
+      const control = ev.target.closest("button, a, input, select, textarea");
+      if (ev.touches.length !== 1 || (control && control !== touchButton)) return;
       const t = ev.touches[0];
       const x = t.clientX, y = t.clientY;
       press = setTimeout(() => {
@@ -396,7 +430,13 @@ async function show(view, opts = {}) {
   const again = currentView === view;
   currentView = view;
   document.body.dataset.view = view;
-  for (const tab of document.querySelectorAll(".tab")) tab.setAttribute("aria-selected", String(tab.dataset.view === view));
+  let activeTab = null;
+  for (const tab of document.querySelectorAll(".tab")) {
+    const on = tab.dataset.view === view;
+    tab.setAttribute("aria-selected", String(on));
+    if (on) activeTab = tab;
+  }
+  scrollTabIntoView(activeTab);
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== `view-${view}`;
   const spec = VIEWS[view];
   history.replaceState(null, "", (viewOnly ? "?view=1" : location.pathname) + (spec.hash ? spec.hash() : `#${view}`));
@@ -445,12 +485,71 @@ function showThemeButton(theme) {
   button.title = label;
 }
 
+// 탭 줄이 넘칠 때만 좌우 스크롤 단추를 보이고, 고른 탭을 보이는 곳으로 옮긴다
+function updateTabsScroll() {
+  const nav = document.querySelector(".tabs");
+  const wrap = document.querySelector(".tabs-wrap");
+  if (!nav || !wrap || typeof nav.scrollWidth !== "number" || typeof wrap.clientWidth !== "number") return false;
+  const prev = wrap.querySelector(".tabs-scroll.prev");
+  const next = wrap.querySelector(".tabs-scroll.next");
+  const wrapped = typeof getComputedStyle === "function" && getComputedStyle(nav).overflowX === "visible";
+  const overflows = !wrapped && nav.scrollWidth > wrap.clientWidth + 1;
+  const hidePrev = !(overflows && nav.scrollLeft > 1);
+  const hideNext = !(overflows && nav.scrollLeft < nav.scrollWidth - nav.clientWidth - 1);
+  let changed = false;
+  if (prev && prev.hidden !== hidePrev) { prev.hidden = hidePrev; changed = true; }
+  if (next && next.hidden !== hideNext) { next.hidden = hideNext; changed = true; }
+  return changed;
+}
+
+function scrollTabIntoView(tab) {
+  if (!tab) return;
+  const nav = document.querySelector(".tabs");
+  if (!nav || typeof nav.scrollWidth !== "number") return;
+  updateTabsScroll();
+  if (nav.scrollWidth > nav.clientWidth + 1 && typeof tab.scrollIntoView === "function") {
+    tab.scrollIntoView({ inline: "nearest", block: "nearest" });
+    if (updateTabsScroll()) tab.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+  updateTabsScroll();
+}
+
+function bindTabsScroll() {
+  const nav = document.querySelector(".tabs");
+  const wrap = document.querySelector(".tabs-wrap");
+  if (!nav || !wrap || typeof nav.scrollWidth !== "number") return;
+  const prev = wrap.querySelector(".tabs-scroll.prev");
+  const next = wrap.querySelector(".tabs-scroll.next");
+  const step = () => Math.max(120, Math.round(nav.clientWidth * 0.65));
+  if (prev) prev.addEventListener("click", () => { nav.scrollBy({ left: -step(), behavior: "smooth" }); });
+  if (next) next.addEventListener("click", () => { nav.scrollBy({ left: step(), behavior: "smooth" }); });
+  nav.addEventListener("scroll", updateTabsScroll, { passive: true });
+  window.addEventListener("resize", () => scrollTabIntoView(nav.querySelector('.tab[aria-selected="true"]')));
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(updateTabsScroll);
+    ro.observe(wrap);
+    ro.observe(nav);
+  }
+  if (typeof MutationObserver === "function") {
+    const mo = new MutationObserver(updateTabsScroll);
+    mo.observe(nav, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["hidden", "class"] });
+  }
+  nav.addEventListener("wheel", (ev) => {
+    if (nav.scrollWidth <= nav.clientWidth + 1 || ev.ctrlKey || ev.shiftKey) return;
+    if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+    ev.preventDefault();
+    nav.scrollLeft += ev.deltaY;
+  }, { passive: false });
+  updateTabsScroll();
+}
+
 function bindCommon() {
   showThemeButton(currentTheme());
   $("theme").addEventListener("click", () => {
     const i = THEMES.findIndex((x) => x[0] === currentTheme());
     applyTheme(THEMES[(i + 1) % THEMES.length][0]);
   });
+  bindTabsScroll();
   for (const spec of Object.values(VIEWS)) if (spec.bindCommon) spec.bindCommon();
 }
 
@@ -523,7 +622,7 @@ async function boot() {
   for (const spec of Object.values(VIEWS)) if (spec.bind) spec.bind(); // 화면마다 단추·폼을 묶는다(등록 순서)
 
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", (ev) => show(tab.dataset.view, { trigger: ev.currentTarget }));
-  $("logout").addEventListener("click", async () => { await act(() => api("POST", "/api/logout")); location.replace("/login"); });
+  $("logout").addEventListener("click", async () => { await act(() => api("POST", "/api/logout")); goLogin(); });
   bindCommon();
 
   const first = viewFromHash();

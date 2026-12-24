@@ -349,6 +349,9 @@ function sessionRow(s, marks, now, mergeBySession) {
   for (const [k, v] of facts) dl.append(el("dt", { text: k }), el("dd", { text: v }));
   const rowCls = ["srow", s.finalize_status === "failed" || s.end_reason === "error" ? "bad" : "", s.file_exists === false ? "missing" : ""].filter(Boolean).join(" ");
   const row = el("details", { class: rowCls, id: `sess-${s.id}` }, summary, dl);
+  if (!viewOnly && s.live_id && (!s.platform || s.platform === "chzzk") && VIEWS.chat?.openSession) {
+    row.append(el("button", { type: "button", class: "btn", text: "이 방송의 채팅", onclick: () => VIEWS.chat.openSession(s.live_id) }));
+  }
   if (openRows.has(s.id)) row.open = true;
   row.addEventListener("toggle", () => { if (row.open) openRows.add(s.id); else openRows.delete(s.id); });
   return row;

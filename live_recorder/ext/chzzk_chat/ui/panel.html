@@ -1,0 +1,30 @@
+<div id="spanel-chat" class="subpanel" role="tabpanel" aria-labelledby="stab-chat" tabindex="0" hidden>
+  <form id="chat-set-form" hidden></form>
+  <section class="panel">
+    <h2>채팅 수집</h2>
+    <p>방송 중과 방송 밖의 닉네임, 메시지, 사용자 식별값(해시)과 익명 후원 토큰이 저장될 수 있습니다. 수집·보관·공유는 사용자의 책임입니다. 채팅 읽기를 허용한 접근 키를 MCP에 연결하면 AI 서비스에도 기록이 전달됩니다.</p>
+    <div class="row">
+      <label><input type="checkbox" id="chat-recording"> 녹화 채널 따라가기</label>
+      <label>동시 수집 상한 <input type="number" min="1" max="100" id="chat-limit"></label>
+      <label title="녹화 채널이 아닌 채널의 방송 확인 사이 간격. 줄이면 방송 시작을 빨리 알지만 같은 IP의 녹화 감시와 요청 제한을 나눠 씁니다">방송 확인 간격(초) <input type="number" min="5" max="600" id="chat-gap"></label>
+      <label><input type="checkbox" id="chat-allow-delete"> 압축 완료 기록 삭제 허용</label>
+      <button type="button" class="btn primary" id="chat-apply">설정 저장</button>
+    </div>
+    <p id="chat-info" class="muted" role="status"></p>
+  </section>
+  <section class="panel">
+    <h2>수집 대상</h2>
+    <p class="muted">방송 중인 채널을 우선하고 녹화, 팔로우, 직접 등록 순으로 연결합니다. 등록한 채널을 빼도 저장된 채팅은 남습니다.</p>
+    <div id="chat-channels"></div>
+    <form class="row" id="chat-add">
+      <input id="chat-id" placeholder="치지직 채널 주소 또는 ID" aria-label="채널 주소" required>
+      <input id="chat-name" maxlength="30" placeholder="표시 이름" aria-label="표시 이름" required>
+      <button class="btn" type="submit">직접 등록</button>
+    </form>
+    <p class="muted">직접 등록 후 수집 시작을 눌러 주세요.</p>
+    <details><summary>팔로우에서 선택</summary>
+      <p>팔로우만으로는 채팅을 수집하지 않습니다. 체크한 채널만 수집합니다.</p>
+      <div id="chat-follows"></div>
+    </details>
+  </section>
+</div>

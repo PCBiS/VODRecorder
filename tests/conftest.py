@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -171,6 +172,8 @@ class FakeChzzk:
         self.media_dir = media_dir
         self.broadcasts: dict[str, Broadcast | None] = {}
         self.tm_fail = False
+        self.tm_tmp = True  # 거짓이면 새 타임머신 API가 tmp=false·일반 라이브를 돌려준다(이용권 없음·타임머신 꺼짐)
+        self.tm_require_token: int = 0  # 403 또는 400으로 두면 타임머신 조각 요청에 __bgda__가 없을 때 그 상태로 거절한다
         self.down = False  # 재생목록·조각 요청이 전부 503
         self.live_window = 6
         self.tm_window = 3600
@@ -270,7 +273,7 @@ class FakeChzzk:
         path = f"{self.base}/hls/{token}/{kind}/master.m3u8?hdnts=st=1~exp=2~hmac={token}"
         open_text = b.open_date.strftime("%Y-%m-%dT%H:%M:%S")
         return {"meta": {"liveId": b.live_id},
-                "live": {"open": open_text, "start": open_text, "status": "STARTED"},
+                "live": {"open": open_text, "start": open_text, "status": "STARTED", "timeMachine": kind == "tm"},
                 "media": [{"mediaId": "HLS", "protocol": "HLS", "path": path, "encodingTrack": self._tracks()}]}
 
     def live_detail(self, channel_id: str) -> tuple[int, dict]:
@@ -294,14 +297,22 @@ class FakeChzzk:
         }
         return 200, {"code": 200, "content": content}
 
-    def time_machine(self, live_id: str) -> tuple[int, dict]:
-        b = self._find(live_id)
+    def time_machine(self, channel_id: str, query: str = "") -> tuple[int, dict]:
+        b = self.broadcasts.get(channel_id)
         self.tm_calls.append(b.published() if b else -1)
         if self.tm_fail:
             return 500, {"code": 500, "message": "boom"}
         if b is None:
             return 404, {"code": 404, "message": "존재하지 않는 라이브입니다."}
-        return 200, {"code": 200, "content": {"openDate": "", "playback": self._playback(b, "tm")}}
+        if not b.api_open:
+            pb = {"meta": {"liveId": b.live_id}, "live": {"status": "ENDED", "timeMachine": True}, "media": []}
+            return 200, {"code": 200, "content": {"tmp": True, "playbackLiveId": int(b.live_id), "playbackJson": json.dumps(pb)}}
+        tm_flag = parse_qs(query).get("tm") == ["true"]
+        if not tm_flag or not self.tm_tmp:
+            return 200, {"code": 200, "content": {"tmp": False, "playbackLiveId": int(b.live_id),
+                                                  "playbackJson": json.dumps(self._playback(b, "live"))}}
+        return 200, {"code": 200, "content": {"tmp": True, "playbackLiveId": int(b.live_id),
+                                              "playbackJson": json.dumps(self._playback(b, "tm"))}}
 
     @property
     def hevc_listed(self) -> bool:
@@ -450,8 +461,8 @@ class FakeChzzk:
                     if parts[0] == "api" and parts[-1] == "live-detail":
                         status, body = server.live_detail(parts[4])
                         return self._send(status, json.dumps(body).encode())
-                    if parts[0] == "api" and parts[-1] == "time-machine":
-                        status, body = server.time_machine(parts[4])
+                    if parts[0] == "api" and parts[-1] == "live-playback-json-meta":
+                        status, body = server.time_machine(parts[4], query)
                         return self._send(status, json.dumps(body).encode())
                     if parts[0] == "hls":
                         if server.down:
@@ -496,6 +507,10 @@ class FakeChzzk:
                         if name == "media.m3u8":
                             return self._send(200, server.media_playlist(b, kind, parts[3]).encode(), "application/vnd.apple.mpegurl")
                         if name == "init.mp4" or name.startswith("seg"):
+                            if server.tm_require_token and kind == "tm":
+                                expected = f"st=1~exp=2~hmac={parts[1]}"
+                                if parse_qs(query).get("__bgda__") != [expected]:
+                                    return self._send(server.tm_require_token, b"forbidden", "text/html")
                             if name.startswith("seg") and int(name[3:8]) >= b.published():
                                 return self._send(404, b"not yet", "text/plain")
                             return self._send(200, (media_dir / name).read_bytes(), "video/mp4")

@@ -315,15 +315,16 @@ def test_zip64_over_4gib_sparse_file_and_65535_entries_header():
         assert plan.total_bytes > 4 * 1024 ** 3
 
         streamer = files.ZipStreamer(plan)
-        chunks = []
-        try:
-            while (chunk := streamer.next_chunk()) is not None:
-                chunks.append(chunk)
-        finally:
-            streamer.close()
-        assert streamer.sent_bytes == plan.total_bytes
 
-        buf = SparseZipBuffer(chunks)
+        def chunks():  # 조각을 모아 두지 않고 하나씩 넘긴다(모으면 4 GiB를 메모리에 쥔다)
+            try:
+                while (chunk := streamer.next_chunk()) is not None:
+                    yield chunk
+            finally:
+                streamer.close()
+
+        buf = SparseZipBuffer(chunks())
+        assert streamer.sent_bytes == plan.total_bytes
         with zipfile.ZipFile(buf, "r") as zf:
             assert zf.namelist() == [huge_name]
             info = zf.getinfo(huge_name)
@@ -432,9 +433,9 @@ def test_zip_concurrency_limit_and_disconnect_cleanup(tmp_path, server, tools, m
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
-    s.close()
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
-    t = threading.Thread(target=srv.run, daemon=True)
+    # 잡은 소켓을 닫지 않고 넘긴다. 닫은 뒤 같은 포트로 다시 bind하면 그사이 병렬 시험이 가져갈 수 있다(vodrecorder#15)
+    t = threading.Thread(target=srv.run, kwargs={"sockets": [s]}, daemon=True)
     t.start()
     while not srv.started:
         time.sleep(0.05)
@@ -574,9 +575,9 @@ def test_files_zip_browser_e2e(tmp_path, server, tools, monkeypatch):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
-    s.close()
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
-    t = threading.Thread(target=srv.run, daemon=True)
+    # 잡은 소켓을 닫지 않고 넘긴다. 닫은 뒤 같은 포트로 다시 bind하면 그사이 병렬 시험이 가져갈 수 있다(vodrecorder#15)
+    t = threading.Thread(target=srv.run, kwargs={"sockets": [s]}, daemon=True)
     t.start()
     deadline = time.monotonic() + 30
     while not srv.started:

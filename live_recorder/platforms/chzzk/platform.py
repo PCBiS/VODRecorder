@@ -12,15 +12,15 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from ...core import httpread
+from ...core import httpread, streamhost
 
-from ..base import ApiError, ChannelParseError, CredentialSpec, Features, Verdict, host_allowed
+from ..base import ApiError, BroadcastChanged, ChannelParseError, CredentialSpec, Features, Verdict
 from .. import cookiefile
 from . import api
 
 # 썸네일 주소의 `{type}` 자리에 넣을 크기 값(480이 200·image/jpeg로 답한다)
 THUMB_TYPE: str | None = "480"
-THUMB_HOSTS = ("pstatic.net", "akamaized.net")  # 실측: 라이브 썸네일은 *.akamaized.net. 다시보기 썸네일은 *.pstatic.net
+EMOJI_HOSTS = ("nng-phinf.pstatic.net", "ssl.pstatic.net")  # 채팅 이모티콘 그림. chat_worker.emoji와 같다
 
 # 채널 주소로 받는 호스트. `/live/<ID>`와 `/<ID>`
 CHANNEL_HOSTS = ("chzzk.naver.com", "www.chzzk.naver.com", "m.chzzk.naver.com")
@@ -37,8 +37,8 @@ def thumbnail_url(raw: str | None) -> str | None:
         if THUMB_TYPE is None:
             return None
         url = url.replace("{type}", THUMB_TYPE)
-    if "{" in url or "}" in url or not host_allowed(url, THUMB_HOSTS):
-        return None  # 모르는 자리표시나 허용하지 않은 호스트
+    if "{" in url or "}" in url or not streamhost.image_ok(url):
+        return None  # 모르는 자리표시나 https가 아닌 주소
     return url
 
 
@@ -68,14 +68,14 @@ class ChzzkPlatform:
     credential_spec = CredentialSpec(
         names=api.COOKIE_NAMES, title="치지직 쿠키",
         help="성인 방송처럼 로그인이 필요한 방송에 씁니다.\n저장한 값은 화면에 다시 나오지 않습니다.", checkable=True)
-    thumbnail_hosts = THUMB_HOSTS
+    emoji_hosts = EMOJI_HOSTS
     channel_hint = "https://chzzk.naver.com/live/… 또는 32자리 ID"
     channel_id_error = "채널 ID는 치지직 채널 주소의 32자리 UID입니다"
     # 화면이 서버에 묻지 않고 주소를 해석할 수 있게 내놓는 규칙
     channel_rule = {"id_pattern": "^[0-9a-f]{32}$", "hosts": list(CHANNEL_HOSTS), "path_prefix": "live",
                     "error": "치지직 채널 주소(https://chzzk.naver.com/live/…)나 32자리 채널 ID가 아닙니다"}
     # 로그 내보내기의 가리기: 쿠키 이름 꼴, 주소의 서명 질의 이름(CDN 토큰), 방송 ID 키(정규식 조각)
-    log_mask = {"cookie_patterns": (r"NID_[A-Z]+",), "query_params": ("__gda__", MASTER_TOKEN_PARAM, "hdntl"),
+    log_mask = {"cookie_patterns": (r"NID_[A-Z]+",), "query_params": ("__gda__", MASTER_TOKEN_PARAM, SEGMENT_TOKEN_PARAM, "hdntl"),
                 "live_id_keys": ("liveId",),
                 # 주소 경로에 든 서명 조각(`/hdntl=…/`)
                 "path_signatures": ("hdntl", "hdnts", "__gda__", "__bgda__")}
@@ -132,6 +132,17 @@ class ChzzkPlatform:
     def tool_action(self, cfg: Any, name: str, action: str) -> dict[str, Any]:
         raise KeyError(name)
 
+    def following_url(self, cfg):
+        return self.api_base(cfg).rstrip("/") + "/service/v1/channels/followings?page=0&size=505&sortType=FOLLOW"
+
+    def parse_following(self, payload):
+        for item in payload["content"]["followingList"][:505]:
+            channel = item.get("channel") or {}
+            cid = item.get("channelId")
+            if isinstance(cid, str) and self.valid_channel_id(cid):
+                live = channel.get("openLive") is True or bool((item.get("liveInfo") or {}).get("liveTitle"))
+                yield cid, channel.get("channelName"), live
+
     def valid_channel_id(self, value: str) -> bool:
         return api.valid_channel_id(value)
 
@@ -155,16 +166,20 @@ class ChzzkPlatform:
     def refresh_stream(self, http: httpx.Client, spec: dict[str, Any], credentials: dict[str, str] | None) -> str:
         """타임머신이면 타임머신 API, 아니면 방송 확인 API를 다시 불러 새 마스터 주소를 받는다."""
         kind, url = spec.get("kind"), spec.get("url")
-        resp = httpread.get(http, url, api.MAX_RESPONSE, params=api.cache_buster(), headers=api.api_headers(credentials))
+        params = api.time_machine_params() if kind == "timemachine" else api.cache_buster()
+        resp = httpread.get(http, url, api.MAX_RESPONSE, params=params, headers=api.api_headers(credentials))
         try:
             body = resp.json()
         except ValueError:
             body = None
         if kind == "timemachine":
-            return api.parse_time_machine(resp.status_code, body)
+            return api.parse_time_machine(resp.status_code, body, expected_live_id=spec.get("live_id"))
         result = api.parse_live_detail(resp.status_code, body)
         if result.verdict is not Verdict.LIVE or not result.info or not result.info.hls_url:
             raise ApiError(f"live-detail: {result.verdict.value} {result.detail}")
+        expected = spec.get("live_id")
+        if expected and result.info.live_id and result.info.live_id != expected:
+            raise BroadcastChanged("치지직: 방송 ID가 바뀌었습니다")
         return result.info.hls_url
 
     def segment_token(self, master_url: str) -> tuple[str, str] | None:

@@ -85,7 +85,7 @@ class ReplayExtension(Extension):
     # 채널 다시보기 목록의 화면·경로·수집은 downloads의 공통 부분이 맡고, 이 확장은 치지직 공급자를 등록한다.
     # 화면 조각(채널 목록 방식)은 공급자가 있을 때만 들어가도록 공급자를 내는 확장이 밝힌다
     ui_dir = api.LIST_FRAGMENT.parent
-    html = {"downloads-modes": api.LIST_FRAGMENT.name}
+    html = dict(api.LIST_HTML)
 
     def routes(self, ctx: ExtensionContext):
         ctx.catalog = Catalog(ctx)

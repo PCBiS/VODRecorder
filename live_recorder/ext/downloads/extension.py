@@ -56,6 +56,7 @@ SETTINGS = {
     "replay_window_rules": SettingSpec((), _window_rules, "시간대 규칙", list_value=True),
     "replay_window_end_action": SettingSpec("pause", _end_action, "시간대 끝 동작"),
     "replay_pause_while_recording": SettingSpec(True, config.bool_value, "녹화 중 멈춤"),
+    "replay_preallocate": SettingSpec(True, config.bool_value, "저장 공간 미리 잡기"),
 }
 
 

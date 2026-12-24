@@ -231,6 +231,8 @@ def test_cookie_check_daily_and_after_adult_failure(tmp_path, server, tools):
             assert server.count("/api/user-status") == 0  # 쿠키가 없으면 하루 확인도 하지 않는다
             credentials.save(h.cfg, "chzzk", {"NID_AUT": "a", "NID_SES": "b"})
             await h.until(lambda: server.count("/api/user-status") >= 1, what="하루 한 번 확인")
+            # 가짜 서버가 요청을 센 때와 엔진이 결과를 적는 때 사이에 틈이 있다(부하가 걸리면 드러난다)
+            await h.until(lambda: h.engine.last_cookie_check is not None, what="확인 결과 기록")
             assert h.engine.last_cookie_check["reason"] == "daily"
             server.user_status = (500, {})
             n = server.count("/api/user-status")

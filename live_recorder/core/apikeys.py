@@ -112,12 +112,12 @@ class KeyStore:
             for k in self._load():
                 expires = k.get("expires_at")
                 expired = bool(expires and datetime.fromisoformat(expires) <= now)
-                out.append({"id": k["id"], "name": k["name"], "scope": k["scope"], "scope_label": SCOPE_LABELS[k["scope"]],
+                out.append({"id": k["id"], "name": k["name"], "scope": k["scope"], "scope_label": SCOPE_LABELS[k["scope"]], "chat_read": k.get("chat_read") is True,
                             "prefix": k["prefix"], "created_at": k["created_at"], "expires_at": expires, "expired": expired,
                             "last_used_at": k.get("last_used_at"), "uses": int(k.get("uses") or 0)})
             return out
 
-    def create(self, name: Any, scope: Any, expiry: Any) -> tuple[str, dict[str, Any]]:
+    def create(self, name: Any, scope: Any, expiry: Any, chat_read: bool = False) -> tuple[str, dict[str, Any]]:
         """발급. (키 값, 목록 줄). 값은 이때만 돌려준다."""
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > NAME_MAX:
             raise ApiKeyError(f"이름은 1~{NAME_MAX}자입니다")
@@ -132,11 +132,20 @@ class KeyStore:
             now = self.clock()
             days = EXPIRY_DAYS[expiry]
             item = {"id": secrets.token_hex(8), "name": name.strip(), "scope": scope, "prefix": value[:8],
-                    "hash": _digest(value), "created_at": _iso(now), "expires_at": _iso(now + timedelta(days=days)) if days else None,
+                    "chat_read": chat_read is True, "hash": _digest(value), "created_at": _iso(now), "expires_at": _iso(now + timedelta(days=days)) if days else None,
                     "last_used_at": None, "uses": 0}
             keys.append(item)
             self._write()
         return value, next(k for k in self.list() if k["id"] == item["id"])
+
+    def set_chat_read(self, ident: str, enabled: bool) -> bool:
+        with self._mutate() as keys:
+            for item in keys:
+                if item["id"] == ident:
+                    item["chat_read"] = enabled is True
+                    self._write()
+                    return True
+            return False
 
     def revoke(self, ident: str) -> bool:
         with self._mutate() as keys:

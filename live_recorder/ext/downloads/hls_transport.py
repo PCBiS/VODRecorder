@@ -52,17 +52,21 @@ def _naver_origin(url):
 
 
 def is_signed_naver_hls(url):
+    """`_lsu_sa_` 서명이 든 재생목록 주소인가. 호스트로 가리지 않는다(CDN이 바뀌어도 서명을 물려줘야 받는다).
+    받아도 되는 주소인지는 부른 쪽의 check_url이 본다."""
     try:
-        _naver_origin(url)
+        _origin(url)
         return urlsplit(url).path.lower().endswith('.m3u8') and any(
             _query_key(part) == '_lsu_sa_' for part in urlsplit(url).query.split('&'))
     except (ReplayFailure, TypeError):
         return False
 
 
-def _unsigned_origin(url, check_url):
-    """서명 질의가 없는 HLS(빠른 다시보기)의 주소 검사. 네이버 서명을 물려주지 않으므로 pstatic.net으로 묶지 않고,
-    부른 쪽의 허용 호스트 검사(check_url)를 쓴다. 치지직 빠른 다시보기는 *.akamaized.net에서 온다."""
+def _checked_origin(url, check_url):
+    """부른 쪽의 검사(check_url)를 지난 주소의 출처. 검사를 주지 않으면 pstatic.net만 받는다.
+    서명 질의는 재생목록과 같은 출처에만 물려주므로(_media_url) 호스트 이름으로 묶지 않는다."""
+    if check_url is None:
+        return _naver_origin(url)
     origin = _origin(url)  # https·443·사용자 정보 없음
     check_url(url)
     return origin
@@ -70,11 +74,8 @@ def _unsigned_origin(url, check_url):
 
 def _media_url(parent, child, inherit_query=True, check_url=None):
     absolute = urljoin(parent, child)
-    if not inherit_query and check_url is not None:
-        _unsigned_origin(absolute, check_url)
-        return absolute
-    child_origin = _naver_origin(absolute)
-    if child_origin != _naver_origin(parent) or not inherit_query:
+    child_origin = _checked_origin(absolute, check_url)
+    if not inherit_query or child_origin != _checked_origin(parent, check_url):
         return absolute
     parsed = urlsplit(absolute)
     query = parsed.query.split('&') if parsed.query else []
@@ -135,14 +136,10 @@ def safe_tag(line, rewrite_uri):
 def rewrite_media_playlist(content, manifest_url, inherit_query=True, check_url=None):
     """조각 주소와 KEY/MAP 주소를 절대 주소로 바꾼다. 서명된 질의는 그대로 물려준다.
 
-    check_url은 서명이 없는 받기(inherit_query=False)에서만 쓴다. 주면 재생목록과 모든 조각 주소를 그 검사로 본다.
-    서명된 받기는 언제나 pstatic.net만 받는다."""
+    check_url을 주면 재생목록과 모든 조각 주소를 그 검사로 본다. 주지 않으면 pstatic.net만 받는다."""
     if inherit_query and not is_signed_naver_hls(manifest_url):
         raise ReplayFailure('protocol_denied')
-    if not inherit_query and check_url is not None:
-        _unsigned_origin(manifest_url, check_url)
-    else:
-        _naver_origin(manifest_url)
+    _checked_origin(manifest_url, check_url)
     if isinstance(content, bytes):
         if len(content) > MAX_MANIFEST_BYTES:
             raise ReplayFailure('invalid_media')
@@ -234,6 +231,7 @@ def run_signed_hls(input_url, output_file, section, ffmpeg, headers, subprocess_
                    inherit_query=True, on_progress=None, output_format=None, check_url=None):
     if inherit_query and not is_signed_naver_hls(input_url):
         raise ReplayFailure('protocol_denied')
+    _checked_origin(input_url, check_url)
     before, after = _section_args(section)
     try:
         payload = rewrite_media_playlist(_fetch_manifest(input_url, headers), input_url, inherit_query, check_url)

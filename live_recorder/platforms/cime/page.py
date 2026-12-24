@@ -66,10 +66,17 @@ def live_objects(body: str) -> list[dict[str, Any]]:
     return found
 
 
+def _recorded(obj: dict[str, Any]) -> bool:
+    """다시보기·클립 객체인가. 이들에는 길이(`duration`)가 있고 방송에는 없다.
+    값이 비어 있으면 방송으로 본다(방송을 놓치지 않는 쪽)."""
+    return bool(obj.get("duration") or obj["playback"].get("duration"))
+
+
 def find_live(body: str, channel_id: str) -> dict[str, Any] | None:
-    """그 채널의 방송 객체(채널 ID 일치). 방송 중(ACTIVE)인 것을 먼저 고른다."""
+    """그 채널의 방송 객체(채널 ID 일치). 방송 중(ACTIVE)인 것을 먼저 고른다.
+    화면에는 같은 채널의 다시보기도 `ACTIVE`로 함께 들어 있어 뺀다."""
     mine = [o for o in live_objects(body)
-            if isinstance(o.get("channel"), dict) and str(o["channel"].get("id")) == str(channel_id)]
+            if isinstance(o.get("channel"), dict) and str(o["channel"].get("id")) == str(channel_id) and not _recorded(o)]
     active = [o for o in mine if o.get("state") == "ACTIVE"]
     return (active or mine or [None])[0]
 

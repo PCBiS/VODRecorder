@@ -60,7 +60,8 @@ class ReplayService:
     def _extras(self, platform_id: str | None = None) -> dict:
         settings = self.get_settings()
         extras: dict[str, Any] = {"connections": settings.replay_connections,
-                                  "segment_connections": settings.replay_segment_connections}
+                                  "segment_connections": settings.replay_segment_connections,
+                                  "preallocate": bool(settings.replay_preallocate)}
         platform = registry.find(platform_id) if platform_id else None
         if platform is not None:  # 작업 종류의 플랫폼. 자격은 플랫폼 자격 저장으로만 읽는다
             extras["cookies"] = credentials.load(self.cfg, platform.id)
@@ -76,7 +77,8 @@ class ReplayService:
                              ffprobe=self.cfg.ffprobe, ffmpeg=self.cfg.ffmpeg, task_extras=self._extras,
                              disk_free=self.disk_free, analysis_timeout=self.analysis_timeout,
                              low_priority=lambda: self.get_settings().finalize_low_priority,
-                             admission=self.admission, request_gate=self.request_gate)
+                             admission=self.admission, request_gate=self.request_gate,
+                             preallocate=lambda: bool(self.get_settings().replay_preallocate))
 
     def admission(self, target: str | None = None) -> dict[str, Any]:
         """전체 일시정지·녹화 중·시간대로 정한 입장 상태(여유 공간은 관리자가 더한다). 1초 동안 다시 쓴다.

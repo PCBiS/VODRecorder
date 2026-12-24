@@ -366,8 +366,6 @@ class Finalizer:
             raw = retry_source(session)
             if raw is None:
                 return "skipped"
-            await asyncio.to_thread(self.store.update_session, session_id,
-                                    finalize_retries=int(session.get("finalize_retries") or 0) + 1)
         channel_id = session["channel_id"]
         platform_id = session.get("platform")
         settings = await asyncio.to_thread(self.store.get_settings)
@@ -376,6 +374,9 @@ class Finalizer:
         async with lock, sem:
             if self.closing:
                 return "pending"
+            if retry:  # 한 번뿐인 재시도는 실제로 시도할 때 센다(종료 중이라 물러난 것은 세지 않는다)
+                await asyncio.to_thread(self.store.update_session, session_id,
+                                        finalize_retries=int(session.get("finalize_retries") or 0) + 1)
             await asyncio.to_thread(self.store.add_finalizing, channel_id, 1, platform_id)
             await asyncio.to_thread(self.store.update_session, session_id, finalize_status="running")
             if self.events:

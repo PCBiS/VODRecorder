@@ -31,14 +31,6 @@ function vlParams(extra = {}) {
   return new URLSearchParams({ platform: vl.platform, ...extra }).toString();
 }
 
-function replayMode(mode) {
-  if (mode === "list" && !vl.providers.length) mode = "url"; // 공급자가 없으면 목록 보기는 없다
-  $("replay-mode-list").setAttribute("aria-selected", String(mode === "list"));
-  $("replay-mode-url").setAttribute("aria-selected", String(mode === "url"));
-  $("replay-list-pane").hidden = mode !== "list";
-  $("replay-url-pane").hidden = mode !== "url";
-}
-
 function vlCollecting() {
   return Boolean(vl.collect && (vl.collect.status === "running" || vl.collect.status === "queued"));
 }
@@ -60,10 +52,11 @@ function channelOption(c) {
 // 공급자 목록으로 화면을 맞춘다: 없으면 목록 보기를 감추고, 추가 칸에 플랫폼을 고르게 한다
 function showProviders() {
   const has = vl.providers.length > 0;
-  const first = $("replay-modes").hidden && has;
-  $("replay-modes").hidden = !has;
-  if (!has) { replayMode("url"); return; }
-  if (first) replayMode("list"); // 공급자가 있으면 처음에는 채널 목록을 보인다(예전과 같다)
+  const first = $("replay-mode-list").hidden && has;
+  $("replay-mode-list").hidden = !has; // 채널 목록 서브탭
+  if (!has) { if (replayPaneNow === "list") replayMode("url"); return; }
+  // 공급자가 있으면 처음에는 채널 목록을 보인다(예전과 같다). 주소(#replay/url·jobs)로 다른 칸을 골랐으면 그대로 둔다
+  if (first && (!replayPaneWanted || replayPaneWanted === "list")) replayMode("list");
   const pick = $("vl-add-platform");
   const before = pick.value;
   pick.replaceChildren(...vl.providers.map((p) => el("option", { value: p.platform, text: p.name })));
@@ -108,6 +101,7 @@ async function loadVideoChannels() {
     vl.videos = [];
     showCollect();
     renderMonths();
+    if (vl.providers.length) showManage(true, false); // 채널이 없으면 추가 칸을 펼쳐 둔다
     vlEmpty(vl.providers.length ? "다시보기 채널이 없습니다. 위 칸에 채널 주소를 넣어 추가하십시오." : "");
     showSelected();
     return;
@@ -179,34 +173,48 @@ function searching() {
   return Boolean($("vl-search").value.trim());
 }
 
-// 영상이 있는 달만 년도별로 묶어 단추로 늘어놓는다. 이전 달·다음 달 단추도 둔다
+function monthYear(month) {
+  return month === VL_NO_MONTH ? VL_NO_MONTH : month.slice(0, 4);
+}
+
+// 연도를 고르면 그 해의 1~12월 단추가 한 줄에 나온다(영상이 없는 달은 누를 수 없다). 달마다 영상 수는
+// 단추의 풍선 도움말·접근성 이름과 고른 달의 이름표에 보인다. 이전 달·다음 달 단추는 해를 넘어 옮긴다
 function renderMonths() {
   const query = searching();
   $("vl-months").hidden = query || !vl.months.length;
   const index = vl.months.findIndex((m) => m.month === vl.month);
   const current = vl.months[index];
-  $("vl-month-label").textContent = current ? `${monthLabel(current.month)} · ${current.count}개` : "";
+  $("vl-month-label").textContent = current && !query ? `${monthLabel(current.month)} · ${current.count}개` : "";
   $("vl-month-prev").disabled = index < 0 || index >= vl.months.length - 1; // 이전 달 = 더 오래된 달
   $("vl-month-next").disabled = index <= 0;
   const years = new Map();
   for (const entry of vl.months) {
-    const year = entry.month === VL_NO_MONTH ? "날짜 없음" : `${entry.month.slice(0, 4)}년`;
-    if (!years.has(year)) years.set(year, []);
-    years.get(year).push(entry);
+    const year = monthYear(entry.month);
+    years.set(year, (years.get(year) || 0) + entry.count);
   }
-  const groups = [];
-  for (const [year, entries] of years) {
-    const group = el("div", { class: "month-year" }, el("span", { text: year }));
-    for (const entry of [...entries].reverse()) {
-      const text = entry.month === VL_NO_MONTH ? "날짜 없음" : `${Number(entry.month.slice(5, 7))}월`;
-      group.append(el("button", {
-        class: "month-chip", type: "button", dataset: { month: entry.month }, "aria-current": String(entry.month === vl.month),
-        "aria-label": `${monthLabel(entry.month)} ${entry.count}개`, onclick: () => selectMonth(entry.month),
-      }, text, el("small", { text: String(entry.count) })));
-    }
-    groups.push(group);
-  }
-  $("vl-month-chips").replaceChildren(...groups);
+  const year = current ? monthYear(current.month) : (vl.months[0] ? monthYear(vl.months[0].month) : "");
+  $("vl-year").replaceChildren(...[...years].map(([y, count]) =>
+    el("option", { value: y, text: `${y === VL_NO_MONTH ? "날짜 없음" : `${y}년`} (${count})`, selected: y === year })));
+  $("vl-year").value = year;
+  const counts = new Map(vl.months.map((m) => [m.month, m.count]));
+  const chip = (month, ...text) => {
+    const count = counts.get(month) || 0;
+    const label = count ? `${monthLabel(month)} ${count}개` : `${monthLabel(month)} 영상 없음`;
+    return el("button", {
+      class: "month-chip", type: "button", dataset: { month }, "aria-current": String(month === vl.month),
+      "aria-label": label, title: label, disabled: !count, onclick: () => selectMonth(month),
+    }, ...text);
+  };
+  const chips = year === VL_NO_MONTH ? [chip(VL_NO_MONTH, "날짜 없음")]
+    : year ? Array.from({ length: 12 }, (_, i) => chip(`${year}-${String(i + 1).padStart(2, "0")}`, String(i + 1), el("span", { class: "m-suffix", text: "월" }))) : [];
+  $("vl-month-chips").classList.toggle("single", year === VL_NO_MONTH);
+  $("vl-month-chips").replaceChildren(...chips);
+}
+
+// 연도를 바꾸면 그 해의 가장 최근 달을 연다
+function selectYear(year) {
+  const entry = vl.months.find((m) => monthYear(m.month) === year);
+  if (entry) selectMonth(entry.month);
 }
 
 async function selectMonth(month) {
@@ -290,9 +298,9 @@ function videoRow(v) {
       v.adult ? el("span", { class: "badge bad", text: "성인" }) : null))),
     el("td", { class: "num", text: formatWhen(videoDate(v), { time: false }) }),
     el("td", { class: "num", text: v.duration ? hms(v.duration) : "" }),
-    el("td", { text: v.video_type === "replay" ? "다시보기" : "일반 업로드" }),
+    el("td", { class: "vt", text: v.video_type === "replay" ? "다시보기" : "일반 업로드" }),
     el("td", {}, state ? el("span", { class: `badge ${state[1]}`, text: state[0] }) : null),
-    el("td", {}, el("button", { class: "btn small", type: "button", text: "옵션", onclick: () => videoOptions(v) })));
+    el("td", {}, iconButton("options", "화질·구간 정해서 받기", "ghost", () => videoOptions(v)))); //
   vlMenu.bindRow(tr, (x, y) => openVideoMenu(v, tr, x, y));
   return tr;
 }
@@ -416,11 +424,19 @@ async function addReplayChannel(event) {
     vl.channel = res.channel_id;
     vl.platform = res.platform || pid;
     vl.month = null;
+    showManage(false);
     await loadVideoChannels();
   } catch (e) {
     note.textContent = e.message;
     note.className = "form-error field-note";
   }
+}
+
+function showManage(open, focus = true) {
+  $("vl-manage-row").hidden = !open;
+  $("vl-manage").setAttribute("aria-expanded", String(open));
+  if (!open) $("vl-add-note").hidden = true;
+  else if (focus) $("vl-add-input").focus();
 }
 
 // 지우면 수집 목록이 함께 지워진다. 수집 중이면 서버가 먼저 취소한다
@@ -431,12 +447,12 @@ async function removeReplayChannel() {
   const busy = vlCollecting() ? " 지금 수집 중인 것은 먼저 취소합니다." : "";
   const rec = info.recording ? " 녹화 채널은 그대로 녹화하고, 이 목록에는 스스로 다시 들어오지 않습니다." : "";
   const remBtn = $("vl-remove");
-  const ok = await inlineConfirm(remBtn.closest(".vl-channel-row") || remBtn,
+  const ok = await inlineConfirm($("vl-manage-row"),
     `"${info.name}" 다시보기 채널을 지울까요? 수집한 영상 목록 ${count}개도 함께 지워집니다(받은 파일과 받은 기록은 남습니다).${busy}${rec}`,
     "삭제", { danger: true, trigger: remBtn });
   if (!ok) return;
   const res = await act(() => api("DELETE", vlPath() + vlParams()), "다시보기 채널을 지웠습니다");
-  if (res) { vl.channel = ""; vl.month = null; loadVideoChannels(); }
+  if (res) { vl.channel = ""; vl.month = null; showManage(false); loadVideoChannels(); }
 }
 
 async function cancelCollect() {
@@ -448,9 +464,6 @@ async function cancelCollect() {
 // 대기·진행 전체 취소. 건수와 함께 확인을 받는다
 
 function bindReplayList() {
-  replayMode("url"); // 공급자를 받기 전에는 주소로 받기만 보인다(공급자가 없으면 그대로다)
-  $("replay-mode-list").addEventListener("click", () => replayMode("list"));
-  $("replay-mode-url").addEventListener("click", () => replayMode("url"));
   $("vl-channel").addEventListener("change", () => {
     const info = vl.chans.get($("vl-channel").value);
     if (!info) return;
@@ -467,6 +480,9 @@ function bindReplayList() {
     clearTimeout(vl.searchTimer);
     vl.searchTimer = setTimeout(loadVideos, 300);
   });
+  $("vl-year").addEventListener("change", () => selectYear($("vl-year").value));
+  // 채널 추가·지우기는 "채널 관리"를 눌러 펼친 줄에 둔다
+  $("vl-manage").addEventListener("click", () => showManage($("vl-manage-row").hidden));
   $("vl-month-prev").addEventListener("click", () => stepMonth(1));
   $("vl-month-next").addEventListener("click", () => stepMonth(-1));
   $("vl-latest").addEventListener("click", () => startCollect("latest"));

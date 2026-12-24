@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import errno
 import hashlib
 import json
 import re
@@ -22,7 +23,7 @@ from live_recorder import web
 from live_recorder.core.config import ConfigError, Settings
 from live_recorder.ext.downloads import admission, hls_transport, resume, schedule, segments
 from live_recorder.ext.downloads import media as vod  # 받는 방법은 downloads의 media
-from live_recorder.ext.downloads.manager import ReplayManager, estimate
+from live_recorder.ext.downloads.manager import RESUME_START, RESUME_WAIT, ReplayManager, estimate
 
 from conftest import CHANNEL, duration
 from conftest import REPLAY_EXTENSIONS
@@ -106,6 +107,9 @@ def test_file_pause_resume_continues_from_received_ranges(rp):
     assert state["kind"] == "range" and state["size"] == len(rp.fake.file_bytes) and state["variant"] == FILE_Q
     covered = resume.covered(state["done"])
     assert 0 < covered < state["size"]
+    # vodrecorder#17. 부분 파일 크기는 미리 잡은 전체 크기가 아니라 기록이 적은 받은 범위의 합이다(이어받을 때와 같은 값)
+    assert paused["partial_bytes"] == covered, (paused["partial_bytes"], covered, state["size"])
+    assert any("받은 부분(" in m and m.endswith("을 남겼습니다.") for m in logs(rp, ident)), logs(rp, ident)
     raw = (work / "resume.json").read_bytes()
     assert SIG.encode() not in raw and b"http" not in raw  # 기록에 주소·서명이 없다
     assert (work / "video.mp4").stat().st_size == state["size"]
@@ -124,6 +128,34 @@ def test_file_pause_resume_continues_from_received_ranges(rp):
     assert any("다음부터 이어받습니다" in m for m in logs(rp, ident))
     assert "이어받습니다" in done["resume_note"]
     assert not work.exists()  # 완료하면 작업 폴더를 지운다
+
+
+def test_partial_size_counts_received_not_reserved(tmp_path):
+    """vodrecorder#17. 범위 받기는 결과 파일을 전체 크기로 미리 잡는다. 부분 파일 크기는 기록의 받은 범위 합이고,
+    조각 파일·나눠 받는 하위 폴더도 센다(기록 파일은 빼고). 기록이 없거나 깨졌으면 실제로 차지한 양으로 센다."""
+    size = 64 << 20
+    work = tmp_path / "w"
+    work.mkdir()
+    with open(work / "video.mp4", "wb") as f:  # 미리 잡은 파일(빈 곳은 sparse)
+        f.truncate(size)
+        f.seek(0)
+        f.write(b"a" * (1 << 20))
+    resume.save(work, {"kind": "range", "variant": "q", "size": size, "validators": {}, "done": [[0, 1 << 20], [2 << 20, 3 << 20]]})
+    seg = work / "seg"
+    seg.mkdir()
+    (seg / "00001.ts").write_bytes(b"s" * 5000)
+    part = work / "audio"  # 나눠 받기(download_split): 작업 폴더/<부분>/part와 그 폴더의 자기 기록
+    part.mkdir()
+    with open(part / "part", "wb") as f:
+        f.truncate(10 << 20)
+    resume.save(part, {"kind": "range", "variant": "a", "size": 10 << 20, "validators": {}, "done": [[0, 4096]]})
+    got = ReplayManager._partial_size(work)
+    assert got == (2 << 20) + 4096 + 5000, got  # 받은 범위 합 + 조각 파일(기록 파일은 세지 않는다)
+    assert got < size  # 전체 크기(64 MiB)가 아니다
+    # 기록이 없으면 sparse 파일은 실제로 쓴 블록만큼(전체 크기보다 훨씬 작다)
+    (work / "resume.json").unlink()
+    alone = ReplayManager._partial_size(work)
+    assert (1 << 20) <= alone < size // 4, alone
 
 
 def test_resume_restarts_when_partial_does_not_match(rp):
@@ -205,6 +237,191 @@ def test_range_downloader_resumes_in_process(server, vod_media, tmp_path, monkey
     events.clear()
     vod.RangeDownloader(url, str(out), 2, variant_id="other", on_event=lambda n, **d: events.append((n, d))).run()
     assert events == [("resume", {"mode": "restart", "reason": "changed"})] and out.read_bytes() == fake.file_bytes
+
+
+# ---- 저장 공간 미리 잡기 -----------------------------------------------------------------
+
+def _range_setup(server, vod_media, tmp_path, monkeypatch, prealloc=True, budget=None):
+    fake = FakeVod(server, vod_media)
+    monkeypatch.setattr(vod, "ALLOW_LOCAL_HTTP", True)
+    monkeypatch.setattr(vod, "PREALLOCATE", prealloc)
+    monkeypatch.setattr(vod, "SPACE_BUDGET", budget)
+    work = tmp_path / "w"
+    work.mkdir()
+    return fake, f"{fake.base}/vod/VID100/file.mp4?_lsu_sa_={SIG}", work / "video.mp4"
+
+
+def _blocks(path: Path) -> int:
+    info = path.stat()
+    return min(info.st_size, info.st_blocks * 512)
+
+
+def test_range_preallocates_before_receiving(server, vod_media, tmp_path, monkeypatch):
+    """켜져 있으면 첫 바이트를 받기 전에 영상 크기만큼 실제로 잡는다. 결과는 원본과 같다."""
+    fake, url, out = _range_setup(server, vod_media, tmp_path, monkeypatch, budget=10**12)
+    total = len(fake.file_bytes)
+    seen, events = [], []
+
+    def first(amount, _total):
+        if not seen:
+            seen.append(_blocks(out))
+
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_bytes=first, on_event=lambda n, **d: events.append((n, d))).run()
+    assert seen and seen[0] >= total, (seen, total)  # 받기 시작할 때 이미 다 잡혀 있다
+    assert out.read_bytes() == fake.file_bytes
+    assert ("prealloc", {"ok": True, "bytes": total, "total": total}) in events
+    assert vod.SPACE_BUDGET == 10**12 - total  # 나눠 받기는 같은 예산을 차례로 쓴다
+
+
+def test_range_without_prealloc_stays_sparse(server, vod_media, tmp_path, monkeypatch):
+    fake, url, out = _range_setup(server, vod_media, tmp_path, monkeypatch, prealloc=False)
+    seen, events = [], []
+
+    def first(amount, _total):
+        if not seen:
+            seen.append(_blocks(out))
+
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_bytes=first, on_event=lambda n, **d: events.append((n, d))).run()
+    assert seen[0] < len(fake.file_bytes) // 2, seen  # 끄면 지금처럼 빈 곳을 두고 받는다
+    assert out.read_bytes() == fake.file_bytes and not any(n == "prealloc" for n, _ in events)
+
+
+def test_range_prealloc_unsupported_falls_back(server, vod_media, tmp_path, monkeypatch):
+    """저장소가 미리 잡기를 지원하지 않으면 한 번 알리고 그대로 받는다."""
+    fake, url, out = _range_setup(server, vod_media, tmp_path, monkeypatch)
+
+    def unsupported(fd, length):
+        raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+    monkeypatch.setattr(vod, "_fallocate", unsupported)
+    events = []
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_event=lambda n, **d: events.append((n, d))).run()
+    assert out.read_bytes() == fake.file_bytes and events == [("prealloc", {"ok": False, "reason": "unsupported"})]
+    # 그 밖의 오류(낯선 마운트 등)도 작업을 실패시키지 않고 그대로 받는다
+    out.unlink()
+    for f in out.parent.iterdir():
+        f.unlink()
+
+    def odd(fd, length):
+        raise OSError(errno.EIO, "io")
+
+    monkeypatch.setattr(vod, "_fallocate", odd)
+    events.clear()
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_event=lambda n, **d: events.append((n, d))).run()
+    assert out.read_bytes() == fake.file_bytes and events == [("prealloc", {"ok": False, "reason": "error"})]
+
+
+def test_range_prealloc_waits_when_budget_is_short(server, vod_media, tmp_path, monkeypatch):
+    """예산보다 크면 아무것도 잡지 않고 space_wait로 끝낸다(받지도 않는다). 처음 받는 작업이면 만든 파일을 지운다.
+    예산 안인데 잡다가 공간이 모자라면(할당량 등, 관리자 판단과 어긋남) 기다리지 않고 빈 곳을 두고 받는다."""
+    fake, url, out = _range_setup(server, vod_media, tmp_path, monkeypatch, budget=1000)
+    total = len(fake.file_bytes)
+    events = []
+    with pytest.raises(vod.ReplayFailure) as e:
+        vod.RangeDownloader(url, str(out), 2, variant_id="q", on_event=lambda n, **d: events.append((n, d))).run()
+    assert e.value.code == "space_wait"
+    assert events == [("space", {"mode": "file", "estimate": total, "need": total})]
+    assert not out.exists() and not resume.has_prior(out.parent)
+    assert ranges_len(fake.ranges) == 0  # 영상은 받지 않았다
+
+    def full(fd, length):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(vod, "SPACE_BUDGET", None)
+    monkeypatch.setattr(vod, "_fallocate", full)
+    events.clear()
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_event=lambda n, **d: events.append((n, d))).run()
+    assert out.read_bytes() == fake.file_bytes and events == [("prealloc", {"ok": False, "reason": "no_space"})]
+
+
+def test_range_prealloc_on_resume_keeps_received_data(server, vod_media, tmp_path, monkeypatch):
+    """빈 곳을 두고 받다 멈춘 파일을 이어받을 때도 빈 곳만 채워 잡고, 받은 데이터는 그대로다."""
+    fake, url, out = _range_setup(server, vod_media, tmp_path, monkeypatch, prealloc=False)
+
+    def stop_after(amount, total):
+        if amount > 300_000:
+            raise RuntimeError("멈춤")
+
+    fake.delay = 0.1
+    first = vod.RangeDownloader(url, str(out), 2, variant_id="q", on_bytes=stop_after)
+    first.part = first.MIN_PART
+    with pytest.raises(Exception):
+        first.run()
+    covered = resume.covered(resume.load(out.parent)["done"])
+    have = _blocks(out)
+    assert 0 < covered and have < len(fake.file_bytes)
+    fake.delay = 0
+    monkeypatch.setattr(vod, "PREALLOCATE", True)
+    events = []
+    vod.RangeDownloader(url, str(out), 2, variant_id="q", on_event=lambda n, **d: events.append((n, d))).run()
+    assert out.read_bytes() == fake.file_bytes
+    pre = [d for n, d in events if n == "prealloc"]
+    assert pre and pre[0]["ok"] is True and pre[0]["bytes"] == len(fake.file_bytes) - have
+
+
+def test_space_need_for_preallocated_file():
+    job_ = {"space_mode": "file", "size_estimate": 1000, "allocated_bytes": 300, "partial_bytes": 50}
+    assert ReplayManager.space_need(job_) == 700  # 이미 쥔 공간(받은 양이 아니라)을 뺀다
+    assert ReplayManager.space_need(dict(job_, prealloc_need=120)) == 120  # 수신 프로세스가 모자란다고 알린 양이 먼저다
+    assert ReplayManager.space_need(dict(job_, prealloc_need=120), prealloc=False) == 0  # 끄면 더하지 않는다
+    assert ReplayManager.space_need({"space_mode": "file", "size_estimate": 1000}) == 1000
+    assert ReplayManager.space_need({"space_mode": "file", "size_estimate": 1000, "allocated_bytes": 1000}) == 0
+
+
+def test_job_waits_for_space_to_preallocate_then_starts(tmp_path, server, tools, vod_media):
+    """관리자: 영상 크기만큼 미리 잡을 여유 공간이 없으면 실패하지 않고 "여유 공간 부족"으로 멈춘다.
+    공간이 생기면 다시 시작해 미리 잡고 끝까지 받는다."""
+    fake = FakeVod(server, vod_media)
+    size = len(fake.file_bytes)
+    free = {"bytes": size // 2}
+    holder = {}
+
+    def disk_free(path):  # 실제로 잡힌 블록만큼 여유 공간이 준다(미리 잡으면 바로 줄어든다)
+        root = holder.get("root")
+        used = sum(min(p.stat().st_size, p.stat().st_blocks * 512) for p in root.rglob("*") if p.is_file()) if root and root.exists() else 0
+        return free["bytes"] - used
+
+    with Web(tmp_path, server, tools, extensions=REPLAY_EXTENSIONS, disk_free=disk_free) as w:
+        holder["root"] = replay_dir(w)
+        w.fake = fake
+        w.login()
+        w.call("PATCH", "/api/settings", json={"replay_min_free_bytes": 0, "replay_connections": 2})
+        a = analyze(w, [DASH])
+        ident = enqueue(w, a, [{"url": DASH, "quality": FILE_Q}], key="prealloc-space-01")[0]["id"]
+        held = w.wait(lambda: (j := job(w, ident))["status"] == "paused" and j, timeout=30, what="미리 잡을 공간 부족")
+        assert held["pause_reason"] == "space" and held["space_mode"] == "file" and held["size_estimate"] == size, held
+        assert held["error"] is None and held["prealloc_need"] == size
+        time.sleep(2.0)
+        assert job(w, ident)["status"] == "paused"  # 영상 크기만큼 들어가지 않으니 다시 시작하지 않는다
+        # 멈췄다 바로 다시 뜨기를 되풀이하지 않는다(수신 프로세스와 관리자의 판단 기준이 같다)
+        assert sum("미리 잡을 여유 공간이 모자랍니다" in m for m in logs(w, ident)) == 1, logs(w, ident)
+        assert any(m.endswith("아직 받은 부분이 없습니다.") for m in logs(w, ident)) and not any("받은 부분(" in m for m in logs(w, ident))
+        gate = w.client.get("/api/replay/status").json()["admission"]
+        assert gate["reason"] == "space" and gate["space_need"] == size
+        free["bytes"] = 10**12
+        done = wait_job(w, ident)
+        assert done["status"] == "completed", done
+        assert (replay_dir(w) / done["filename"]).read_bytes() == fake.file_bytes
+        assert any("미리 잡았습니다" in m for m in logs(w, ident))
+
+
+def test_turning_prealloc_off_releases_a_waiting_job(tmp_path, server, tools, vod_media):
+    """미리 잡을 공간을 기다리던 작업은 설정을 끄면 기다리지 않고 지금처럼(빈 곳을 두고) 받는다."""
+    fake = FakeVod(server, vod_media)
+    free = {"bytes": len(fake.file_bytes) // 2}
+    with Web(tmp_path, server, tools, extensions=REPLAY_EXTENSIONS, disk_free=lambda path: free["bytes"]) as w:
+        w.fake = fake
+        w.login()
+        w.call("PATCH", "/api/settings", json={"replay_min_free_bytes": 0, "replay_connections": 2})
+        a = analyze(w, [DASH])
+        ident = enqueue(w, a, [{"url": DASH, "quality": FILE_Q}], key="prealloc-off-01")[0]["id"]
+        held = w.wait(lambda: (j := job(w, ident))["status"] == "paused" and j, timeout=30, what="미리 잡을 공간 부족")
+        assert held["pause_reason"] == "space"
+        assert w.call("PATCH", "/api/settings", json={"replay_preallocate": False}).status_code == 200
+        done = wait_job(w, ident)
+        assert done["status"] == "completed", done
+        assert (replay_dir(w) / done["filename"]).read_bytes() == fake.file_bytes
+        assert not any("미리 잡았습니다" in m for m in logs(w, ident))
 
 
 # ---- HLS 조각 이어받기 -------------------------------------------------------------------
@@ -414,9 +631,23 @@ def test_pause_and_resume_rules(rp):
     rp.call("PUT", "/api/replay/control", json={"paused": True})
     ident = enqueue(rp, a, [{"url": DASH, "quality": FILE_Q}], key="rules-0002")[0]["id"]
     assert pause(rp, ident)["pause_reason"] == "user"
+    # 전체 일시정지 중에 재개하면 대기열로 돌리되 지금은 받지 않는 이유를 알린다
+    waiting = resume_job(rp, ident)
+    assert waiting["status"] == "queued" and waiting["resume_wait"] == "global"  # 부분 파일이 없으면 그냥 대기열로
+    assert waiting["notice"] == RESUME_WAIT["global"]
+    assert f"재개를 요청했습니다. {RESUME_WAIT['global']}" in logs(rp, ident)
     rp.call("PUT", "/api/replay/control", json={"paused": False})
-    assert resume_job(rp, ident)["status"] == "queued"  # 부분 파일이 없으면 그냥 대기열로
     assert wait_job(rp, ident)["status"] == "completed"
+    assert RESUME_START["global"] in logs(rp, ident)
+    # 입장이 열려 있으면 알림 없이 바로 대기열 순서대로 받는다
+    rp.call("PUT", "/api/replay/control", json={"paused": True})
+    again = enqueue(rp, a, [{"url": DASH, "quality": FILE_Q}], key="rules-0003")[0]["id"]
+    pause(rp, again)
+    rp.call("PUT", "/api/replay/control", json={"paused": False})
+    opened = resume_job(rp, again)
+    assert opened["notice"] is None and opened["resume_wait"] is None
+    assert wait_job(rp, again)["status"] == "completed"
+    assert "재개를 요청했습니다." in logs(rp, again) and not any(m in logs(rp, again) for m in RESUME_START.values())
 
 
 # ---- 부분 파일 잠금과 취소 -------------------------------------------------------------------
@@ -687,6 +918,12 @@ def test_recording_pauses_downloads_until_recording_and_finalize_end(rp, server)
     assert held["pause_reason"] == "recording"
     gate = rp.client.get("/api/replay/status").json()["admission"]
     assert gate["reason"] == "recording" and gate["recording"] >= 1
+    # 녹화 중에 재개하면 재개 대기로 두고, 왜 기다리는지 응답과 작업 로그에 남긴다
+    pause(rp, ident)
+    resumed = resume_job(rp, ident)
+    assert resumed["status"] == "paused" and resumed["pause_reason"] == "queue" and resumed["resume_wait"] == "recording"
+    assert resumed["notice"] == RESUME_WAIT["recording"] and "녹화" in resumed["notice"]
+    assert f"재개를 요청했습니다. {RESUME_WAIT['recording']}" in logs(rp, ident)
     rp.fake.delay = 0
     time.sleep(1.0)
     assert job(rp, ident)["status"] == "paused"  # 녹화하는 동안 다시 시작하지 않는다
@@ -694,6 +931,7 @@ def test_recording_pauses_downloads_until_recording_and_finalize_end(rp, server)
     rp.wait(lambda: rp.h.finalized(1), timeout=30, what="마무리")
     done = wait_job(rp, ident)
     assert done["status"] == "completed" and (replay_dir(rp) / done["filename"]).read_bytes() == rp.fake.file_bytes
+    assert RESUME_START["recording"] in logs(rp, ident) and done["resume_wait"] is None  # 녹화가 끝나 시작했다고 남긴다
     assert rp.h.finalized(1)[0]["finalize_status"] == "done"  # 녹화는 그대로 마무리됐다
 
 
@@ -902,6 +1140,7 @@ def test_new_routes_need_login_and_csrf(rp):
     assert bad.status_code == 400
     assert rp.call("PATCH", "/api/settings", json={"replay_window_enabled": True}).status_code == 400
     assert rp.client.get("/api/settings").json()["settings"]["replay_pause_while_recording"] is True  # 기본 켜짐
+    assert rp.client.get("/api/settings").json()["settings"]["replay_preallocate"] is True  # 기본 켜짐
     rp.client.post("/api/logout", headers={"X-CSRF-Token": rp.csrf})
     assert rp.client.get("/api/replay/status").status_code == 401
 
@@ -915,10 +1154,11 @@ def test_screen_elements_for_pause_and_window():
         assert ident in ids and f'$("{ident}")' in js, ident
     for ident in set(re.findall(r'\$\("([a-z0-9-]+)"\)', js)):
         assert ident in ids, f"app.js가 찾는 요소가 화면에 없다: {ident}"
-    for name in ("replay_pause_while_recording", "replay_window_enabled"):
+    for name in ("replay_pause_while_recording", "replay_window_enabled", "replay_preallocate"):
         assert f'name="{name}"' in html and f"f.{name}" in js  # 탭마다 그 탭의 폼(f)에서 읽고 채운다
     assert html.count('name="replay_window_end_action"') == 2 and 'value="pause"' in html and 'value="finish"' in html
-    for text in ("/api/replay/control", "/pause`", "/resume`", "eta_seconds", "pause_reason", "resume_note", "partial_bytes"):
+    for text in ("/api/replay/control", "/pause`", "/resume`", "eta_seconds", "pause_reason", "resume_note", "partial_bytes",
+                 "resume_wait", "r.notice"):  # 재개 응답의 안내와 작업 줄의 대기 이유
         assert text in js, text
     assert "<script>" not in html and "style=" not in html and "innerHTML" not in js
     assert "function formatWhen(" in js and "KST_OFFSET_MS = 9 * 3600000" in js  # 시각은 한 함수가 Asia/Seoul로 만든다

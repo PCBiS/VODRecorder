@@ -52,7 +52,7 @@ def test_registered_and_parses():
             p.parse_channel(bad)
     assert p.valid_channel_id(CID) and not p.valid_channel_id("abc")
     assert set(p.allowed_hosts(None)) >= {"ci.me", "live-video.net"} and p.thumbnail_url("https://streaming.cf.ci.me/a.jpg")
-    assert p.thumbnail_url("https://evil.example/a.jpg") is None
+    assert p.thumbnail_url("https://new-cdn.example/a.jpg") and p.thumbnail_url("https://192.168.0.5/a.jpg") is None
 
 
 def test_page_picks_the_channel_by_id():

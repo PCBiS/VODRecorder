@@ -22,5 +22,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: 의존 묶음
         run: python -m pip install -r requirements-dev.txt
+      - name: 채팅 작업기 의존성
+        run: |
+          python -m pip install --target="$RUNNER_TEMP/chat-deps" --platform any --only-binary=:all: --require-hashes -r chat_worker/requirements.lock
+          echo "PYTHONPATH=$RUNNER_TEMP/chat-deps" >> "$GITHUB_ENV"
       - name: 시험
         run: python -m pytest tests -q

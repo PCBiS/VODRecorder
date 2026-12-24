@@ -1,0 +1,21 @@
+# docker compose -f compose.yaml -f compose.chat.yaml up -d
+services:
+  vodrecorder:
+    environment:
+      CHAT_WORKER_QUEUE: /chatq
+      CHAT_DATA: /chat
+    volumes:
+      - ./chatq:/chatq
+      - ./chat:/chat
+  chat-worker:
+    image: ghcr.io/pcbis/vodrecorder-chat:latest
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    volumes:
+      - ./chatq:/chatq
+      - ./chat:/chat
+    stop_grace_period: 60s

@@ -16,6 +16,12 @@ from test_replay_menu import fake_catalog, open_list
 from test_settings_tabs import PASSWORD, browser_site, open_page, until
 from test_web import Web
 
+import datetime as _dt
+
+# 기록 화면은 최근 며칠만 보인다. 날짜를 고정하면 며칠 뒤 목록에서 빠져 시험이 깨진다. 어제(한국 시각)로 둔다
+RECENT_DAY = (_dt.datetime.now(_dt.timezone(_dt.timedelta(hours=9))) - _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -158,12 +164,12 @@ def test_core_views_inline_confirms_and_password_alert(browser_site, tools):
             check=True,
         )
     s1 = store.create_session(channel_id=CHANNEL, live_id="L_M", title="합치기",
-                              started_at="2026-12-13T09:00:00+09:00", ended_at="2026-12-13T09:00:01+09:00",
-                              first_media_time="2026-12-13T09:00:00+09:00",
+                              started_at=f"{RECENT_DAY}T09:00:00+09:00", ended_at=f"{RECENT_DAY}T09:00:01+09:00",
+                              first_media_time=f"{RECENT_DAY}T09:00:00+09:00",
                               final_path=str(frag_a), finalize_status="done", bytes=frag_a.stat().st_size)
     s2 = store.create_session(channel_id=CHANNEL, live_id="L_M", title="합치기",
-                              started_at="2026-12-13T09:00:01+09:00", ended_at="2026-12-13T09:00:02+09:00",
-                              first_media_time="2026-12-13T09:00:01+09:00",
+                              started_at=f"{RECENT_DAY}T09:00:01+09:00", ended_at=f"{RECENT_DAY}T09:00:02+09:00",
+                              first_media_time=f"{RECENT_DAY}T09:00:01+09:00",
                               final_path=str(frag_b), finalize_status="done", bytes=frag_b.stat().st_size)
     frag_dir = ch_dir / "fragment" / "sample_bundle"
     frag_dir.mkdir(parents=True, exist_ok=True)
@@ -345,12 +351,14 @@ def test_replay_downloads_and_catalog_inline_confirms(browser_site):
     # 1) catalog.js: 전체 다시 수집 vs 채널 삭제 한 화면 1개 규칙
     page.click("#vl-full")
     page.wait_for_selector("#replay-list-pane .inline-confirm")
+    page.click("#vl-manage")  # 채널 지우기는 "채널 관리"를 펼쳐야 보인다
     page.click("#vl-remove")
     assert page.locator(".inline-confirm").count() == 1
     assert "삭제" in page.inner_text("#replay-list-pane .inline-confirm")
     page.click("#replay-list-pane .inline-confirm button:has-text('취소')")
 
     # 2) downloads.js: 실패·취소 내역 지우기 / 대기·진행 전체 취소 / 주소 받기 409 중복 목록 확인 줄
+    page.click("#replay-mode-jobs")  # 작업은 작업 서브탭에 있다
     page.wait_for_selector("#jobs-remove-unfinished:not([disabled])")
     page.click("#jobs-remove-unfinished")
     page.wait_for_selector("#view-replay .inline-confirm")

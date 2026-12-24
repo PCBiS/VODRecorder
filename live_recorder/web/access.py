@@ -107,6 +107,7 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/api/files/delete", KEY_NONE),
     ("GET", "/api/keys", KEY_NONE),
     ("POST", "/api/keys", KEY_NONE),
+    ("PUT", "/api/keys/{key_id}", KEY_NONE),
     ("DELETE", "/api/keys/{key_id}", KEY_NONE),
     ("GET", "/static/*", KEY_NONE),
     ("HEAD", "/static/*", KEY_NONE),

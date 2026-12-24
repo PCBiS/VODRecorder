@@ -15,26 +15,24 @@ UI = Path(web.UI_DIR)
 
 
 def test_thumbnail_url_rules(monkeypatch):
-    """`{type}`에는 480을 넣는다. 허용한 CDN·https만 준다."""
+    """`{type}`에는 480을 넣는다. 처음 보는 CDN도 https면 그대로 준다."""
     raw = "https://livecloud-thumb.akamaized.net/chzzk/livecloud/KR/stream/1/live/2/record/3/thumbnail/image_{type}.jpg"
     assert eng.THUMB_TYPE == "480" and eng.thumbnail_url(raw) == raw.replace("{type}", "480")
     monkeypatch.setattr(eng, "THUMB_TYPE", None)  # 값이 없으면 자리표시 주소는 쓰지 않는다
     assert eng.thumbnail_url(raw) is None
-    for bad in ("http://livecloud-thumb.akamaized.net/a.jpg", "https://evil.example/a.jpg",
-                "https://x.akamaized.net/{size}/a.jpg", "https://akamaized.net.evil.example/a.jpg", "", None):
+    for bad in ("http://livecloud-thumb.akamaized.net/a.jpg", "https://192.168.0.5/a.jpg", "https://localhost/a.jpg",
+                "https://x.akamaized.net/{size}/a.jpg", "https://u:p@x.akamaized.net/a.jpg", "https://x.akamaized.net/a\"b.jpg", "", None):
         assert eng.thumbnail_url(bad) is None, bad
-    assert eng.thumbnail_url("https://x.akamaized.net/a.jpg") == "https://x.akamaized.net/a.jpg"
+    for url in ("https://x.akamaized.net/a.jpg", "https://ex-nlive-thumb.navercdn.com/a.jpg", "https://brand-new-cdn.example/a.jpg?type=f1"):
+        assert eng.thumbnail_url(url) == url
 
 
-def test_csp_opens_only_the_video_cdn_for_images(site):
+def test_csp_opens_https_for_images_only(site):
     site.login()
     csp = site.client.get("/").headers["content-security-policy"]
     img = next(part for part in csp.split(";") if part.strip().startswith("img-src")).split()[1:]
-    # 유튜브 썸네일 호스트(ytimg.com)가 더해졌다
-    # 씨미 썸네일 호스트(streaming.cf.ci.me를 덮는 *.cf.ci.me)가 더해졌다
-    assert img == ["'self'", "data:", "https://*.pstatic.net", "https://*.akamaized.net", "https://*.ytimg.com",
-                   "https://*.cf.ci.me"]
-    assert "script-src 'self';" in csp and "connect-src 'self';" in csp
+    assert img == ["'self'", "data:", "https:"]  # 썸네일 CDN은 바뀐다. 그림만 연다
+    assert "default-src 'self';" in csp and "style-src 'self';" in csp and "script-src 'self';" in csp and "connect-src 'self';" in csp
     for page in ("index.html", "login.html", "setup.html"):  # 외부 CDN·폰트·라이브러리를 부르지 않는다
         html = (UI / page).read_text()
         assert not re.search(r'(?:src|href)="(?:https?:)?//', html), page

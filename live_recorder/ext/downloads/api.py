@@ -67,11 +67,13 @@ class ListProvider:
 
 
 _providers: dict[str, ListProvider] = {}
-# 채널 목록 방식의 화면 조각. 공급자를 내는 확장이 `html = {"downloads-modes": LIST_FRAGMENT.name}`, `ui_dir = LIST_FRAGMENT.parent`로
-# 밝힌다(공급자가 있는 조합에서만 화면에 들어간다. 여러 확장이 밝혀도 한 번만 들어간다)
+# 채널 목록 방식의 화면 조각. 공급자를 내는 확장이 `html = dict(LIST_HTML)`, `ui_dir = LIST_FRAGMENT.parent`로
+# 밝힌다(공급자가 있는 조합에서만 화면에 들어간다. 여러 확장이 밝혀도 한 번만 들어간다). 목록 칸과 서브탭 단추 두 조각이다
 from pathlib import Path as _Path  # noqa: E402
 
 LIST_FRAGMENT = _Path(__file__).resolve().parent / "ui" / "modes.html"
+LIST_TAB_FRAGMENT = LIST_FRAGMENT.with_name("list-tab.html")
+LIST_HTML = {"downloads-modes": LIST_FRAGMENT.name, "downloads-list-tab": LIST_TAB_FRAGMENT.name}
 
 
 def register_list_provider(provider: ListProvider) -> None:

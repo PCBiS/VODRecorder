@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from unicodedata import category
 
 from . import naming
 
@@ -36,6 +37,7 @@ class AppConfig:
     allowed_hosts: tuple[str, ...] | None = None
     allow_http: bool = False  # 시험용 로컬 서버에만 쓴다
     telegram_api_base: str = "https://api.telegram.org"
+    notify_label: str = ""
     user_status_url: str | None = None
     log_dir_override: Path | None = None  # LIVE_RECORDER_LOG_DIR
 
@@ -107,6 +109,10 @@ class AppConfig:
             kwargs["allow_http"] = True
         if env.get("LIVE_RECORDER_TELEGRAM_API_BASE"):  # 시험용 가짜 서버
             kwargs["telegram_api_base"] = env["LIVE_RECORDER_TELEGRAM_API_BASE"].rstrip("/")
+        if label := env.get("LIVE_RECORDER_NOTIFY_LABEL"):
+            kwargs["notify_label"] = "".join(
+                ch for ch in label if category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+            ).strip()[:20]
         if logs_given:
             kwargs["log_dir_override"] = Path(logs_given).expanduser().resolve()
         if env.get("LIVE_RECORDER_USER_STATUS_URL"):

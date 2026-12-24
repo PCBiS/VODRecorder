@@ -801,7 +801,10 @@ def test_screen_elements_match_app_js():
     html = index_html()
     js = all_js()
     ids = set(re.findall(r'id="([^"]+)"', html))
-    for ident in ("replay-mode-list", "replay-mode-url", "replay-list-pane", "replay-url-pane", "vl-channel", "vl-type", "vl-search",
+    for name in ("list", "url", "jobs"):  # 안쪽 서브탭은 이름으로 찾는다(downloads.js의 replayPaneTab)
+        assert f"replay-mode-{name}" in ids and f"replay-{name}-pane" in ids, name
+    assert "$(`replay-mode-${name}`)" in js and "$(`replay-${name}-pane`)" in js
+    for ident in ("replay-subtabs", "replay-jobs-count", "vl-year", "vl-manage", "vl-manage-row", "vl-channel", "vl-type", "vl-search",
                   "vl-collect", "vl-latest", "vl-remove", "vl-add-form", "vl-add-input", "vl-add-note", "vl-full", "vl-collect-cancel", "vl-collect-error", "vl-months", "vl-month-prev",
                   "vl-month-next", "vl-month-label", "vl-month-chips", "vl-search-note", "vl-selected", "vl-clear", "vl-download",
                   "vl-all", "vl-body", "jobs-cancel-all", "replay-badge"):
@@ -846,7 +849,7 @@ def test_hidden_attribute_always_wins_and_tab_spacing():
     # 탭 단추: 글자와 배지 사이에 빈칸 글자가 없고, 간격은 gap 하나로 준다(배지를 숨기면 간격도 없다)
     index = pages[0]
     tabs = re.findall(r'<button class="tab"[^>]*>(.*?)</button>', index)
-    assert len(tabs) == 7 and all(t == t.strip() for t in tabs)  # 로그 탭을 더해 7개
+    assert len(tabs) == 8 and all(t == t.strip() for t in tabs)  # 로그 탭을 더해 7개, 채팅 확장 탭을 더해 8개
     # 탭 이름은 켜진 확장에 맞춰 화면이 바꾸므로 글자를 span에 둔다(글자와 배지 사이에 빈칸 글자는 여전히 없다)
     assert '><span id="replay-tab-label">다시보기</span><span id="replay-badge" class="tab-badge" hidden></span></button>' in index
     tab = [body for sel, body in rules if sel == ".tab"][0]

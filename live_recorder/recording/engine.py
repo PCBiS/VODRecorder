@@ -31,8 +31,8 @@ from ..core import store as st
 from ..core.config import AppConfig, Settings
 from ..core.events import EventBus
 from ..platforms import credentials, registry
-from ..platforms.base import (ApiError, clean_text, ChannelLookupNeeded, ChannelParseError, LiveInfo, Platform, PlatformClient,
-                              TimeMachineUnavailable, Verdict, host_allowed)
+from ..platforms.base import (ApiError, BroadcastChanged, clean_text, ChannelLookupNeeded, ChannelParseError, LiveInfo, Platform,
+                              PlatformClient, TimeMachineUnavailable, Verdict, stream_allowed)
 from .finalize import REMUX_SUFFIX, Finalizer, retry_source
 from .maintenance import DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_QUARANTINE_AGE_SECONDS, MaintenanceRunner
 from .merge import Merger
@@ -258,6 +258,7 @@ class ChannelWorker:
         self.credential_problem: str | None = None  # 지금 알린 자격 문제("needed" | "rejected")
         self.disk_low = False  # 이 채널 상태에 디스크 부족을 보였다(원인이 풀릴 때 지운다)
         self.last_live: tuple[bool, float] | None = None  # 마지막 확정 확인 결과 (방송 중 여부, epoch 시각)
+        self.last_live_id: str | None = None
 
     # ---- 도우미 ----
     @property
@@ -383,6 +384,7 @@ class ChannelWorker:
     async def run(self) -> None:
         fails = 0
         unknown_streak = 0
+        recheck = False
         while not self.halted():
             try:
                 ch = await self.db(self.store.get_channel, self.channel_id, self.platform_id)
@@ -412,8 +414,10 @@ class ChannelWorker:
                         await self.sleep_watching(gate.pause_left(), ch.auto_record)
                         continue
                 # "지금 확인"과 판정 불가 뒤 빠른 재확인은 앞줄, 나머지는 감시 줄
-                rank = gate_mod.FRONT if manual or unknown_streak else gate_mod.WATCH
+                rechecked, recheck = recheck, False
+                rank = gate_mod.FRONT if manual or unknown_streak or rechecked else gate_mod.WATCH
                 result = await self.check_live(rank)
+                self.last_live_id = result.info.live_id if result.verdict is Verdict.LIVE and result.info else None
                 if result.verdict is Verdict.LIVE:
                     self.last_live = (True, time.time())
                 elif result.verdict is Verdict.OFFLINE:
@@ -442,7 +446,15 @@ class ChannelWorker:
                         self.stop_requested = False
                         self.in_broadcast = True
                         try:
-                            await self.record_broadcast(ch, info, manual=manual)
+                            await self.record_broadcast(ch, info, manual=manual, rechecked=rechecked)
+                        except BroadcastChanged:
+                            # 이전 방송의 이어받기 상태를 버리고 요청 창구에서 한 번만 다시 확인한다.
+                            if self.stop_requested:  # 그 사이 중지를 눌렀으면 이 방송은 건너뛴다
+                                await self.set_state(st.WATCHING, skip_live_id=info.live_id, session_id=None)
+                                continue
+                            self.manual_once = manual or self.manual_once
+                            recheck = True
+                            continue
                         finally:
                             self.in_broadcast = False
                             self.recording = False
@@ -496,7 +508,7 @@ class ChannelWorker:
             prev = cur
         return prev
 
-    async def record_broadcast(self, ch: st.Channel, info: LiveInfo, *, manual: bool) -> None:
+    async def record_broadcast(self, ch: st.Channel, info: LiveInfo, *, manual: bool, rechecked: bool = False) -> None:
         """방송 하나를 끝날 때까지 녹화한다. 끊기면 새 파일로 잇는다."""
         fails = 0
         first_file = True
@@ -561,8 +573,10 @@ class ChannelWorker:
                 resume_after=None if first_file else resume_after,
                 after_endlist=self.within_endlist_grace(live_id),
                 resume_exact=resume_exact, prev_codec=prev_codec, announced_codec=announced,
-                restart_resume=restart_resume,
+                restart_resume=restart_resume, rechecked=rechecked,
             )
+            if result.got_data:
+                rechecked = False  # 받지 못한 동안에는 같은 어긋남으로 다시 빠져나가지 않아야 연속 실패를 이어 센다
             resume_exact = restart_resume = False
             if result.got_data and result.codec:
                 prev_codec = result.codec
@@ -658,7 +672,8 @@ class ChannelWorker:
     # ---- 녹화 한 번 ----
     async def record_once(self, ch: st.Channel, info: LiveInfo, settings: Settings, *, rewind: int,
                           resume_after: str | None, after_endlist: bool = False, resume_exact: bool = False,
-                          prev_codec: str = "", announced_codec: str = "", restart_resume: bool = False) -> RecResult:
+                          prev_codec: str = "", announced_codec: str = "", restart_resume: bool = False,
+                          rechecked: bool = False) -> RecResult:
         eng = self.engine
         folder = Path(ch.output_dir)
         track = quality.select(info.tracks, ch.quality, ch.video_codec)
@@ -683,7 +698,9 @@ class ChannelWorker:
         use_tm = settings.timemachine_enabled and self.platform.features.timemachine
         try:
             pb = await client.playback(self.channel_id, info, cookie_values, timemachine=use_tm)
-        except TimeMachineUnavailable as e:
+        except (TimeMachineUnavailable, BroadcastChanged) as e:
+            if isinstance(e, BroadcastChanged) and not rechecked:
+                raise
             note = f"타임머신 실패({e}). 일반 수신으로 전환"
             log.warning(note, extra={"event": "timemachine_fallback", "channel_id": self.channel_id, "platform": self.platform_id})
             self.notify(settings, "timemachine_fallback", ch.name, note)
@@ -693,12 +710,14 @@ class ChannelWorker:
                            source=source, note=note, quality_label=f"{q_label}{fps}",
                            time_machine_active=None if info.time_machine_active is None else int(info.time_machine_active))
         allowed = self.platform.allowed_hosts(eng.cfg)
-        if not master or not host_allowed(master, allowed, eng.cfg.allow_http):
-            detail = "재생 정보가 없습니다" + (" (성인 방송이면 쿠키가 필요합니다)" if info.adult else "")
+        usable = bool(master) and await asyncio.to_thread(stream_allowed, master, allowed, eng.cfg.allow_http)
+        if not usable:
+            detail = ("재생 정보가 없습니다" + (" (성인 방송이면 쿠키가 필요합니다)" if info.adult else "") if not master
+                      else "재생 주소를 받을 수 없습니다(https가 아니거나 공인 주소가 아니거나 이름을 찾지 못함)")
             sid = await self.db(self.store.create_session, **base_fields, ended_at=st.now_iso(), end_reason=st.END_ERROR,
                                 end_detail="start_failed: " + detail, finalize_status="skipped")
             self.notify(settings, "start_failed", ch.name, detail)
-            if info.adult:
+            if info.adult and not master:
                 eng.request_cookie_check("adult_start_failed", self.platform_id)
             return RecResult("start_failed", session_id=sid, detail=detail)
 
@@ -1495,19 +1514,23 @@ class Engine:
 
     def live_states(self, platform_id: str) -> dict[str, tuple[bool, int]]:
         """실제로 확인한 그 플랫폼 채널(자동 녹화 켜짐·플랫폼 켜짐)의 마지막 상태와 epoch 시각."""
+        return {cid: (open_, at) for cid, (open_, at, _) in self.live_states_with_ids(platform_id).items()}
+
+    def live_states_with_ids(self, platform_id: str) -> dict[str, tuple[bool, int, str | None]]:
+        """마지막 확인 상태에 방송 ID를 함께 싣는다."""
         if self.store is None or not self.platform_on(platform_id):
             return {}
         auto_ids = {ch.channel_id for ch in self.store.list_channels() if ch.platform == platform_id and ch.auto_record}
         now = int(time.time())
-        out: dict[str, tuple[bool, int]] = {}
+        out = {}
         for (pid, cid), w in list(self.workers.items()):
             if pid != platform_id or cid not in auto_ids:
                 continue
             if w.recording or w.in_broadcast:
-                out[cid] = (True, now)
+                out[cid] = (True, now, w.last_live_id)
             elif w.last_live is not None:
                 is_open, at = w.last_live
-                out[cid] = (bool(is_open), int(at))
+                out[cid] = (bool(is_open), int(at), w.last_live_id if is_open else None)
         return out
 
     async def enable_platform(self, platform_id: str) -> None:
@@ -1868,10 +1891,12 @@ class Engine:
         log.info("종료 완료", extra={"event": "stopped"})
 
     async def serve(self) -> None:
-        await self.start()
+        # 종료 신호는 기동하기 전부터 받는다. 기동하는 중에 온 신호는 기동을 마친 뒤 바로 정리하고 끝낸다
+        # (처리기를 기동 뒤에 달면 그 사이에 온 신호가 정리 없이 프로세스를 죽인다)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.request_stop)
+        await self.start()
         try:
             await self._stop_event.wait()
         finally:

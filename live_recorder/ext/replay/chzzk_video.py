@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ...core import naming
+from ...core import naming, streamhost
 from ..downloads import media
 from ..downloads.media import QUALITY_ID, Variant, Video, parse_master, parse_mpd, prefer_files
 from ..downloads.media import Failure as ReplayFailure
@@ -24,7 +24,7 @@ USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like G
 SITE = "https://chzzk.naver.com"
 API_BASE = "https://api.chzzk.naver.com"
 PLAYBACK_URL = "https://apis.naver.com/neonplayer/vodplay/v2/playback/{video_id}?key={in_key}"
-ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net", "navercorp.com")
+ALLOWED_HOSTS = ("naver.com", "pstatic.net", "akamaized.net", "navercdn.com", "navercorp.com")
 MAX_JSON, MAX_MPD = media.MAX_JSON, media.MAX_MPD
 
 
@@ -58,7 +58,7 @@ def video_url(video_no: str) -> str:
 
 
 def thumbnail_ok(url: str) -> bool:
-    return bool(re.fullmatch(r"https://[a-z0-9.-]+\.pstatic\.net/[^\s\"<>]{1,500}", url or ""))
+    return streamhost.image_ok(url)
 
 
 def api_headers(cookies: dict[str, str] | None) -> dict[str, str]:
@@ -174,10 +174,7 @@ def analyze(url: str, cookies: dict[str, str] | None, api_base: str = API_BASE) 
     p = parse(url)
     if p is None:
         raise ReplayFailure("invalid_url")
-    video = analyze_video(p["video_id"], cookies, api_base)
-    if video.thumbnail and not media.host_ok(video.thumbnail):
-        video.thumbnail = None
-    return video
+    return analyze_video(p["video_id"], cookies, api_base)
 
 
 def filename(video: dict[str, Any]) -> str:

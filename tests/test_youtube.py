@@ -49,7 +49,7 @@ def test_registered_and_parses_channels():
     assert isinstance(p, base.Platform) and p.id == "youtube" and p.name == "유튜브"
     assert p.min_check_interval == 60 and p.url_refresh_max == 4 * 3600 and p.features.live_rewind and not p.features.timemachine
     assert p.allowed_hosts(None)[0] == "googlevideo.com" and p.thumbnail_url("https://i.ytimg.com/vi/x/a.jpg")
-    assert p.thumbnail_url("https://evil.example/a.jpg") is None
+    assert p.thumbnail_url("https://new-cdn.example/a.jpg") and p.thumbnail_url("http://i.ytimg.com/a.jpg") is None
     for text in (YT_CH, f"https://www.youtube.com/channel/{YT_CH}", f"youtube.com/channel/{YT_CH}/live",
                  f"https://m.youtube.com/channel/{YT_CH}?si=x"):
         assert p.parse_channel(text) == YT_CH, text
@@ -266,7 +266,7 @@ def test_no_youtube_strings_outside_the_platform_module():
                 bad.append(f"{path.relative_to(ROOT)}:{n} {hits}")
     assert bad == [], "\n".join(bad)
     inside = (PKG / "platforms" / "youtube" / "platform.py").read_text(encoding="utf-8")
-    assert all(s in inside for s in ("youtube.com", "googlevideo", "ytimg", "SAPISID", "__Secure-3P"))
+    assert all(s in inside for s in ("youtube.com", "googlevideo", "SAPISID", "__Secure-3P"))
     # yt-dlp를 불러오는 곳은 한 파일뿐이고, 모듈 맨 위에서 불러오지 않는다
     import re
 

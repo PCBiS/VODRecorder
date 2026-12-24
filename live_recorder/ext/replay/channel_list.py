@@ -11,11 +11,11 @@ import re
 from datetime import datetime
 from typing import Any
 
+from ...core import streamhost
 from ...core.naming import seoul
 from ..downloads import api
 
 PAGE_SIZE = 30
-THUMB_RE = re.compile(r"https://[a-z0-9.-]+\.pstatic\.net/[^\s\"<>]{1,500}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 # 목록 응답의 publishDate(`YYYY-MM-DD HH:MM:SS`)에는 시간대가 없다. 치지직 화면의 날짜와 같은 한국 시각으로 본다.
 # 다른 시간대로 밝혀지면 이 값만 바꾼다. 달은 이 시각을 Asia/Seoul로 바꿔 정한다
@@ -67,7 +67,7 @@ def summary(item: dict) -> dict | None:
         "month": month,
         "duration": duration if duration is not None and duration >= 0 else None,
         "adult": adult,
-        "thumbnail": thumb if (not adult and isinstance(thumb, str) and THUMB_RE.fullmatch(thumb)) else None,
+        "thumbnail": thumb if not adult and streamhost.image_ok(thumb) else None,
     }
 
 

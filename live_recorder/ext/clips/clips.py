@@ -9,6 +9,7 @@ import re
 import urllib.parse
 import urllib.request
 
+from ...core import streamhost
 
 CLIP_DETAIL_URL = "https://api.chzzk.naver.com/service/v1/clips/{clip_id}/detail"
 CARD_URL = "https://api-videohub.naver.com/shortformhub/feeds/v9/card"
@@ -26,7 +27,7 @@ class ClipUnavailableError(ValueError):
 
 
 def validate_media_url(url):
-    """Return an absolute HTTPS MP4 URL on pstatic.net, or fail safely."""
+    """Return an absolute HTTPS MP4 URL on a public host, or fail safely."""
     try:
         if not isinstance(url, str) or not url or len(url) > 32768:
             raise ValueError()
@@ -35,7 +36,7 @@ def validate_media_url(url):
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         if (parts.scheme != "https" or not _HOST.fullmatch(host)
-                or not (host == "pstatic.net" or host.endswith(".pstatic.net"))
+                or not (host.endswith(".pstatic.net") or streamhost.allowed(url))
                 or parts.username is not None or parts.password is not None
                 or parts.port is not None or ":" in parts.netloc
                 or parts.fragment or not parts.path.lower().endswith(".mp4")):

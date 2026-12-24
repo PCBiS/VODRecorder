@@ -7,11 +7,14 @@ downloads 확장의 공개 접점이다. 작업 종류(다시보기·클립)의 
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -22,7 +25,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ...core import httpread
+from ...core import httpread, streamhost
 
 from . import hls_transport, resume, segments
 from .errors import ReplayFailure, classify_exception, record_diagnostic
@@ -36,6 +39,32 @@ QUALITY_ID = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 SECTION = re.compile(r"(\d{2}):([0-5]\d):([0-5]\d)~(\d{2}):([0-5]\d):([0-5]\d)\Z")
 
 ALLOW_LOCAL_HTTP = False  # 시험 전용(수신 프로세스 안에서만 켠다)
+# 범위 받기 전에 영상 크기만큼 저장 공간을 실제로 잡는다(설정 replay_preallocate, 기본 켬). 수신 프로세스가
+# 작업 입력으로 정한다. SPACE_BUDGET은 관리자가 잰 "여유 공간 - 최소 여유 공간"(이 작업이 더 잡아도 되는 양)이다
+PREALLOCATE = False
+SPACE_BUDGET: int | None = None
+_NO_PREALLOC = (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL)
+
+
+def _fallocate(fd: int, length: int) -> None:
+    """fallocate(2)로 [0, length)를 실제로 잡는다(받은 곳의 데이터는 그대로, 빈 곳만 채운다).
+    os.posix_fallocate는 지원하지 않는 파일 시스템에서 glibc가 블록마다 써서 흉내 내므로(수십 GB면 몇 분) 쓰지 않는다.
+    지원하지 않으면 OSError(EOPNOTSUPP)다."""
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.EOPNOTSUPP, "fallocate unsupported")
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = libc.fallocate
+    fn.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+    fn.restype = ctypes.c_int
+    if fn(fd, 0, 0, length) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _allocated(fd: int) -> int:
+    """파일이 실제로 차지한 양(블록 수, 파일 크기 이하)."""
+    info = os.fstat(fd)
+    return min(info.st_size, getattr(info, "st_blocks", 0) * 512)
 # 분석 모듈이 정하는 요청 규칙(configure). 수신 프로세스 하나는 작업 하나만 다룬다
 ALLOWED_HOSTS: tuple[str, ...] = ()
 MEDIA_HEADERS: dict[str, str] = {}
@@ -70,7 +99,11 @@ def parse_section(value: Any) -> tuple[float, float] | None:
     return float(start), float(end)
 
 
-def _host_ok(url: str) -> bool:
+NEW_HOSTS: list[str] = []  # 이 프로세스에서 처음 본 영상 호스트(작업 로그에 남긴다)
+
+
+def _known_host(url: str) -> bool:
+    """분석 모듈이 정한 호스트인가. 쿠키를 싣는 요청은 여기에만 보낸다."""
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -82,12 +115,26 @@ def _host_ok(url: str) -> bool:
             and any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS))
 
 
+def _host_ok(url: str) -> bool:
+    """플랫폼이 준 영상 주소: 아는 호스트이거나 https 공인 주소."""
+    if _known_host(url):
+        return True
+    if not streamhost.allowed(url):
+        return False
+    host = streamhost.host_of(url)
+    if host not in NEW_HOSTS:
+        NEW_HOSTS.append(host)
+    return True
+
+
 MAX_FILE_BYTES = 1 << 40  # 영상 파일 하나의 상한(풀어 받을 때도 한 번에 STEP만 메모리에 둔다)
 
 
 def _check_url(url: str) -> str:
-    if not isinstance(url, str) or httpread.url_has_bad_chars(url) or not _host_ok(url):
+    if not isinstance(url, str) or httpread.url_has_bad_chars(url):
         raise ReplayFailure("protocol_denied")
+    if not _host_ok(url):
+        raise ReplayFailure("protocol_denied" if streamhost.check(url) == "refused" else "network_timeout")
     return url
 
 
@@ -98,6 +145,8 @@ def _client(timeout: float = 20.0) -> httpx.Client:
 
 def _get(client: httpx.Client, url: str, headers: dict[str, str], limit: int) -> tuple[int, bytes]:
     _check_url(url)
+    if any(k.lower() == "cookie" for k in headers) and not _known_host(url):
+        raise ReplayFailure("protocol_denied")
     try:
         with client.stream("GET", url, headers=dict(headers, **httpread.TEXT_ENCODINGS)) as resp:
             body = b"".join(httpread.iter_body(resp, limit))  # 풀어 가며 센다(압축 폭탄)
@@ -165,7 +214,7 @@ class Video:
             "url": self.url, "platform": self.platform, "kind": self.kind, "video_id": self.video_id,
             "title": self.title, "channel": self.channel, "open_date": self.open_date,
             "duration_seconds": self.duration, "adult": self.adult, "mode": self.mode,
-            "thumbnail": self.thumbnail if self.thumbnail and _host_ok(self.thumbnail) else None,
+            "thumbnail": self.thumbnail if streamhost.image_ok(self.thumbnail) else None,
             "qualities": [{"id": v.id, "label": v.label(self.mode == "dash"), "height": v.height} for v in ordered],
             "supports": {"section": self.mode == "dash"},  # 빠른 다시보기와 클립은 구간이 없다
         }
@@ -521,6 +570,45 @@ class RangeDownloader:
             return None
         return done
 
+    def _preallocate(self, fd: int, fresh: bool) -> None:
+        """받기 전에 영상 크기만큼 저장 공간을 실제로 잡는다. 받는 도중에 공간이 모자라 실패하지 않고,
+        파일이 조각나지 않게 한다. 더 잡아야 할 양이 예산(SPACE_BUDGET)보다 크거나 잡다가 공간이 모자라면 아무것도
+        잡지 않은 채 space_wait로 끝낸다(관리자가 "여유 공간 부족"으로 멈추고 공간이 생기면 다시 시작한다).
+        예산 안인데도 잡지 못하면(지원하지 않음·공간·그 밖의 오류) 한 번 알리고 지금처럼 빈 곳을 두고 받는다."""
+        global SPACE_BUDGET
+        if not PREALLOCATE or not self.total:
+            return
+        need = max(0, self.total - _allocated(fd))
+        if need == 0:
+            return
+        if SPACE_BUDGET is not None and need > SPACE_BUDGET:
+            self._space_wait(fd, need, fresh)
+        try:
+            _fallocate(fd, self.total)
+        except OSError as e:
+            # 예산은 넉넉했는데 잡지 못했다(지원하지 않는 저장소, 할당량·예약 블록, 그 밖의 저장소 사정). 관리자의 여유 공간
+            # 판단과 어긋나 멈췄다 다시 뜨기를 되풀이하지 않게, 기다리지 않고 지금처럼 빈 곳을 두고 받는다
+            reason = "no_space" if e.errno in (errno.ENOSPC, errno.EDQUOT) else "unsupported" if e.errno in _NO_PREALLOC else "error"
+            if self.on_event:
+                self.on_event("prealloc", ok=False, reason=reason)
+            return
+        if SPACE_BUDGET is not None:
+            SPACE_BUDGET -= need  # 나눠 받기(영상·음성)는 같은 예산을 차례로 쓴다
+        if self.on_event:
+            self.on_event("prealloc", ok=True, bytes=need, total=self.total)
+
+    def _space_wait(self, fd: int, need: int, fresh: bool) -> None:
+        if fresh:
+            # 처음 받는 작업이면 만든 파일을 지운다(잡다 만 블록도 놓고, 다음 시도가 이어받기로 보지 않게)
+            os.ftruncate(fd, 0)
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        if self.on_event:
+            self.on_event("space", mode="file", estimate=int(self.total), need=int(need))
+        raise ReplayFailure("space_wait")
+
     def run(self) -> None:
         with _client(self.timeout) as client:
             self.total, ranged, validators = self._probe(client)
@@ -535,6 +623,7 @@ class RangeDownloader:
             if not ranged or not self.total:
                 self._single(fd)
                 return
+            self._preallocate(fd, fresh=done is None)
             if done is None:
                 os.ftruncate(fd, self.total)
                 done = []
@@ -670,7 +759,7 @@ def resolve_media_playlist(url: str, height: int | None, signed: bool, auth: Any
     choice = max(same or variants, key=lambda v: v.bandwidth)
     if signed and hls_transport.is_signed_naver_hls(url) and not hls_transport.is_signed_naver_hls(choice.url):
         # 마스터의 서명을 미디어 재생목록에 물려준다(같은 출처 규칙)
-        return hls_transport._media_url(url, choice.url)
+        return hls_transport._media_url(url, choice.url, check_url=_check_url)
     return choice.url
 
 
@@ -832,8 +921,9 @@ def download(video: Video, quality_id: str, section: tuple[float, float] | None,
         job.section_from_file(variant.url, out, *section)  # type: ignore[misc]
         return
     media = resolve_media_playlist(variant.url, variant.height, variant.signed, auth=video.auth)
+    signed = variant.signed and hls_transport.is_signed_naver_hls(media)  # 다른 출처의 재생목록에는 서명을 물려주지 않았다
     try:
-        segments.SegmentDownloader(media, work, ffmpeg, section, variant.signed, variant.id, media_headers(),
+        segments.SegmentDownloader(media, work, ffmpeg, section, signed, variant.id, media_headers(),
                                    on_progress=on_progress, on_event=on_event, on_bytes=on_bytes, on_stage=on_stage,
                                    check_url=_check_url, auth=video.auth,
                                    connections=max(1, min(int(segment_connections or 1), int(video.max_connections or 16)))).run(out)
@@ -841,13 +931,14 @@ def download(video: Video, quality_id: str, section: tuple[float, float] | None,
         if video.auth is not None:
             raise ReplayFailure("invalid_media") from None  # 자격을 가는 받기는 ffmpeg에 주소만 넘기는 방식으로 대신하지 않는다
         resume.restart(work, on_event, "unsupported")
-        job.hls(media, out, section, variant.signed)
+        job.hls(media, out, section, signed)
 
 
 # ---- 작업 종류의 분석 모듈이 쓰는 이름(공개 접점) ----
 http_client = _client
 http_get = _get
 host_ok = _host_ok
+known_host = _known_host
 check_url = _check_url
 number = _num
 frame_rate = _frame_rate

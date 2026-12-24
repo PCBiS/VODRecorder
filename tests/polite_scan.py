@@ -11,6 +11,7 @@
   다만 받침 ㅂ 뒤의 `니다`(합니다·습니다·입니다·됩니다)로 끝나면 경어체라서 아니다. `아니다`는 반말로 본다.
 - 물음은 `까?`·`나?`·`니?`로 끝나는데 앞이 `요`·`니`(습니까)가 아니면 반말이다.
 - 허용 목록(ALLOW): 문장이 아닌 이름표·낱말 가운데 `다`로 끝나는 것. 지금은 `바다`·`가나다`처럼 우연히 걸리는 낱말만 둔다.
+- 물음 허용 목록(ASK_ALLOW): 화면 이름처럼 일부러 반말로 쓴 이름표.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ WEBUI = PKG / "webui"
 
 LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
 ALLOW = {"바다", "가나다"}
+ASK_ALLOW: set[str] = set()  # 일부러 반말로 정한 화면 글이 생기면 여기에 넣는다
 _END = r"(?=\s*(?:[.!?…:,()\]」』\"'`]|$)|\s+\[)"
 PLAIN = re.compile(r"([가-힣]*)다" + _END, re.M)
 
@@ -46,7 +48,8 @@ def plain_endings(text: str) -> list[str]:
             continue
         hits.append(word)
     for m in ASK.finditer(text):
-        hits.append(m.group(0))
+        if m.group(0) not in ASK_ALLOW:
+            hits.append(m.group(0))
     return hits
 
 

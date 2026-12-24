@@ -174,10 +174,12 @@ async def handle(ctx: "WebContext", request: Request, call_next, value: str, acc
         response: Response = await normalize(await call_next(request))  # 없는 경로(꺼진 확장의 경로 포함)는 404 그대로
     elif perm == KEY_NONE:
         response = error(403, NOT_FOR_KEYS)
+    elif path.startswith("/api/chat/") and key.get("chat_read") is not True:
+        response = error(403, "채팅 읽기 권한이 필요합니다")
     elif perm == KEY_OPERATE and key["scope"] != "operate":
         response = error(403, NEED_OPERATE)
     else:
-        wait = ctx.key_rates.take(key["id"], "write" if unsafe else "read")
+        wait = ctx.key_rates.take(key["id"], "write" if unsafe and path != "/api/chat/mcp" else "read")
         if wait is not None:
             response = error(429, LIMITED)
             response.headers["Retry-After"] = str(int(math.ceil(wait)))

@@ -13,7 +13,7 @@
 - 프로그램·Python·ffmpeg 버전, 운영체제 문자열, 디스크 용량
 - 치지직 주소(서명·토큰 값은 가립니다), 유튜브 영상 ID와 주소의 호스트·꼴(서명·만료 등 값은 가립니다)
 - yt-dlp 판과 yt-dlp가 낸 경고 문장(`live_recorder.youtube`)
-- 접근 키로 한 바꾸는 요청의 기록(`api_key_request`: 키 이름, 키 값의 앞 8자, 방법, 경로의 꼴, 결과 코드)과 키 발급·폐기·실패 사건(`api_key_created`·`api_key_revoked`·`api_key_failed`). 키 값과 요청 본문은 남기지 않습니다
+- 접근 키로 한 바꾸는 요청의 기록(`api_key_request`: 키 이름, 키 값의 앞 8자, 방법, 경로의 꼴, 결과 코드)과 키 발급·채팅 읽기 변경·폐기·실패 사건(`api_key_chat_changed`·`api_key_created`·`api_key_revoked`·`api_key_failed`). 키 값과 요청 본문은 남기지 않습니다
 
 **들어가지 않는 정보**
 
@@ -100,7 +100,14 @@
 | `result` | 쿠키 확인 결과: `valid`, `expired`, `missing`, `failed` | 남는다 |
 | `reason` | 쿠키 확인을 한 까닭: `daily`(하루 한 번), `button`(화면의 확인 단추). 저장소 옮기기 실패(`store_migration_failed`)에서는 SQLite 예외 형식 이름 | 남는다 |
 | `notify_event` | 텔레그램 알림 종류: `start_failed`, `abnormal_end`, `timemachine_fallback`, `codec_changed`, `finalize_failed`, `disk_low`, `cookie_expired`, `record_start`, `record_end`, `user_stop`, `finalize_done`, `merge_done`, `merge_failed` 등 | 남는다 |
+| `attempt` | 텔레그램 알림을 다시 보낸 횟수(몇 번째 시도인지) | 남는다 |
 | `status` | 마무리 결과: `done`, `skipped`, `failed`, `pending`. 접근 키 요청(`api_key_request`)에서는 HTTP 결과 코드 | 남는다 |
+| `tool` | 채팅 MCP 조회 도구 이름 | 남는다 |
+| `status_age` | 채팅 수집기 `status.json`의 나이(초). 시각이 없으면 비어 있다 | 남는다 |
+| `status_problem` | 채팅 수집기 상태를 응답 없음으로 본 근거: `missing`, `os:<예외 형식>`, `invalid`, `schema`, `no_at`, `stale`, `future` | 남는다 |
+| `worker_state` | 채팅 수집기가 상태 파일에 적은 상태(예: `running`, `invalid_config`, `stopped`) | 남는다 |
+| `notify_result` | 확장 알림 요청 결과: `queued`, `off`, `repeat`, `full`, `limited`, `error` | 남는다 |
+| `offline_seconds` | 채팅 수집기를 응답 없음으로 본 뒤 회복까지 걸린 초 | 남는다 |
 | `key_name` | 접근 키에 관리자가 붙인 이름 | 더 가리기의 값 규칙을 따른다 |
 | `key_prefix` | 접근 키 값의 앞 8자(`vr_` + 5자. 키로 쓸 수 없는 길이) | 남는다 |
 | `scope` | 접근 키의 권한(`view`·`operate`) | 남는다 |
@@ -127,7 +134,7 @@
 | `missing_count` | 일괄 ZIP 다운로드에서 잠김·열기 실패로 뺀 파일 수 | 남는다 |
 | `disconnected` | 일괄 ZIP 다운로드가 끝까지 가지 못하고 연결이 끊겼는지(참·거짓) | 남는다 |
 | `path` | 점 폴더 격리(`dotdir_*`)나 파일 없는 기록 점검(`file_missing`·`file_reappeared`)의 대상 경로 | 더 가리기에서 `[파일]`로 바꾼다 |
-| `count` | 파일 없는 기록 정리(`missing_records_cleaned`)에서 지운 기록 수 | 남는다 |
+| `count` | 파일 없는 기록 정리(`missing_records_cleaned`)에서 지운 기록 수, 채팅 방송 상태 확인이 실패하거나 풀린 채널 수(`chat_lookup_failing`·`chat_lookup_recovered`) | 남는다 |
 
 이 표에 없는 필드가 줄에 있으면 더 가리기에서는 빼고 `manifest.json`의 `masked.unknown_field`에 센다.
 
@@ -206,8 +213,12 @@
 | notify | `notify_dropped` | WARNING | `알림 대기열이 가득 차 버렸다` | — | `notify_event` |
 | notify | `notify_error` | WARNING | `알림 준비 실패: %s` | 예외 형식 이름 | — |
 | notify | `notify_error` | WARNING | `확장 알림 준비 실패: %s` | 예외 형식 이름 (확장이 보낸 알림) | — |
+| notify | `notify_error` | WARNING | `알림 결과 전달 실패: %s` | 예외 형식 이름 (전송 결과를 받는 쪽의 오류) | — |
 | notify | `notify_limited` | WARNING | `확장 알림 상한을 넘어 버렸다: %d초에 %d건` | 창 길이(초), 그 창의 상한 건수 (확장 하나가 상한을 넘을 때 창마다 한 번) | `notify_event` (`ext:<확장 이름>`) |
+| notify | `notify_buttons` | INFO 또는 WARNING | `알림 단추 받기: %s` | 받기 상태(`ok`, `conflict`=같은 봇의 갱신을 다른 곳이 받음, `unconfigured`, `http_<코드>`, 예외 형식 이름). 바뀔 때만 | `result` |
+| notify | `notify_button` | INFO | `알림 단추 누름: %s` | 처리 결과(`handled`, `unknown`, `other_chat`, `handler_<예외 형식>`). 단추 값과 누른 사람은 남기지 않는다 | `result`, `notify_event` (`ext:<확장 이름>`) |
 | notify | `notify_failed` | WARNING | `알림 전송 실패: %s` | 실패 상세(HTTP 상태·텔레그램 설명. 토큰이 든 주소는 찍지 않는다) | `notify_event` |
+| notify | `notify_retry` | INFO | `알림 재시도 (시도 %d): %s` | 시도 번호, 실패 상세(토큰이 든 주소는 찍지 않는다) | `notify_event`, `attempt` |
 | web | `setup_code_created` | INFO | `첫 설정 코드를 만들었다. 코드는 컨테이너 로그에만 찍었다` | — | — |
 | web | `setup_code_disabled` | WARNING | `설정 코드를 끈 상태입니다. 이 주소에 접속할 수 있는 누구나 관리자 계정을 만들 수 있습니다. 계정을 먼저 만드십시오` | — (환경변수 `LIVE_RECORDER_SETUP_CODE=off`로 켠 채 계정 없이 시작할 때마다) | — |
 | web | `account_created` | INFO | `환경변수로 관리자 계정을 만들었다` | — | — |
@@ -224,11 +235,17 @@
 | web | `log_export` | INFO | `로그 묶음을 내려 줬다` | — | — |
 | web | `files_zip_start` | INFO | `일괄 다운로드 시작 %s (파일 %d개, 빠진 %d개, %d bytes)` | ZIP 파일 이름, 파일 수, 빠진 수, 전체 바이트 | `file_count`, `missing_count`, `bytes` |
 | web | `files_zip_end` | INFO 또는 WARNING | `일괄 다운로드 끝 %s (파일 %d개, 보낸 %d bytes, 빠진 %d개, 끊김=%s)` | ZIP 파일 이름, 파일 수, 보낸 바이트, 빠진 수, 끊김 여부 | `file_count`, `missing_count`, `bytes`, `disconnected` |
+| web | `api_key_chat_changed` | INFO | `채팅 읽기 허용`, `채팅 읽기 회수` | — | `key_name`, `key_prefix` |
 | web | `api_key_created`, `api_key_revoked` | INFO | `접근 키 발급`, `접근 키 폐기` | — | `key_name`, `key_prefix`(발급은 `scope`도) |
 | web | `api_key_failed` | WARNING | `접근 키 실패` | — (키 값은 남기지 않는다) | `client` |
 | web | `api_key_locked` | WARNING | `접근 키 잠금` | — | `client` |
 | web | `api_keys_revoked_all` | INFO | `접근 키 모두 폐기 %s개` | 폐기한 키 수(비밀번호 변경에서 고른 경우) | — |
 | web | `secret_file_broken` | ERROR | `비밀 파일을 읽지 못함` | — (파일 내용은 남기지 않는다) | — |
+| ext.chzzk_chat | `chat_mcp` | INFO | `채팅 MCP 조회` | 요청 인수와 결과는 남기지 않는다 | `key_name`, `tool` |
+| ext.chzzk_chat | `chat_worker_offline` | WARNING | `채팅 수집기 응답 없음 판정` | 응답 없음으로 처음 본 순간 한 번 | `status_age`, `status_problem`, `worker_state`, `notify_result` |
+| ext.chzzk_chat | `chat_worker_online` | INFO | `채팅 수집기 응답 복구` | — | `offline_seconds`, `status_age` |
+| ext.chzzk_chat | `chat_lookup_failing` | WARNING | `채팅 방송 상태 확인 실패 지속` | 새로 10분을 넘긴 채널 수(채널 이름·ID는 남기지 않는다) | `count`, `notify_result` |
+| ext.chzzk_chat | `chat_lookup_recovered` | INFO | `채팅 방송 상태 확인 회복` | 풀린 채널 수 | `count` |
 | web | `api_key_request` | INFO | `접근 키 요청 %s %s → %s` | 방법, 경로의 꼴, 결과 코드 | `key_name`, `key_prefix`, `method`, `route`, `status` |
 | web | `missing_records_cleaned` | INFO | `파일 없는 기록을 정리했다: 총 %d건(녹화 %d건, 합치기 %d건)` | 지운 전체·녹화·합치기 수 | `count` |
 | store | `store_backup` | INFO | `저장소를 옮기기 전 사본을 남겼다` | — (사본은 같은 폴더의 `recorder.sqlite3.schema<옛 형식>.bak`, 권한 0600, 한 번만) | `from_version` |
@@ -271,7 +288,7 @@
 | 쿠키 파일 줄의 값 | 쿠키 파일(Netscape 꼴) 한 줄의 마지막 칸(값). 저장한 쿠키 파일의 값 하나하나도 알고 있는 비밀로 가린다 | `[가림]` | `cookie` |
 | 첫 설정 코드 꼴 | base32 대문자 4자를 대시로 6묶음 이상 이은 것, `설정 코드: 값` | `[가림]` | `setup_code` |
 | 주소 질의의 서명·토큰 | 유튜브 재생 주소의 `expire`, `ei`, `ip`, `id`, `sparams`, `lsig`, `pot`, `n`, `mn`, `ms`, `mv`, `pl` 등(플랫폼 모듈의 `query_params`), `__gda__`, `hdnts`, `hdntl`, `token`, `access_token`, `auth`, `sig`, `signature`, `policy`, `key-pair-id`, `key`, `in_key`, `inkey`, `hmac`, `acl`, `exp`, `expires`, `session`, `sid`, `csrf`의 값 | `[가림]` | `query` |
-| 유튜브 재생 주소 경로의 값 | `googlevideo.com` 아래 주소의 `/expire/값/`, `/sig/값/`, `/ip/값/`, `/id/값/`, `/sq/값/` 같은 `/이름/값` 꼴(이름은 플랫폼 모듈의 `path_params`). 주소의 호스트와 꼴만 남습니다 | `/이름/[가림]` | `query` |
+| 유튜브 재생 주소 경로의 값 | `googlevideo.com` 아래 주소(다른 호스트라도 `/expire/…/sig/` 꼴이면 같습니다)의 `/expire/값/`, `/sig/값/`, `/ip/값/`, `/id/값/`, `/sq/값/` 같은 `/이름/값` 꼴(이름은 플랫폼 모듈의 `path_params`). 주소의 호스트와 꼴만 남습니다 | `/이름/[가림]` | `query` |
 | 씨미 재생 주소와 재생목록 | `live-video.net` 아래 주소의 경로 값 전부(나눔과 끝의 `.m3u8`·`.mp4` 꼴만 남긴다), 글 속의 `USER-IP="…"` 값(재생목록 본문은 로그에 남기지 않는다). 재생 주소의 `token` 질의 값은 위 질의 규칙으로 가린다 | `[가림]` | `query` |
 | 긴 토큰 꼴 | 영문과 숫자가 섞인 40자 이상의 `A-Za-z0-9_-` 덩어리(해시 값도 여기에 걸립니다) | `[가림]` | `token` |
 | 접속한 쪽의 주소 | `client` 필드 전체, 글 속의 IPv4(포트 포함)와 IPv6 | `[주소]` | `address` |

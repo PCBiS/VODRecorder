@@ -112,6 +112,8 @@ def run_download(task: dict, work: Path) -> dict:
                  int(task.get("connections") or 16), progress, lambda stage: emit("stage", stage=stage),
                  on_event=event, on_bytes=received, segment_connections=int(task.get("segment_connections") or 4),
                  reanalyze=lambda: module.analyze(task["url"], *_api_args(task), **extra))
+    if media.NEW_HOSTS:
+        emit("new_host", hosts=media.NEW_HOSTS[:5])
     return {"name": out.name}
 
 
@@ -129,6 +131,10 @@ def main() -> int:
         if task.get("allow_http"):
             media.ALLOW_LOCAL_HTTP = True
             hls_transport.ALLOW_LOCAL_HTTP = True
+        # 저장 공간 미리 잡기와 그 예산(관리자가 잰 여유 공간 - 최소 여유 공간)
+        media.PREALLOCATE = task.get("preallocate") is True
+        budget = task.get("space_budget")
+        media.SPACE_BUDGET = budget if type(budget) is int and budget >= 0 else None
         work = Path(args.work_dir)
         result = run_analyze(task) if args.operation == "analyze" else run_download(task, work)
         emit("result", data=result)

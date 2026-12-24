@@ -13,7 +13,8 @@
 - `log_export(ctx)`·`log_fields`·`diagnostics(ctx)`: 로그 내려받기 묶음에 넣을 파일과 줄, 줄의 필드 가리기 규칙, 진단 요약
 - `lock_targets(ctx)`: 파일 관리자가 건드리지 못하게 할 경로(쓰는 중인 파일)
 - `channel_info(ctx, channel)`: 채널 화면 줄에 더할 정보(`ext.<이름>` 아래에 들어간다)
-- `ctx.notify(title, body, key=, dedupe_seconds=)`: 텔레그램 알림. 어느 스레드에서 불러도 되고 결과를 글자로 돌려준다
+- `ctx.notify(title, body, key=, dedupe_seconds=, button=, on_result=)`: 텔레그램 알림. 어느 스레드에서 불러도 되고 결과를 글자로
+  돌려준다. 상한은 `notify_rate`로 높일 수 있고, `ctx.buttons(처리 함수)`로 단추 누름을 받기 시작한다
 
 꺼진 확장은 아무것도 등록하지 않는다: 경로·탭·설정 묶음·사건 듣기·백그라운드 일·저장소가 없다.
 켜고 끄기는 설정 > 일반의 공통 탭(플랫폼 무관 확장) 또는 켜진 플랫폼 탭의 "이 플랫폼의 확장"에서 하고 다음 서버 시작부터 먹는다.
@@ -98,6 +99,7 @@ class ExtensionContext:
     gate_provider: Callable[[str], Any] | None = None  # 플랫폼 요청 창구(중심부가 넣는다)
     notifier: Any = None  # 중심부 알림(bind가 넣고 stop이 뺀다)
     live_states_provider: Callable[[str], dict[str, tuple[bool, int]]] | None = None
+    live_states_with_ids_provider: Callable[[str], dict[str, tuple[bool, int, str | None]]] | None = None
 
     def request_gate(self, platform_id: str):
         """그 플랫폼의 요청 창구(core.gate.Gate). 목록 수집·분석은 EXTRA 줄로 쓴다. 없으면 None."""
@@ -119,9 +121,12 @@ class ExtensionContext:
         """중심부 설정(core.config.Settings). 읽기만 한다."""
         return self.store.get_settings()
 
-    def notify(self, title: str, body: str = "", *, key: str = "", dedupe_seconds: int = 0) -> str:
+    def notify(self, title: str, body: str = "", *, key: str = "", dedupe_seconds: int = 0,
+               button: tuple[str, str] | None = None, on_result: Callable[[bool], None] | None = None) -> str:
         """텔레그램 알림. 어느 스레드에서 불러도 되고 기다리거나 예외를 내지 않는다.
         사건별 켜고 끄기는 확장이 정한다. key가 같은 알림은 dedupe_seconds 안에 다시 보내지 않는다(0이면 억제하지 않음).
+        button=(글, 값)이면 단추를 붙인다(이 확장이 buttons()로 누름을 받고 있을 때만. 아니면 글만 보낸다).
+        queued를 돌려준 알림의 최종 결과는 작업 스레드에서 on_result(성공 여부)로 넘긴다.
         돌려주는 값: queued, off, repeat, full, limited, error."""
         notifier, store = self.notifier, self.store
         if notifier is None or store is None:
@@ -130,7 +135,18 @@ class ExtensionContext:
             settings = store.get_settings()
         except Exception:  # noqa: BLE001
             return "error"
-        return notifier.notify_ext(settings, self.name, title, body, key, dedupe_seconds)
+        ext = find(self.name)
+        return notifier.notify_ext(settings, self.name, title, body, key, dedupe_seconds,
+                                   rate=getattr(ext, "notify_rate", None), button=button, on_result=on_result)
+
+    def buttons(self, handler: Callable[[str], str | None] | None) -> bool:
+        """알림 단추 누름을 받기 시작한다(처리 함수: 값 → 답할 글, 작업 스레드에서 불린다). None이면 그만둔다.
+        같은 봇으로 갱신을 받는 곳은 하나여야 한다(텔레그램 제약). 알림이 없으면 False."""
+        notifier = self.notifier
+        if notifier is None:
+            return False
+        notifier.set_button_handler(self.name, handler)
+        return True
 
 
 class Extension:
@@ -158,6 +174,8 @@ class Extension:
     ui_dir: Path | None = None
     settings: dict[str, SettingSpec] = {}
     log_fields: dict[str, str] = {}  # 로그 줄 필드 → 가리기 규칙(logmask.FIELDS와 같은 값)
+    # 알림 상한((창 초, 건수), ...). None이면 기본(notify.EXT_RATE). 창은 기본과 같고 건수는 기본 이상 notify.EXT_RATE_MAX 이하
+    notify_rate: tuple[tuple[int, int], ...] | None = None
     dot_dirs: tuple[str, ...] = ()  # 녹화 루트 아래에 이 확장이 만드는 점 폴더 이름(또는 접두*)
 
     def available(self, cfg) -> bool:
@@ -232,6 +250,7 @@ BUILTIN: dict[str, str] = {
     "clips": "live_recorder.ext.clips.extension",
     "youtube_video": "live_recorder.ext.youtube_video.extension",
     "cime_media": "live_recorder.ext.cime_media.extension",
+    "chzzk_chat": "live_recorder.ext.chzzk_chat.extension",
     "reencode": "live_recorder.ext.reencode.extension",
 }
 _known: dict[str, Extension] = {}
@@ -477,13 +496,14 @@ class ExtensionHost:
                                                        logging.getLogger(f"live_recorder.ext.{ext.name}"), disk_free)
         return host
 
-    def bind(self, store, gate_provider=None, notifier=None, live_states_provider=None) -> None:
+    def bind(self, store, gate_provider=None, notifier=None, live_states_provider=None, live_states_with_ids_provider=None) -> None:
         """엔진이 저장소를 연 뒤 부른다. gate_provider는 플랫폼 ID → 요청 창구, notifier는 중심부 알림."""
         for ctx in self.contexts.values():
             ctx.store = store
             ctx.gate_provider = gate_provider
             ctx.notifier = notifier
             ctx.live_states_provider = live_states_provider
+            ctx.live_states_with_ids_provider = live_states_with_ids_provider
 
     def ctx(self, ext: Extension) -> ExtensionContext:
         return self.contexts[ext.name]
@@ -508,6 +528,9 @@ class ExtensionHost:
             except Exception:  # noqa: BLE001 - 한 확장의 종료 오류로 다른 확장·녹화 종료를 막지 않는다
                 log.exception("확장 종료 중 오류", extra={"event": "extension_stop_failed", "extension": ext.name})
             self.events.unsubscribe_owner(ext.name)
+            notifier = self.ctx(ext).notifier
+            if notifier is not None and hasattr(notifier, "set_button_handler"):
+                notifier.set_button_handler(ext.name, None)  # 멈춘 확장은 단추 누름을 받지 않는다
             self.ctx(ext).notifier = None  # 멈춘 확장은 알림을 내지 못한다
 
     # ---- 화면·내려받기·파일 관리자가 묻는 것 ----

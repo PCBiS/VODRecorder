@@ -1,6 +1,6 @@
 """접근 키 관리와 API 문서.
 
-- `GET/POST /api/keys`, `DELETE /api/keys/{key_id}`: 관리자(로그인한 세션)만. 키로는 열리지 않는다.
+- `GET/POST /api/keys`, `PUT/DELETE /api/keys/{key_id}`: 관리자(로그인한 세션)만. 키로는 열리지 않는다.
 - `GET /api/openapi.json`: 키로 열 수 있는 경로만 담은 기계용 문서. 접근 규칙 표와 경로 정의에서 만든다.
 - `GET /api/guide`: 사람과 AI용 안내 글(마크다운). 저장소의 `docs/API.md`와 같은 글이다(시험이 견준다).
   브라우저(Accept에 text/html)가 열면 같은 글을 목차가 있는 문서 화면으로 보인다. `?format=md`면 늘 원문이다.
@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
 from ... import PROGRAM_NAME, __version__
 from ...core import apikeys
@@ -32,11 +32,17 @@ ERRORS = {"401": "접근 키가 없거나 맞지 않습니다", "403": "권한�
           "429": "요청 제한을 넘었습니다(Retry-After 초 뒤 다시)"}
 
 
+class ChatPermission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    chat_read: StrictBool
+
+
 class KeyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: StrictStr
     scope: StrictStr
     expiry: StrictStr = "none"
+    chat_read: StrictBool = False
 
 
 _ID = r"(?<![\w-])[A-Z]{2,3}-\d+(?:[~·]\d+)*(?:,\s*\d+(?:~\d+)?(?![\d.]?\d))*"
@@ -70,6 +76,9 @@ def openapi_document(app, access) -> dict[str, Any]:
                 continue
             op = ops[method]
             op["x-permission"] = perm
+            if path.startswith("/api/chat/"):
+                op["x-chat-read"] = True
+                op["description"] = "채팅 읽기 표시를 켠 키만 사용할 수 있습니다."
             for field in ("summary", "description"):
                 if op.get(field):
                     op[field] = clean_text(op[field])
@@ -107,13 +116,26 @@ def build(ctx) -> APIRouter:
         if await ctx.account_generation() is None:
             raise HTTPException(403, "관리자 계정이 없어 접근 키를 만들 수 없습니다")  # 보기 전용 모드
         try:
-            value, row = await ctx.db(store.create, body.name, body.scope, body.expiry)
+            value, row = await ctx.db(store.create, body.name, body.scope, body.expiry, body.chat_read)
         except apikeys.ApiKeyError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         log.info("접근 키 발급", extra={"event": "api_key_created", "key_name": row["name"], "key_prefix": row["prefix"],
                                         "scope": row["scope"]})
         return {"value": value, "key": row,
                 "note": "이 값은 지금만 보입니다. 다시 볼 수 없으니 안전한 곳에 적어 두십시오."}
+
+    @r.put("/api/keys/{key_id}")
+    async def keys_chat_read(key_id: str, body: ChatPermission):
+        store = need_keys()
+        if await ctx.account_generation() is None:
+            raise HTTPException(403, "관리자 로그인이 필요합니다")
+        rows = {k["id"]: k for k in await ctx.db(store.list)}
+        if key_id not in rows or not await ctx.db(store.set_chat_read, key_id, body.chat_read):
+            raise HTTPException(404, "없는 접근 키")
+        log.info("채팅 읽기 허용" if body.chat_read else "채팅 읽기 회수",
+                 extra={"event": "api_key_chat_changed", "key_name": rows[key_id]["name"],
+                        "key_prefix": rows[key_id]["prefix"]})
+        return {"ok": True}
 
     @r.delete("/api/keys/{key_id}")
     async def keys_revoke(key_id: str):

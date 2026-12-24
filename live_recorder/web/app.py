@@ -34,7 +34,6 @@ from ..core import store as st
 from .. import NAME_SLOT, PROGRAM_NAME
 from ..core.config import AppConfig, ConfigError
 from ..core.extensions import ExtensionError, ExtensionHost, read_enabled
-from ..platforms import registry
 from ..recording.engine import Engine, Timings
 from . import auth, keyauth
 from .access import KEY_NONE, KEY_OPERATE, KEY_VIEW, LOGIN, PUBLIC, VIEW, AccessTable, rule_matches
@@ -185,13 +184,9 @@ class UIStaticFiles(StaticFiles):
 
 
 def content_security_policy() -> str:
-    """썸네일은 브라우저가 영상 CDN에서 직접 부른다. img-src는 등록된 플랫폼이 밝힌 썸네일 호스트뿐이다
-    (다시보기 썸네일 호스트도 치지직 모듈의 목록에 들어 있다)."""
-    hosts: list[str] = []
-    for platform in registry.all_platforms():
-        hosts += [h for h in platform.thumbnail_hosts if h not in hosts]
-    img = " ".join(["'self'", "data:"] + [f"https://*.{h}" for h in hosts])
-    return (f"default-src 'self'; script-src 'self'; style-src 'self'; img-src {img}; "
+    """썸네일은 브라우저가 직접 부른다. CDN이 예고 없이 바뀌므로 그림만 https 어디서나 받는다
+. 스크립트·스타일·요청은 그대로 이 서버뿐이다."""
+    return ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; "
             "connect-src 'self'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
@@ -298,7 +293,8 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
 
     def open_extensions(store) -> None:
         """엔진이 저장소를 연 뒤, 녹화 감시와 server_started보다 먼저: 켜진 확장의 저장소를 열고 사건 듣기를 건다."""
-        extensions.bind(store, engine.gate_for, engine.notifier, engine.live_states)  # 요청 창구와 알림을 함께 쓴다
+        extensions.bind(store, engine.gate_for, engine.notifier, engine.live_states,
+                        engine.live_states_with_ids)  # 요청 창구와 알림을 함께 쓴다
         extensions.open()
 
     engine.store_ready.append(open_extensions)

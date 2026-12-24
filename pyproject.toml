@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vod-recorder"
-version = "0.3.0"
+version = "0.4.0"
 description = "치지직·유튜브·씨미 실시간 녹화와 다시보기·영상 받기 도구"
 readme = "docs/INSTALL.md"
 requires-python = ">=3.13"
 license = "Unlicense"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.13",
@@ -31,9 +31,9 @@ dependencies = [
 vod-recorder = "live_recorder.entry:main"
 
 [tool.setuptools.packages.find]
-include = ["live_recorder*", "reencode_worker*"]  # reencode_worker: 후처리 확장의 작업 폴더 규약·검사
+include = ["live_recorder*", "reencode_worker*", "chat_worker*"]  # reencode_worker: 후처리 확장의 작업 폴더 규약·검사
 namespaces = true
 
 [tool.setuptools.package-data]
 # 화면 파일, 확장의 화면 조각과 정적 파일, 안내 글
-"*" = ["*.html", "*.js", "*.css", "*.md", "*.svg", "*.png", "*.ico", "*.json"]
+"*" = ["*.html", "*.js", "*.css", "*.md", "*.svg", "*.png", "*.webp", "*.ico", "*.json"]

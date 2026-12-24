@@ -172,7 +172,7 @@
   ],
   [
    "https://evil.example/a.jpg",
-   null
+   "https://evil.example/a.jpg"
   ],
   [
    "https://x.akamaized.net/{size}/a.jpg",
@@ -410,9 +410,10 @@
      "referer",
      "user-agent"
     ],
-    "path": "/api/service/v1/live/<live>/playback/time-machine",
+    "path": "/api/service/v1.1/channels/<channel>/live-playback-json-meta",
     "query_keys": [
-     "_"
+     "_",
+     "tm"
     ]
    }
   ]

@@ -2,9 +2,11 @@
 
 import asyncio
 import dataclasses
+import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from live_recorder import notify
@@ -76,10 +78,11 @@ def test_slow_telegram_does_not_delay_recording(harness, server):
     assert harness.sessions()[0]["finalize_status"] == "done"
 
 
-def test_failed_send_is_logged_without_token(harness, server):
+def test_failed_send_is_logged_without_token(harness, server, monkeypatch):
     """전송 실패는 로그에 남고, 로그에 토큰이 든 주소가 없다."""
     harness.add_channel()
     harness.enable_telegram(TOKEN, rewind_seconds=0)
+    monkeypatch.setattr(notify, "RETRY_DELAYS", (0, 0, 0, 0))
     server.tg_status = 500
     b = server.go_live()
 
@@ -270,17 +273,19 @@ def test_put_ext_reverts_dedupe_when_the_queue_is_full(tmp_path):
     n = _ext_notifier(tmp_path)
     while not n._queue.full():
         n._queue.put_nowait(notify.Message("record_start", "x"))
-    n._ext_last[("ext1", "k")] = time.monotonic()
+    msg = notify.Message("ext:ext1", "x", ext_key=("ext1", "k"))
+    n._ext_last[("ext1", "k")] = msg.queued_at
     n._ext_last[("ext1", "other")] = time.monotonic()
-    assert n._put_ext(notify.Message("ext:ext1", "x", ext_key=("ext1", "k"))) == "full"
+    assert n._put_ext(msg) == "full"
     assert ("ext1", "k") not in n._ext_last and ("ext1", "other") in n._ext_last
+    n._ext_last[("ext1", "k")] = msg.queued_at + 1
+    assert n._put_ext(msg) == "full"
+    assert n._ext_last[("ext1", "k")] == msg.queued_at + 1
     assert n._put_ext(notify.Message("ext:ext1", "x")) == "full"  # 억제 없는 알림도 예외 없이 full
 
 
 def test_notify_ext_from_another_thread_reaches_the_loop(tmp_path):
     """다른 스레드에서 부르면 루프에 넘겨 넣는다(asyncio.Queue는 스레드 안전하지 않다)."""
-    import threading
-
     n = _ext_notifier(tmp_path)
 
     async def scenario():
@@ -326,3 +331,223 @@ def test_notify_ext_rate_windows(tmp_path, monkeypatch, caplog):
             n._queue.get_nowait()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("responses", "waits", "ok", "old"), [
+    ([httpx.ConnectError, 200], [2], True, False),
+    ([httpx.ConnectTimeout, httpx.PoolTimeout, 200], [2, 5], True, False),
+    ([503, 200], [2], True, False),
+    ([(429, 7), (429, 99), 200], [7, 60], True, False),
+    ([(429, "7"), 200], [2], True, False),
+    ([400], [], False, False),
+    ([httpx.ReadTimeout, httpx.ReadTimeout], [2], False, False),
+    ([503], [], False, True),
+])
+def test_queue_retry_results(tmp_path, monkeypatch, caplog, responses, waits, ok, old):
+    n = _ext_notifier(tmp_path)
+    secretstore.telegram_save(n.cfg.telegram_path, TOKEN, "-1009999")
+    remaining = iter(responses)
+    calls, slept = [], []
+
+    async def fake_request(*args, **kwargs):
+        outcome = next(remaining)
+        calls.append(outcome)
+        if isinstance(outcome, type):
+            raise outcome(f"https://example.invalid/bot{TOKEN}/sendMessage")
+        if isinstance(outcome, tuple):
+            status, seconds = outcome
+            return httpx.Response(status, json={"parameters": {"retry_after": seconds}})
+        return httpx.Response(outcome)
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(notify.httpread, "aget", fake_request)
+    monkeypatch.setattr(notify.asyncio, "sleep", fake_sleep)
+    caplog.set_level("INFO", logger=notify.log.name)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        results = []
+
+        def callback(result):
+            results.append((result, threading.get_ident()))
+            if len(results) == 1:
+                loop.call_soon_threadsafe(done.set_result, None)
+
+        n.start()
+        try:
+            assert n.notify_ext(ON, "ext1", "제목", key="k", dedupe_seconds=60, on_result=callback) == "queued"
+            if old:
+                msg = n._queue.get_nowait()
+                n._queue.put_nowait(dataclasses.replace(msg, queued_at=msg.queued_at - 121))
+            await asyncio.wait_for(done, 2)
+            assert results == [(ok, results[0][1])]
+            assert results[0][1] != threading.get_ident()
+            assert (n.sent, n.failed) == (int(ok), int(not ok))
+        finally:
+            await n.stop()
+
+    asyncio.run(scenario())
+    assert calls == responses
+    assert slept == waits
+    assert TOKEN not in caplog.text and "example.invalid" not in caplog.text
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert events.count("notify_retry") == len(waits)
+    assert events.count("notify_failed") == int(not ok)
+
+
+def test_final_failure_releases_both_dedupe_keys(tmp_path, monkeypatch):
+    n = _ext_notifier(tmp_path)
+    settings = Settings(notify_enabled=True, notify_record_start=True, notify_dedupe_seconds=60)
+
+    async def fail(*args):
+        return notify.SendResult(False, "HTTP 400")
+
+    monkeypatch.setattr(n, "_send_once", fail)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        n.start()
+        try:
+            assert n.notify(settings, "record_start", "ch")
+            assert n.notify_ext(settings, "ext1", "제목", key="k", dedupe_seconds=60,
+                                on_result=lambda ok: loop.call_soon_threadsafe(done.set_result, ok)) == "queued"
+            assert await asyncio.wait_for(done, 2) is False
+            assert n.notify(settings, "record_start", "ch")
+            assert n.notify_ext(settings, "ext1", "제목", key="k", dedupe_seconds=60) == "queued"
+        finally:
+            await n.stop()
+
+    asyncio.run(scenario())
+
+
+def test_late_full_reports_once_but_immediate_full_does_not(tmp_path):
+    n = _ext_notifier(tmp_path)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        n._loop = loop
+        done = loop.create_future()
+        accepted, results = [], []
+
+        def callback(ok):
+            results.append((ok, threading.get_ident()))
+            if len(results) == 1:
+                loop.call_soon_threadsafe(done.set_result, None)
+
+        thread = threading.Thread(target=lambda: accepted.append(
+            n.notify_ext(ON, "ext1", "제목", key="k", dedupe_seconds=60, on_result=callback)))
+        thread.start()
+        thread.join(2)
+        assert accepted == ["queued"]
+        while not n._queue.full():
+            n._queue.put_nowait(notify.Message("record_start", "x"))
+        assert n.notify_ext(ON, "ext1", "제목", on_result=callback) == "full"
+        await asyncio.wait_for(done, 2)
+        assert results == [(False, results[0][1])] and results[0][1] != threading.get_ident()
+        assert not n._ext_last
+
+    asyncio.run(scenario())
+
+
+def test_stop_discards_pending_results(tmp_path, monkeypatch):
+    n = _ext_notifier(tmp_path)
+    results = []
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def pending(*args):
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(n, "_send_once", pending)
+        n.start()
+        assert n.notify_ext(ON, "ext1", "전송 중", on_result=results.append) == "queued"
+        assert n.notify_ext(ON, "ext1", "대기 중", on_result=results.append) == "queued"
+        await asyncio.wait_for(started.wait(), 2)
+        await n.stop()
+        assert n._queue.empty()
+
+    asyncio.run(scenario())
+    assert results == []
+
+
+@pytest.mark.parametrize(("raw", "label"), [
+    (None, ""),
+    ("시험-표시", "시험-표시"),
+    ("가" * 25, "가" * 20),
+    ("  시험\n-\r표시\x1b\t  ", "시험-표시"),
+    ("\r\n\t  ", ""),
+])
+def test_notify_label_in_all_messages(tmp_path, monkeypatch, raw, label):
+    if raw is None:
+        monkeypatch.delenv("LIVE_RECORDER_NOTIFY_LABEL", raising=False)
+    else:
+        monkeypatch.setenv("LIVE_RECORDER_NOTIFY_LABEL", raw)
+    cfg = AppConfig.from_env(data_dir=str(tmp_path), record_root=str(tmp_path))
+    n = notify.Notifier(cfg)
+    monkeypatch.setattr(n, "_target", lambda: (TOKEN, "1", None))
+    sent = []
+
+    async def fake_request(*args, **kwargs):
+        sent.append(kwargs["json"]["text"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(notify.httpread, "aget", fake_request)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        n.start()
+        try:
+            assert n.notify(Settings(notify_enabled=True, notify_record_start=True), "record_start", "ch")
+            assert n.notify_ext(ON, "ext1", "제목", "본문",
+                                on_result=lambda ok: loop.call_soon_threadsafe(done.set_result, ok)) == "queued"
+            assert await asyncio.wait_for(done, 2)
+            assert (await n.send_test())[0]
+        finally:
+            await n.stop()
+
+    asyncio.run(scenario())
+    assert cfg.notify_label == label
+    head = f"[VOD Recorder · {label}]" if label else "[VOD Recorder]"
+    assert sent == [f"{head} 녹화 시작", f"{head} 제목\n본문", f"{head} 테스트 알림\n알림 설정이 동작합니다"]
+
+
+def test_worker_survives_unreadable_settings_file(tmp_path, monkeypatch, caplog):
+    """비밀 파일을 읽지 못해도 대기열 작업이 끝나지 않고, 다시 읽히면 그 알림부터 나간다."""
+    monkeypatch.setattr(notify, "RETRY_DELAYS", (0, 0))
+    n, reads, sent = _ext_notifier(tmp_path), [], []
+
+    def target():
+        reads.append(1)
+        if len(reads) <= 4:  # 첫 알림은 끝내 실패(3번), 다음 알림은 두 번째 시도에 성공
+            raise ValueError("깨진 파일 /secret/path")
+        return TOKEN, "1", None
+
+    async def request(client, url, limit, method="GET", json=None):
+        sent.append(json["text"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(n, "_target", target)
+    monkeypatch.setattr(notify.httpread, "aget", request)
+
+    async def main():
+        n.start()
+        assert n.notify_ext(Settings(notify_enabled=True), "x", "하나") == "queued"
+        assert n.notify_ext(Settings(notify_enabled=True), "x", "둘") == "queued"
+        for _ in range(200):
+            if n.sent:
+                break
+            await asyncio.sleep(0.01)
+        assert not n._task.done()
+        await n.stop()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(main())
+    assert n.failed == 1 and n.sent == 1 and [t.splitlines()[0] for t in sent] == ["[VOD Recorder] 둘"]
+    assert "내부 오류 ValueError" in caplog.text and "/secret/path" not in caplog.text

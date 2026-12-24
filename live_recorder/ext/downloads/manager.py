@@ -37,6 +37,7 @@ from ... import lowprio
 from ...core import naming
 from . import admission as adm
 from .errors import ERROR_MESSAGES, ReplayError, ReplayFailure, classify_exception, safe_code
+from . import resume as resume_state  # #17. 부분 파일의 받은 양(이어받기 기록). 메서드 resume와 이름이 겹치지 않게
 from .resume import has_prior
 from .store import Store, canonical, directory, safe_path
 from . import api
@@ -44,6 +45,19 @@ from .media import MAX_ITEMS, parse_section
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
 EXTENSION_OFF = 'extension'  # 작업 종류의 확장이 꺼져 멈춘 작업(멈춘 이유)
+# 재개했지만 입장이 닫혀 바로 받지 못할 때 남기는 이유(작업 로그·재개 응답)와, 입장이 열려 시작할 때의 문장
+RESUME_WAIT = {
+    'recording': '실시간 녹화 중이라 지금은 받지 않습니다. 녹화와 마무리가 끝나면 자동으로 이어받습니다.',
+    'window': '다운로드 시간대 밖이라 지금은 받지 않습니다. 시간대가 열리면 자동으로 이어받습니다.',
+    'space': '다시보기 폴더의 여유 공간이 부족해 지금은 받지 않습니다. 공간이 생기면 자동으로 이어받습니다.',
+    'global': '전체 일시정지 중이라 지금은 받지 않습니다. 전체 재개를 누르면 이어받습니다.',
+}
+RESUME_START = {
+    'recording': '녹화와 마무리가 끝나 재개한 작업을 시작합니다.',
+    'window': '다운로드 시간대가 열려 재개한 작업을 시작합니다.',
+    'space': '여유 공간이 생겨 재개한 작업을 시작합니다.',
+    'global': '전체 일시정지가 풀려 재개한 작업을 시작합니다.',
+}
 SAFE_STAGES = {'analyzing', 'downloading', 'validating', 'finalizing'}
 OWNER = 'admin'  # 관리자 계정은 하나다. 저장 형식의 owner 열은 그대로 둔다
 WORK_DIR = '.work'
@@ -127,7 +141,8 @@ class ReplayManager:
                  analysis_timeout=180, job_timeout=86400, download_base=None, *, ffprobe='ffprobe', ffmpeg='ffmpeg',
                  task_extras: Callable[[], dict] | None = None, disk_free: Callable[[Path], int] | None = None,
                  low_priority: Callable[[], bool] | None = None, admission: Callable[[], dict] | None = None,
-                 poll: float = 1.0, monitor_interval: float = .5, request_gate: Callable[[str], Any] | None = None):
+                 poll: float = 1.0, monitor_interval: float = .5, request_gate: Callable[[str], Any] | None = None,
+                 preallocate: Callable[[], bool] | None = None):
         self.request_gate = request_gate  # 플랫폼 요청 창구(중심부의 것을 확장 접점으로 받는다)
         self.root = safe_path(download_root)
         self.download_base = safe_path(download_base) if download_base is not None else self.root.parent
@@ -143,6 +158,7 @@ class ReplayManager:
         self.task_extras = task_extras or (lambda platform=None: {})
         self.disk_free = disk_free or (lambda path: shutil.disk_usage(path).free)
         self.low_priority = low_priority or (lambda: False)
+        self.preallocate = preallocate or (lambda: True)  # 저장 공간 미리 잡기(설정 replay_preallocate)
         self.admission = admission or adm.open_state  # 전체 일시정지·시간대·녹화 중
         self.poll = max(.05, float(poll))  # 입장이 닫혀 있을 때 다시 보는 간격
         self.monitor_interval = max(.05, float(monitor_interval))
@@ -429,9 +445,22 @@ class ReplayManager:
         return adm.with_space(state, low)
 
     @staticmethod
-    def space_need(job, on_disk=None):
-        """작업이 앞으로 더 쓸 공간. HLS형(조각 받기)은 추정 크기의 두 배에서 이미 받은 조각을 뺀다."""
+    def space_need(job, on_disk=None, prealloc=True):
+        """작업이 앞으로 더 쓸 공간. HLS형(조각 받기)은 추정 크기의 두 배에서 이미 받은 조각을 뺀다.
+        미리 잡는 범위 받기(file)는 수신 프로세스가 모자란다고 알린 양(prealloc_need)을 쓴다. 수신 프로세스의
+        판단(예산 = 여유 공간 - 최소 여유 공간)과 같은 기준이라 멈췄다 바로 다시 뜨기를 되풀이하지 않는다. 그 값이 없으면
+        영상 크기에서 이미 쥔 공간(allocated_bytes)을 뺀다. 미리 잡기를 껐으면(prealloc=False) 더하지 않는다."""
         estimate = job.get('size_estimate')
+        if job.get('space_mode') == 'file':
+            if not prealloc:
+                return 0
+            need = job.get('prealloc_need')
+            if type(need) is int and need >= 0:
+                return need
+            if type(estimate) is int and estimate > 0:
+                have = on_disk if on_disk is not None else (job.get('allocated_bytes') or 0)
+                return max(0, estimate - int(have))
+            return 0
         if job.get('space_mode') != 'hls' or type(estimate) is not int or estimate <= 0:
             return 0
         have = on_disk if on_disk is not None else (job.get('partial_bytes') or job.get('downloaded_bytes') or 0)
@@ -441,22 +470,45 @@ class ReplayManager:
         return self.db.execute("SELECT count(*) FROM records WHERE kind='job' AND status='paused'").fetchone()[0]
 
     @staticmethod
-    def _partial_size(work):
-        """작업 폴더(부분 파일)의 크기. 조각 폴더(seg)까지 센다."""
+    def _partial_size(work, allocated=False):
+        """작업 폴더(부분 파일)에 받아 둔 양. 조각 폴더(seg)와 나눠 받는 폴더까지 센다.
+
+        범위 받기는 결과 파일을 전체 크기로 미리 잡는다(받지 않은 곳은 비어 있다). 그 파일 크기(st_size)를 더하면
+        받은 양이 아니라 영상 전체 크기가 된다(vodrecorder#17). 그래서 범위 받기 파일은 그 폴더의 이어받기 기록이
+        적은 받은 범위의 합으로 센다(이어받을 때 "받아 둔 … 다음부터"와 같은 값). 나머지 파일은 실제로 차지한 양
+        (블록 수, 파일 크기를 넘지 않게)으로 센다. 이어받기 기록 파일은 세지 않는다.
+
+        allocated=True면 모든 파일을 실제로 차지한 양으로 센다(미리 잡은 파일이 이미 쥔 공간, 여유 공간 판단용)."""
         total = 0
-        stack = [work]
+        stack = [Path(work)]
         while stack:
+            folder = stack.pop()
             try:
-                entries = list(os.scandir(stack.pop()))
+                entries = list(os.scandir(folder))
             except OSError:
                 continue
+            state = resume_state.load(folder)
+            ranged = (state or {}).get('kind') == 'range' and isinstance(state.get('done'), list) and type(state.get('size')) is int
             for entry in entries:
                 if entry.is_symlink():
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append(entry.path)
+                    stack.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
-                    total += entry.stat(follow_symlinks=False).st_size
+                    if entry.name in (resume_state.STATE, resume_state.STATE + '.tmp'):
+                        continue  # 이어받기 기록은 받은 영상이 아니다
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if ranged and not allocated and info.st_size == state['size']:
+                        try:
+                            total += resume_state.covered([[int(a), int(b)] for a, b in state['done'] if 0 <= int(a) < int(b) <= state['size']])
+                        except (TypeError, ValueError):
+                            total += min(info.st_size, getattr(info, 'st_blocks', info.st_size // 512 + 1) * 512)
+                        ranged = False  # 한 폴더의 범위 받기 파일은 하나다
+                    else:
+                        total += min(info.st_size, getattr(info, 'st_blocks', info.st_size // 512 + 1) * 512)
         return total
 
     async def pause(self, owner, ident):
@@ -466,12 +518,12 @@ class ReplayManager:
         status = job['status']
         if status == 'queued':
             job.update(status='paused', stage='paused', pause_reason='user', paused_at=now(), updated_at=now(),
-                       speed_bps=0, eta_seconds=None)
+                       speed_bps=0, eta_seconds=None, resume_wait=None)
             self._save('job', owner, job)
             self._log(ident, '일시정지했습니다.')
         elif status == 'paused':
             if job.get('pause_reason') != 'user':
-                job.update(pause_reason='user', updated_at=now())
+                job.update(pause_reason='user', updated_at=now(), resume_wait=None)
                 self._save('job', owner, job)
                 self._log(ident, '일시정지했습니다. 재개할 때까지 다시 시작하지 않습니다.')
         elif status == 'running' and ident in self.done:
@@ -500,10 +552,19 @@ class ReplayManager:
         else:
             job.update(status='queued', stage='queued', pause_reason=None, paused_at=None, updated_at=now())
             self.held.discard(ident)
+        # 입장이 닫혀 있으면(녹화 중 등) 바로 받지 않는다. 그 이유를 작업 로그와 응답에 남겨 왜 기다리는지 알린다
+        wait = None
+        if job.get('pause_reason') != EXTENSION_OFF:
+            state = self.gate(self.space_need(job, prealloc=self.preallocate()), job.get('policy_target'))
+            if not state['open'] and not state.get('error') and state.get('reason') in RESUME_WAIT:
+                wait = state['reason']
+        job['resume_wait'] = wait
         self._save('job', owner, job)
-        self._log(ident, '재개를 요청했습니다.')
+        self._log(ident, '재개를 요청했습니다.' + (' ' + RESUME_WAIT[wait] if wait else ''))
         self.wake['job'].set()
-        return self.get_job(owner, ident)
+        result = self.get_job(owner, ident)
+        result['notice'] = RESUME_WAIT[wait] if wait else None
+        return result
 
     def _available(self):
         if self.stopping or self.closed:
@@ -600,8 +661,8 @@ class ReplayManager:
     def _queued_fields(self):
         return dict(status='queued', stage='queued', progress=None, speed_bps=0, eta_seconds=None, downloaded_bytes=0,
                     total_bytes=None, updated_at=now(), queued_at=now(), error=None, error_code=None, filename=None,
-                    can_download=False, pause_reason=None, paused_at=None, partial_bytes=None, resume_note=None,
-                    _download_root=str(self.root))
+                    can_download=False, pause_reason=None, paused_at=None, partial_bytes=None, resume_note=None, resume_wait=None,
+                    allocated_bytes=None, prealloc_need=None, _download_root=str(self.root))
 
     def _capacity(self, owner, amount, *, new_records=True):
         if self.db.execute("SELECT count(*) FROM records WHERE kind='job' AND status NOT IN ('completed','failed','cancelled','interrupted')").fetchone()[0] + amount > 100:
@@ -862,8 +923,11 @@ class ReplayManager:
             for count, item in enumerate(entries):
                 if count >= 200 or item.is_symlink():
                     raise ValueError('unsafe_work_contents')
-                if item.is_file(follow_symlinks=False):
-                    amount += item.stat(follow_symlinks=False).st_size
+                try:
+                    if item.is_file(follow_symlinks=False):
+                        amount += item.stat(follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    continue  # 수신 프로세스가 임시 파일을 바꿔 넣는 사이에 사라졌다(resume.json.tmp 등)
         return amount
 
     async def _operation(self, kind, owner, data, work):
@@ -895,6 +959,11 @@ class ReplayManager:
             platform = job_kind.platform
         task.update(self.task_extras(platform))  # 쿠키·API 주소·연결 수. 표준 입력으로만 넘긴다
         task['ffmpeg'] = self.ffmpeg
+        if kind == 'job':
+            try:  # 미리 잡아도 되는 양: 지금 여유 공간에서 최소 여유 공간을 뺀 것
+                task['space_budget'] = max(0, int(self.disk_free(safe_path(self.root))) - self.min_free_bytes)
+            except (OSError, ValueError):
+                pass
         command = self.command + ['--operation', 'analyze' if kind == 'analysis' else 'download', '--work-dir', str(work)]
         if kind == 'job' and self.low_priority():
             command = lowprio.wrap(command)  # 다시보기 수신도 녹화 디스크를 쓰므로 우선순위를 낮춘다(README)
@@ -928,7 +997,11 @@ class ReplayManager:
                 elif name == 'refresh' and kind == 'job':
                     # 주소가 만료됐거나 거부돼 다시 분석해 새 주소로 잇는다
                     self._log(ident, '영상 주소를 다시 받아 이어받습니다.', 'warning')
-                elif name in ('stage', 'progress', 'resume', 'meta', 'space') and kind == 'job':
+                elif name == 'new_host' and kind == 'job':
+                    hosts = [h for h in event.get('hosts') or [] if isinstance(h, str) and re.fullmatch(r'[a-z0-9._:-]{1,253}', h)]
+                    if hosts:
+                        self._log(ident, '처음 보는 호스트에서 영상을 받았습니다: ' + ', '.join(hosts[:5]))
+                elif name in ('stage', 'progress', 'resume', 'meta', 'space', 'prealloc') and kind == 'job':
                     job = self._get('job', owner, ident)
                     if job['status'] == 'cancelling' or self.stopping:
                         continue
@@ -951,6 +1024,19 @@ class ReplayManager:
                     if name == 'space' and event.get('mode') == 'hls' and type(event.get('estimate')) is int and event['estimate'] > 0:
                         reported['estimate'] = event['estimate']  # 추정한 영상 크기
                         job.update(space_mode='hls', size_estimate=event['estimate'])
+                    if name == 'space' and event.get('mode') == 'file' and type(event.get('estimate')) is int and event['estimate'] > 0:
+                        # 미리 잡을 여유 공간이 모자라다. 크기를 적어 두고 공간이 생기면 다시 시작한다
+                        need = event.get('need') if type(event.get('need')) is int and event['need'] >= 0 else event['estimate']
+                        job.update(space_mode='file', size_estimate=event['estimate'], prealloc_need=need)  # 입장은 이 양으로 다시 연다
+                        self._log(ident, f"영상 크기만큼 미리 잡을 여유 공간이 모자랍니다(더 필요한 양 {_size(need)}). 공간이 생기면 다시 받습니다.", 'warning')
+                    if name == 'prealloc':
+                        if event.get('ok') is True and type(event.get('bytes')) is int and type(event.get('total')) is int:
+                            job.update(space_mode='file', size_estimate=event['total'])
+                            self._log(ident, f"저장 공간을 영상 크기만큼 미리 잡았습니다({_size(event['bytes'])}).")
+                        elif event.get('ok') is False:
+                            self._log(ident, {'unsupported': '이 저장소는 공간 미리 잡기를 지원하지 않아 지금처럼 받습니다.',
+                                              'no_space': '저장 공간을 미리 잡지 못해(공간 부족) 지금처럼 받습니다.'}.get(
+                                event.get('reason'), '저장 공간을 미리 잡지 못해 지금처럼 받습니다.'), 'warning')
                     if name == 'resume':
                         self._resume_event(ident, job, event)
                     if name == 'meta' and job.get('quality') is None:
@@ -1163,7 +1249,7 @@ class ReplayManager:
         for row in rows:
             job = json.loads(row['payload'])
             # 크기를 아는 HLS형(이어받을 작업)은 앞으로 쓸 공간까지 있어야 시작한다. 모르면 0이다
-            self.claim_need = self.space_need(job)
+            self.claim_need = self.space_need(job, prealloc=self.preallocate())
             state = self.gate(self.claim_need, job.get('policy_target'))
             if state['open']:
                 self.claim_need = 0
@@ -1202,7 +1288,11 @@ class ReplayManager:
                 data.update(status='running', updated_at=now())
                 if kind == 'job':
                     data['kept_parts'] = None
-                    data.update(stage='analyzing', pause_reason=None, paused_at=None, resume_note=None, speed_bps=0, eta_seconds=None)
+                    wait = data.get('resume_wait')
+                    data.update(stage='analyzing', pause_reason=None, paused_at=None, resume_note=None, resume_wait=None, speed_bps=0, eta_seconds=None,
+                                prealloc_need=None)
+                    if wait in RESUME_START:  # 재개 뒤 입장을 기다리던 작업이 열려서 시작한다
+                        self._log(ident, RESUME_START[wait])
                     self._log(ident, '이어받기를 준비합니다. 전용 작업 프로세스를 시작했습니다.' if resuming else '전용 작업 프로세스를 시작했습니다.')
                 self._save(kind, owner, data)
                 gate = self._analysis_gate(data) if kind == 'analysis' else None
@@ -1246,15 +1336,20 @@ class ReplayManager:
                 reason = self.suspend_requests.pop(ident, None) if kind == 'job' else None
                 if reason is None and isinstance(failure, JobSuspended):
                     reason = failure.reason
+                if reason is None and kind == 'job' and isinstance(failure, ReplayFailure) and failure.code == 'space_wait':
+                    reason = 'space'  # 미리 잡을 공간이 모자라다: 실패가 아니라 기다린다
                 if reason is not None and data['status'] == 'running':
                     # 일시정지: 부분 파일을 남기고 이유를 적는다. 취소가 함께 왔으면 취소가 이긴다
                     keep = True
                     partial = await asyncio.to_thread(self._partial_size, work)
+                    allocated = await asyncio.to_thread(self._partial_size, work, True)
                     data.update(status='paused', stage='paused', pause_reason=reason, paused_at=now(), updated_at=now(),
-                                speed_bps=0, eta_seconds=None, partial_bytes=partial, error=None, error_code=None)
+                                speed_bps=0, eta_seconds=None, partial_bytes=partial, allocated_bytes=allocated,
+                                error=None, error_code=None)
                     self.held.add(ident)
                     self._save(kind, owner, data)
-                    self._log(ident, f"일시정지했습니다({adm.REASON_LABELS.get(reason, reason)}). 받은 부분({_size(partial)})을 남겼습니다.")
+                    kept = f"받은 부분({_size(partial)})을 남겼습니다." if partial else "아직 받은 부분이 없습니다."  # 공간 부족 대기는 받기 전에 멈춘다
+                    self._log(ident, f"일시정지했습니다({adm.REASON_LABELS.get(reason, reason)}). {kept}")
                 else:
                     status = 'interrupted' if self.stopping else 'cancelled' if data['status'] == 'cancelling' else 'failed'
                     code = safe_code(classify_exception(failure))

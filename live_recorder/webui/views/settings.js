@@ -673,11 +673,22 @@ async function loadApiKeys() {
   const when = (v) => (v ? formatWhen(v) : "");
   $("apikeys-table").tBodies[0].replaceChildren(...info.keys.map((k) => {
     const tr = el("tr", {},
-      el("td", { text: k.name }), el("td", { text: k.scope_label }), el("td", {}, el("code", { text: k.prefix })),
+      el("td", { text: k.name }), el("td", { text: k.scope_label + (k.chat_read ? " · 채팅 읽기" : "") }), el("td", {}, el("code", { text: k.prefix })),
       el("td", { text: when(k.created_at) }), el("td", { text: k.expires_at ? when(k.expires_at) + (k.expired ? " (만료됨)" : "") : "없음" }),
       el("td", { text: k.last_used_at ? `${when(k.last_used_at)} (${k.uses}번)` : "쓴 적 없음" }));
     const revBtn = el("button", { class: "btn danger", type: "button", text: "폐기", onclick: () => revokeApiKey(k, revBtn, tr) });
-    tr.append(el("td", {}, revBtn));
+    const actions = el("td", {}, revBtn);
+    // 채팅 확장이 켜져 있으면 확장이 발급 폼 안에 #chat-key를 끼워 넣는다(기본 화면에는 없다)
+    if (!k.expired && ($("apikeys-form").querySelector("#chat-key") || k.chat_read)) {
+      const label = k.chat_read ? "채팅 읽기 회수" : "채팅 읽기 허용";
+      const toggle = el("button", { class: "btn", type: "button", text: label, onclick: async () => {
+        const note = k.chat_read ? "이 키의 채팅 조회가 즉시 차단됩니다." : "이 키를 가진 프로그램이 채팅 본문과 닉네임을 읽고 사용자 식별값과 후원 정보가 포함된 보관용 사본을 받을 수 있습니다.";
+        if (!(await inlineConfirm(tr, `접근 키 "${k.name}"의 권한을 바꿀까요? ${note}`, label, { trigger: toggle }))) return;
+        if (await act(() => api("PUT", `/api/keys/${encodeURIComponent(k.id)}`, { chat_read: !k.chat_read }), label)) loadApiKeys();
+      } });
+      actions.prepend(toggle);
+    }
+    tr.append(actions);
     return tr;
   }));
   $("apikeys-form").querySelector("button[type=submit]").disabled = info.keys.length >= info.max;
@@ -687,9 +698,9 @@ async function loadApiKeys() {
 async function issueApiKey(event) {
   event.preventDefault();
   const form = event.target;
-  const body = { name: form.name.value.trim(), scope: form.scope.value, expiry: form.expiry.value };
+  const body = { name: form.name.value.trim(), scope: form.scope.value, expiry: form.expiry.value, chat_read: Boolean(form.querySelector("#chat-key")?.checked) };
   const btn = form.querySelector("button[type=submit]");
-  if (!(await inlineConfirm(form.querySelector(".form-actions") || form, APIKEY_CONFIRM[body.scope], "발급", { trigger: btn }))) return;
+  if (!(await inlineConfirm(form.querySelector(".form-actions") || form, APIKEY_CONFIRM[body.scope] + (body.chat_read ? " 채팅 기록과 닉네임을 조회하고 사용자 식별값과 후원 정보가 포함된 보관용 사본을 받을 수 있습니다." : ""), "발급", { trigger: btn }))) return;
   const res = await act(() => api("POST", "/api/keys", body), "접근 키를 발급했습니다");
   if (!res) return;
   form.reset();
@@ -785,7 +796,7 @@ async function exportLogs(event) {
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
       body: JSON.stringify({ range: $("export-range").value, strict: $("export-strict").checked }),
     });
-    if (resp.status === 401) { leavingPage(); location.replace("/login"); return; }
+    if (resp.status === 401) { goLogin(); return; }
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
       throw new Error(data.error || data.detail || `요청 실패 (${resp.status})`);
@@ -1240,10 +1251,13 @@ function bindSettings() {
     event.preventDefault();
     const form = event.target;
     if (form.new.value !== form.confirm.value) { toast("새 비밀번호가 서로 다릅니다", true); return; }
+    holdLogin(); // 바꾸는 순간 세션이 끊긴다. 안내를 보여 줄 때까지 다른 조회의 401로 넘어가지 않는다
     const res = await act(() => api("POST", "/api/account/password", { current: form.current.value, new: form.new.value,
-      revoke_keys: !!(form.revoke_keys && form.revoke_keys.checked) }));
+      revoke_keys: !!(form.revoke_keys && form.revoke_keys.checked) }, { own401: true }));
     form.reset();
+    if (!res) releaseLogin(false); // 바꾸지 못했다. 그 사이 세션이 끊겼으면 여기서 넘어간다
     if (res) {
+      stopRefresh(); // 끊긴 세션으로 더 조회하지 않는다
       const submitBtn = form.querySelector("button[type=submit]");
       if (submitBtn) submitBtn.disabled = true;
       const pwRes = $("password-result");
@@ -1251,7 +1265,7 @@ function bindSettings() {
         pwRes.setAttribute("role", "alert");
         pwRes.textContent = "비밀번호를 바꿨습니다. 다시 로그인하십시오.";
       }
-      setTimeout(() => { leavingPage(); location.replace("/login"); }, 800);
+      setTimeout(() => releaseLogin(true), 800);
     }
   });
   $("apikeys-form").addEventListener("submit", issueApiKey);

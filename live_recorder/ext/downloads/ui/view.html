@@ -1,32 +1,38 @@
   <section id="view-replay" class="view" data-boot-hide hidden>
     <div class="section-head"><h1 id="replay-title">다시보기·클립</h1><span id="replay-state" class="muted"></span>
-      <button class="btn small" id="replay-pause-all" type="button" aria-pressed="false">전체 일시정지</button></div>
+      <button class="btn small btn-icon" id="replay-pause-all" type="button" aria-pressed="false"><svg class="dl-icon i-pause" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="3.5" height="14" rx="1" fill="currentColor"/></svg><svg class="dl-icon i-resume" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3.5a8.5 8.5 0 1 1-7.36 4.25" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M12 8v7.6M8.7 12.4 12 15.7l3.3-3.3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span id="replay-pause-all-label">전체 일시정지</span></button></div>
     <p id="replay-admission" class="banner inline" role="status" hidden></p>
+    <!-- 받는 방식(채널 목록·주소로 받기)과 작업을 안쪽 서브탭으로 나눈다. 채널 목록 탭은 공급자를 내는 확장이 넣는다 -->
+    <div id="replay-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="다운로드 화면 분류">
+      <!-- lr-slot:downloads-list-tab -->
+      <button class="subtab" id="replay-mode-url" type="button" role="tab" data-rpane="url" aria-controls="replay-url-pane" aria-selected="false" tabindex="-1">주소로 받기</button>
+      <button class="subtab" id="replay-mode-jobs" type="button" role="tab" data-rpane="jobs" aria-controls="replay-jobs-pane" aria-selected="false" tabindex="-1">작업<span id="replay-jobs-count" class="tab-badge" hidden></span></button>
+    </div>
     <!-- lr-slot:downloads-modes -->
-    <div id="replay-url-pane" hidden>
+    <div id="replay-url-pane" class="replay-pane" role="tabpanel" aria-labelledby="replay-mode-url" hidden>
     <form id="analyze-form" class="panel" autocomplete="off">
       <label><span id="analyze-label">주소(한 줄에 하나, 10개까지)</span>
         <textarea name="urls" rows="3" spellcheck="false" placeholder=""></textarea></label>
       <div class="row form-actions"><button class="btn primary" type="submit">분석</button><span id="analyze-result" class="muted"></span></div>
     </form>
     <div id="analysis" class="cards"></div>
-    <div class="row end" id="enqueue-row" hidden><button class="btn primary" id="enqueue">선택한 영상 받기</button></div>
+    <div class="row end" id="enqueue-row" hidden><button class="btn primary btn-icon" id="enqueue"><svg class="dl-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>선택한 영상 받기</button></div>
     </div>
-    <div class="section-head"><h2>작업</h2>
-      <div class="row">
-        <div class="seg" id="job-filters" role="tablist" aria-label="작업 상태">
-          <button class="seg-btn" type="button" data-filter="attention" aria-selected="true">확인 필요 <span data-count="attention"></span></button>
-          <button class="seg-btn" type="button" data-filter="active" aria-selected="false">진행 <span data-count="active"></span></button>
-          <button class="seg-btn" type="button" data-filter="failed" aria-selected="false">실패 <span data-count="failed"></span></button>
-          <button class="seg-btn" type="button" data-filter="completed" aria-selected="false">완료 <span data-count="completed"></span></button>
-        </div>
-        <button class="btn small danger" id="jobs-cancel-all" type="button">대기·진행 전체 취소</button>
-        <button class="btn small" id="jobs-remove-unfinished" type="button" title="실패·취소·중단한 작업의 내역을 지웁니다. 7일이 지나면 스스로 정리됩니다">실패·취소 내역 지우기</button>
+    <div id="replay-jobs-pane" class="replay-pane" role="tabpanel" aria-labelledby="replay-mode-jobs" hidden>
+    <div class="row jobs-bar">
+      <div class="seg" id="job-filters" role="tablist" aria-label="작업 상태">
+        <button class="seg-btn" type="button" data-filter="attention" aria-selected="true">확인 필요 <span data-count="attention"></span></button>
+        <button class="seg-btn" type="button" data-filter="active" aria-selected="false">진행 <span data-count="active"></span></button>
+        <button class="seg-btn" type="button" data-filter="failed" aria-selected="false">실패 <span data-count="failed"></span></button>
+        <button class="seg-btn" type="button" data-filter="completed" aria-selected="false">완료 <span data-count="completed"></span></button>
       </div>
+      <span class="grow"></span>
+      <button class="btn small danger" id="jobs-cancel-all" type="button">대기·진행 전체 취소</button>
+      <button class="btn small" id="jobs-remove-unfinished" type="button" title="실패·취소·중단한 작업의 내역을 지웁니다. 7일이 지나면 스스로 정리됩니다">실패·취소 내역 지우기</button>
     </div>
-    <div class="table-wrap"><table class="table">
-      <thead><tr><th>영상</th><th>화질·구간</th><th>상태</th><th>진행</th><th></th></tr></thead>
+    <div class="table-wrap jobs-wrap"><table class="table jobs-table">
+      <thead><tr><th title="줄을 누르면 상세와 로그가 펼쳐집니다">영상</th><th class="jq-col">화질·구간</th><th class="js-col">상태</th><th class="jp-col">진행</th><th class="ja-col"></th></tr></thead>
       <tbody id="jobs-body"></tbody>
     </table></div>
-    <div id="job-log" class="panel log" hidden></div>
+    </div>
   </section>

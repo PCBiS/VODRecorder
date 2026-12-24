@@ -133,8 +133,8 @@ class UrlTests(unittest.TestCase):
     def test_reject_unsafe_urls(self):
         for url in [None, "", "http://g.pstatic.net/a.mp4", "https://g.pstatic.net:443/a.mp4",
                     "https://user@g.pstatic.net/a.mp4", "https://user:pass@g.pstatic.net/a.mp4",
-                    "https://127.0.0.1/a.mp4", "https://[::1]/a.mp4", "https://pstatic.net.evil.com/a.mp4",
-                    "https://evilpstatic.net/a.mp4", "https://g.pstatic.net./a.mp4", "https://g.pstatic.net/a.m3u8",
+                    "https://127.0.0.1/a.mp4", "https://[::1]/a.mp4", "https://10.0.0.1/a.mp4",
+                    "https://g.pstatic.net./a.mp4", "https://g.pstatic.net/a.m3u8",
                     "https://g.pstatic.net/a.mp4#fragment", "https://g.pstatic.net/a.mp4\n",
                     "https://g.pstatic.net\\@evil.com/a.mp4", "https://g.pstatic.net:/a.mp4",
                     "//g.pstatic.net/a.mp4", "https://g.pstatic.net/a.mp4?x=\x00"]:

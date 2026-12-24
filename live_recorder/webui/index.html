@@ -14,15 +14,20 @@
 <body>
 <header class="topbar">
   <div class="brand"><span class="brand-dot"></span><span class="brand-name">{{PROGRAM_NAME}}</span></div>
-  <nav class="tabs" role="tablist">
-    <button class="tab" data-view="channels" role="tab">채널</button>
-    <button class="tab" data-view="history" role="tab">기록</button>
-    <!-- lr-slot:nav -->
-    <button class="tab" data-view="files" role="tab">파일</button>
-    <button class="tab" data-view="cookies" role="tab">쿠키</button>
-    <button class="tab" data-view="logs" role="tab">로그</button>
-    <button class="tab" data-view="settings" role="tab">설정</button>
-  </nav>
+  <div class="tabs-wrap">
+    <button class="tabs-scroll prev" type="button" aria-label="이전 탭 보기" hidden>‹</button>
+    <nav class="tabs" role="tablist">
+      <button class="tab" data-view="channels" role="tab">채널</button>
+      <button class="tab" data-view="history" role="tab">기록</button>
+      <!-- lr-slot:nav -->
+      <button class="tab" data-view="files" role="tab">파일</button>
+      <button class="tab" data-view="cookies" role="tab">쿠키</button>
+      <button class="tab" data-view="logs" role="tab">로그</button>
+      <button class="tab" data-view="settings" role="tab">설정</button>
+      <!-- lr-slot:nav-end -->
+    </nav>
+    <button class="tabs-scroll next" type="button" aria-label="다음 탭 보기" hidden>›</button>
+  </div>
   <div class="who">
     <span id="app-version" class="app-version" title="프로그램 버전" hidden></span>
     <span id="disk" class="disk" title="녹화 디스크의 여유 공간"></span>

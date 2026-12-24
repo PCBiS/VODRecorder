@@ -151,12 +151,36 @@ def test_live_detail_fields():
 
 
 def test_time_machine_parse():
-    pb = {"media": [{"mediaId": "LLHLS", "protocol": "HLS", "path": "ll"}, {"mediaId": "HLS", "protocol": "HLS", "path": "hls"}]}
-    assert chzzk.parse_time_machine(200, {"content": {"playback": pb}}) == "hls"
-    assert chzzk.parse_time_machine(200, {"content": {"playback": json.dumps({"media": pb["media"][:1]})}}) == "ll"
-    for status, body in [(500, None), (200, {"content": None}), (200, {"content": {"playback": {"media": []}}}), (404, {})]:
+    pb = {
+        "meta": {"liveId": "22907489"},
+        "live": {"status": "STARTED", "timeMachine": True},
+        "media": [{"mediaId": "LLHLS", "protocol": "HLS", "path": "ll"}, {"mediaId": "HLS", "protocol": "HLS", "path": "hls"}],
+    }
+    assert chzzk.parse_time_machine(200, {"content": {"tmp": True, "playbackJson": pb}}, expected_live_id="22907489") == "hls"
+    pb_ll = dict(pb, media=pb["media"][:1])
+    assert chzzk.parse_time_machine(200, {"content": {"tmp": True, "playbackJson": json.dumps(pb_ll)}}) == "ll"
+    with pytest.raises(chzzk.BroadcastChanged):
+        chzzk.parse_time_machine(200, {"content": {"tmp": True, "playbackJson": json.dumps(pb)}}, expected_live_id="99999999")
+    for status, body in [
+        (500, None),
+        (404, {}),
+        (200, {"content": None}),
+        (200, {"content": {"tmp": False, "playbackJson": json.dumps(pb)}}),
+        (200, {"content": {"tmp": True, "playbackJson": json.dumps(dict(pb, live={"status": "ENDED", "timeMachine": True}))}}),
+        (200, {"content": {"tmp": True, "playbackJson": json.dumps(dict(pb, live={"status": "STARTED", "timeMachine": False}))}}),
+        (200, {"content": {"tmp": True, "playbackJson": json.dumps(dict(pb, media=[]))}}),
+    ]:
         with pytest.raises(chzzk.ApiError):
             chzzk.parse_time_machine(status, body)
+
+
+def test_default_hosts_cover_live_cdns():
+    """치지직이 내려주는 라이브 CDN은 기본값으로 받는다. 비슷한 이름은 받지 않는다."""
+    allowed = chzzk.DEFAULT_ALLOWED_HOSTS
+    for host in ("nvelop-livecloud.pstatic.net", "ex-nlive-streaming.navercdn.com"):
+        assert chzzk.host_allowed(f"https://{host}/a/master.m3u8", allowed)
+    for bad in ("https://evilnavercdn.com/a", "https://navercdn.com.evil.example/a", "http://x.navercdn.com/a"):
+        assert not chzzk.host_allowed(bad, allowed)
 
 
 def test_host_allow_list_and_redaction():
@@ -171,8 +195,8 @@ def test_host_allow_list_and_redaction():
     # 쓰이지 않던 chzzk.redact_url은 지웠다. 로그에서는 공통 가리기가 같은 값을 가린다
     from live_recorder import logmask
 
-    red = logmask.Masker(False).text("https://h/a/hdntl=exp=1~hmac=SECRET/1080p/x.m3u8?hdnts=SECRET2")
-    assert "SECRET" not in red
+    red = logmask.Masker(False).text("https://h/a/hdntl=exp=1~hmac=SECRET/1080p/x.m3u8?hdnts=SECRET2&__bgda__=SECRET3")
+    assert "SECRET" not in red and "SECRET2" not in red and "SECRET3" not in red
 
 
 def test_jitter_is_fixed_and_bounded():

@@ -17,11 +17,12 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from ...core import streamhost
 from ...core.quality import Track
 from .. import cookiefile
 from . import vendor
 from ..base import (ApiError, BroadcastChanged, ChannelLookupNeeded, ChannelParseError, CheckResult, CredentialSpec,
-                    Features, LiveInfo, Playback, Verdict, host_allowed)
+                    Features, LiveInfo, Playback, Verdict)
 
 # 이 환경변수가 off(또는 0·false·no)면 유튜브를 켤 수 없다(켠 기록이 있어도 꺼진 것으로 본다)
 ENV_FORBID = "LIVE_RECORDER_YOUTUBE"
@@ -41,7 +42,6 @@ CHANNEL_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com")
 LIVE_URL = "https://www.youtube.com/channel/{}/live"
 HANDLE_URL = "https://www.youtube.com/{}"
 STREAM_HOSTS = ("googlevideo.com",)  # 수신기가 직접 요청하는 호스트
-THUMB_HOSTS = ("ytimg.com",)
 STREAM_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36"
 
 # 쿠키 파일
@@ -232,7 +232,6 @@ class YouTubePlatform:
     features = Features(timemachine=False, rewind=True, live_rewind=True)
     credential_spec = CredentialSpec(names=(COOKIE_KEY,), title="유튜브 쿠키", help=COOKIE_HELP, checkable=False,
                                      kind="file", max_bytes=MAX_COOKIE_BYTES)
-    thumbnail_hosts = THUMB_HOSTS
     channel_hint = "https://www.youtube.com/@… · /channel/UC… 또는 @이름"
     channel_id_error = "채널 ID는 UC로 시작하는 24자입니다"
     channel_rule = {"id_pattern": "^UC[0-9A-Za-z_-]{22}$", "hosts": list(CHANNEL_HOSTS), "path_prefix": "channel",
@@ -274,7 +273,7 @@ class YouTubePlatform:
         return {"User-Agent": STREAM_UA} if kind == "stream" else {}
 
     def thumbnail_url(self, raw: str | None) -> str | None:
-        return raw if raw and host_allowed(raw, THUMB_HOSTS) else None
+        return raw if streamhost.image_ok(raw) else None
 
     def client(self, cfg: Any) -> YouTubeClient:
         return YouTubeClient()

@@ -84,7 +84,7 @@ def _size(f: dict[str, Any]) -> int | None:
 
 
 def _file_formats(info: dict[str, Any]) -> tuple[list[dict], list[dict]]:
-    """영상만 든 파일과 음성만 든 파일(https, googlevideo). 재생목록형(HLS)과 합쳐진 형식은 쓰지 않는다."""
+    """영상만 든 파일과 음성만 든 파일(https). 재생목록형(HLS)과 합쳐진 형식은 쓰지 않는다."""
     videos, audios = [], []
     for f in info.get("formats") or []:
         if not isinstance(f, dict) or f.get("protocol") != "https" or not f.get("url"):
@@ -140,8 +140,8 @@ def _mb(n: int | None) -> str:
 
 
 def setup(headers: dict[str, str] | None = None) -> None:
-    """이 프로세스의 요청 규칙: googlevideo.com 아래만, 머리글은 yt-dlp가 알려 준 것(쿠키는 싣지 않는다)."""
-    clean = {k: v for k, v in (headers or {}).items() if isinstance(k, str) and isinstance(v, str) and k.lower() != "cookie"}
+    """이 프로세스의 요청 규칙: 머리글은 yt-dlp가 알려 준 것(쿠키·인증 머리글은 싣지 않는다)."""
+    clean = {k: v for k, v in (headers or {}).items() if isinstance(k, str) and isinstance(v, str) and k.lower() not in ("cookie", "authorization")}
     media.configure(STREAM_HOSTS + tuple(ytp.backend().extra_hosts()), clean)
 
 

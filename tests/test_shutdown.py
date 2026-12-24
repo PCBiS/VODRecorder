@@ -162,6 +162,27 @@ def test_second_instance_is_refused(tmp_path, server, tools):
         assert first.wait(timeout=20) == 0
 
 
+def test_sigterm_during_startup_stops_cleanly(tmp_path, server, tools):
+    """기동하는 중(잠금을 잡은 직후)에 받은 종료 신호도 정리하고 0으로 끝난다. 그 뒤 다시 뜬다."""
+    h = Harness(tmp_path, server, tools)
+    h.store.close()
+    env = dict(os.environ, LIVE_RECORDER_DATA_DIR=str(h.data), LIVE_RECORDER_RECORD_ROOT=str(h.root),
+               LIVE_RECORDER_FFMPEG=tools[0], LIVE_RECORDER_FFPROBE=tools[1], PYTHONPATH=str(ROOT))
+    for _ in range(3):
+        proc = _serve(env)
+        try:
+            deadline = time.monotonic() + 30
+            while not InstanceLock.held(h.cfg.lock_path):  # 잠금이 잡히자마자 보낸다(촘촘히 본다)
+                assert proc.poll() is None and time.monotonic() < deadline, "기동하지 못했다"
+                time.sleep(0.001)
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=30) == 0, proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert InstanceLock.held(h.cfg.lock_path) is False
+
+
 def test_missing_tools_stop_startup(tmp_path, server, tools):
     """ffmpeg, ffprobe, 수신 도구가 없으면 기동을 멈춘다."""
     for kwargs in ({"ffmpeg": str(tmp_path / "no-ffmpeg")}, {"receiver_cmd": (str(tmp_path / "no-receiver"),)}):

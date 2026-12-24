@@ -1,0 +1,35 @@
+<section id="view-chat" class="view" data-boot-hide hidden>
+  <div class="section-head"><h1>채팅 기록</h1><span id="chat-health" class="muted" role="status"></span></div>
+  <!-- 하위 탭: 다른 확장이 chat-tabs·chat-panes 자리에 탭과 화면을 더한다. 탭이 하나뿐이면 줄을 숨긴다 -->
+  <div id="chat-tabs" class="subtabs" role="tablist" aria-label="채팅 화면" hidden>
+    <button class="subtab" type="button" role="tab" data-chat-pane="main" aria-selected="true">채팅 기록</button>
+    <!-- lr-slot:chat-tabs -->
+  </div>
+  <div data-chat-pane-id="main">
+  <div class="chat-grid">
+    <aside class="panel">
+      <label>방송 시작일 · 한국 시간<input type="date" id="chat-day"></label>
+      <div class="row"><button class="btn" id="chat-recent">최근 3일</button><button class="btn" id="chat-refresh">새로고침</button></div>
+      <div id="chat-list" aria-label="방송 목록"></div>
+    </aside>
+    <section class="panel chat-reader">
+      <div class="row"><h2 id="chat-title">방송을 선택하세요</h2><span class="muted" id="chat-count" role="status"></span></div>
+      <form id="chat-search" class="row">
+        <select aria-label="검색 기준" id="chat-field"><option value="message">내용</option><option value="nickname">닉네임</option><option value="uid">사용자 ID</option></select>
+        <input id="chat-query" type="search" placeholder="이 기록에서 검색" aria-label="채팅 검색" maxlength="200">
+        <button class="btn primary" type="submit">검색</button>
+      </form>
+      <div id="chat-lines" tabindex="0" aria-label="채팅 내용"></div>
+      <div id="chat-actions" class="row" hidden>
+        <button class="btn" id="chat-more">다음 150건</button>
+        <button class="btn" id="chat-people">참여자</button>
+        <a class="btn" id="chat-download" download>원본 받기</a>
+        <button class="btn danger" id="chat-delete" hidden>기록 삭제</button>
+      </div>
+      <ol id="chat-ranking" hidden></ol>
+    </section>
+  </div>
+  <details class="panel"><summary>수집기 운영 기록</summary><ol id="chat-events"></ol></details>
+  </div>
+  <!-- lr-slot:chat-panes -->
+</section>

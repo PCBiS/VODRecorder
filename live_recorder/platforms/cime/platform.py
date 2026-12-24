@@ -20,11 +20,11 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
-from ...core import httpread
+from ...core import httpread, streamhost
 
 from ...core.quality import Track
 from ..base import (ApiError, BroadcastChanged, ChannelLookupNeeded, ChannelParseError, CheckResult, CredentialSpec,
-                    Features, LiveInfo, Playback, Verdict, host_allowed)
+                    Features, LiveInfo, Playback, Verdict, host_allowed, stream_allowed)
 from .. import cookiefile
 from . import page
 
@@ -37,7 +37,6 @@ STATUS_PATH = "/api/openapi/v1/{}/live-status"
 PAGE_PATH = "/@{}/live"
 SITE_HOSTS = ("ci.me", "www.ci.me")
 STREAM_HOSTS = ("live-video.net",)  # 마스터 `*.playback.live-video.net`, 조각 `*.hls.live-video.net`
-THUMB_HOSTS = ("cf.ci.me",)  # 썸네일 streaming.cf.ci.me(CSP의 *.cf.ci.me가 그 호스트를 덮는다)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36"
 CHANNEL_ID_RE = re.compile(r"^[0-9]{1,20}$")
 HANDLE_RE = re.compile(r"^@[A-Za-z0-9_.-]{1,64}$")
@@ -192,8 +191,10 @@ class CimeClient:
         self.hosts = PLATFORM.allowed_hosts(cfg)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False)
 
-    async def _get(self, url: str, headers: dict[str, str], limit: int) -> tuple[int, bytes]:
-        if not host_allowed(url, self.hosts, self.allow_http):
+    async def _get(self, url: str, headers: dict[str, str], limit: int, *, stream: bool = False) -> tuple[int, bytes]:
+        ok = (await asyncio.to_thread(stream_allowed, url, self.hosts, self.allow_http) if stream  # 쿠키 없는 재생목록
+              else host_allowed(url, self.hosts, self.allow_http))
+        if not ok:
             raise ApiError("허용하지 않는 호스트")
         try:
             resp = await httpread.aget(self._client, url, limit, headers=headers)  # 풀어 가며 센다
@@ -248,7 +249,7 @@ class CimeClient:
         url = obj["playback"]["url"]
         tracks: list[Track] = []
         try:
-            status, master = await self._get(url, PLATFORM.request_headers("stream", None), MAX_MASTER)
+            status, master = await self._get(url, PLATFORM.request_headers("stream", None), MAX_MASTER, stream=True)
             if status == 200:
                 tracks = parse_master(master.decode("utf-8", "replace"))
         except (httpx.HTTPError, ApiError):
@@ -306,7 +307,6 @@ class CimePlatform:
         help=("연령 제한 방송처럼 로그인이 필요한 방송에만 씁니다. 씨미에 로그인한 브라우저의 개발자 도구에서 ci.me의 "
               "mauth-authorization-code 쿠키 값을 복사해 넣으십시오. 로그인 쿠키를 쓰면 그 계정이 제재될 수 있습니다. "
               "저장한 값은 화면에 다시 나오지 않고 저장 시각과 만료 예상일만 보입니다."))
-    thumbnail_hosts = THUMB_HOSTS
     channel_hint = "https://ci.me/@핸들 또는 @핸들"
     channel_id_error = "씨미 채널 ID는 숫자입니다"
     channel_rule = {"id_pattern": "^(?!)$", "hosts": list(SITE_HOSTS), "path_prefix": "", "case_sensitive": True,
@@ -339,7 +339,7 @@ class CimePlatform:
         return {"User-Agent": UA}
 
     def thumbnail_url(self, raw: str | None) -> str | None:
-        return raw if raw and host_allowed(raw, THUMB_HOSTS) else None
+        return raw if streamhost.image_ok(raw) else None
 
     def client(self, cfg: Any) -> CimeClient:
         return CimeClient(cfg)

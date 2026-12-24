@@ -31,7 +31,7 @@ FIELDS = {
     # 전역 확인 주기 칸(check_interval)은 플랫폼별 스캔 주기·채널 사이 간격으로 바뀌었다(플랫폼 줄은 따로 저장)
     "record": ["min_free_gib", "timemachine_enabled", "rewind_seconds", "remux_enabled", "delete_original",
                "merge_pause_mode", "filename_pattern"],
-    "replay": ["replay_dir", "replay_min_free_gib", "replay_connections", "replay_segment_connections", "replay_pause_while_recording",
+    "replay": ["replay_dir", "replay_min_free_gib", "replay_connections", "replay_segment_connections", "replay_pause_while_recording", "replay_preallocate",
                "replay_window_enabled", "replay_window_end_action"],
     "notify": ["notify_enabled", "notify_dedupe_seconds"],
     "account": ["session_minutes", "login_limit_enabled", "trusted_proxies"],
@@ -59,6 +59,7 @@ def test_markup_groups_and_roles():
     # 후처리 확장의 하위 탭(작업기 설정이 있을 때만 켜진다)은 다시보기 다음 자리에 들어간다. 칸 검사는 중심부 탭만 한다
     expected = list(zip(PARTS, LABELS)) + [("about", "정보")]
     expected.insert(PARTS.index("replay") + 1, ("postprocess", "후처리"))
+    expected.insert(PARTS.index("replay") + 1, ("chat", "채팅"))
     assert tabs == expected
     for part in PARTS:
         body = panel(html, part)
@@ -118,9 +119,9 @@ def browser_site(tmp_path, server, tools, monkeypatch, request):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
-    s.close()
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
-    t = threading.Thread(target=srv.run, daemon=True)
+    # 잡은 소켓을 닫지 않고 넘긴다. 닫은 뒤 같은 포트로 다시 bind하면 그사이 병렬 시험이 가져갈 수 있다(vodrecorder#15)
+    t = threading.Thread(target=srv.run, kwargs={"sockets": [s]}, daemon=True)
     t.start()
     deadline = time.monotonic() + 30  # 서버가 뜨지 못하면(시작 실패) 끝없이 기다리지 않는다
     while not srv.started:
@@ -154,7 +155,10 @@ def open_page(site, width=1280, hash_=""):
 
     def on_dialog(d):
         page.dialogs.append(d.message)
-        d.accept() if page.answer else d.dismiss()
+        try:
+            d.accept() if page.answer else d.dismiss()
+        except Exception:  # noqa: BLE001  화면이 넘어가는 중이면 답할 대화상자가 이미 없다. 기록은 남았다
+            pass
 
     page.on("dialog", on_dialog)
     page.goto(site["url"] + "/login")

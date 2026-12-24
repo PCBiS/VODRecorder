@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ...core import httpread
+from ...core import httpread, streamhost
 
 from ...platforms import credentials
 from ...platforms.base import ApiError, ChannelLookupNeeded, ChannelParseError
@@ -26,7 +26,6 @@ from . import common, vod
 
 LIST_PATH = "/api/app/channels/{}/videos"
 PAGE_SIZE = 30  # 실측: limit=30을 그대로 받는다(주지 않으면 10)
-THUMB_RE = re.compile(r"https://([a-z0-9-]+\.)*cf\.ci\.me/[^\s\"<>]{1,500}")
 MISSING_HANDLE = "씨미 채널의 핸들을 몰라 목록을 받을 수 없습니다. 채널을 지우고 주소나 @핸들로 다시 추가하십시오"
 
 
@@ -51,7 +50,7 @@ def summary(item: dict) -> dict | None:
         "month": when[:7] if when else None,
         "duration": int(duration // 1000) if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0 else None,
         "adult": adult,
-        "thumbnail": thumb if (not adult and isinstance(thumb, str) and THUMB_RE.fullmatch(thumb)) else None,
+        "thumbnail": thumb if not adult and streamhost.image_ok(thumb) else None,
     }
 
 

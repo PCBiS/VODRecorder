@@ -24,6 +24,11 @@ docker logs vodrecorder   # 첫 설정 코드가 찍힙니다
 
 이미지 안의 위치는 자료 `/data`, 로그 `/logs`, 녹화 `/recordings`입니다(이미지가 환경변수로 정합니다). 저장소의 `compose.docker.yaml`, `compose.podman.yaml`도 예시로 쓸 수 있습니다.
 
+### 치지직 채팅 작업기
+
+채팅을 함께 수집하려면 [채팅 설치 안내](../chat_worker/README.md)에 따라 별도 공유 폴더와
+작업기를 준비하세요. 녹화기는 작업기가 없어도 실행됩니다. 채팅을 쓰지 않으면 기본 구성만 사용합니다.
+
 ### ARM(arm64)으로 빌드하기
 
 Dockerfile은 아키텍처를 가리지 않습니다. 기반 이미지는 여러 아키텍처를 담은 것이고, FFmpeg는 소스에서 빌드하며, deno는 x86_64와 aarch64 두 해시를 모두 고정해 둡니다.

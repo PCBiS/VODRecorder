@@ -120,7 +120,7 @@ def test_fake_platform_through_web_api(tmp_path, server, tools, fake):
         assert info["default"] == "chzzk" and [p["id"] for p in info["platforms"]] == ["chzzk", "youtube", "cime", "fakeplat"]
         fp = info["platforms"][3]
         assert fp["features"] == {"timemachine": False, "rewind": False} and fp["credentials"]["names"] == ["FP_TOKEN"]
-        assert "https://*.fake-thumbs.example" in site.client.get("/").headers["content-security-policy"]
+        assert "img-src 'self' data: https:;" in site.client.get("/").headers["content-security-policy"]
         # 채널 추가: 플랫폼의 채널 ID 꼴로 검사한다
         assert site.call("POST", "/api/channels", json={"channel_id": CHANNEL, "name": "x", "output_dir": "a",
                                                        "platform": "fakeplat"}).status_code == 400
@@ -215,7 +215,7 @@ def test_core_does_not_import_the_chzzk_module():
 CHZZK_STRINGS = (
     "chzzk.naver.com", "naver.com", "pstatic.net", "akamaized.net", "NID_AUT", "NID_SES",
     "livePlaybackJson", "liveId", "liveTitle", "liveCategoryValue", "liveImageUrl", "openDate", "timeMachineActive",
-    "encodingTrack", "videoHeight", "loggedIn", "userIdHash", "hdnts", "__bgda__", "live-detail", "time-machine", "user-status",
+    "encodingTrack", "videoHeight", "loggedIn", "userIdHash", "hdnts", "__bgda__", "live-detail", "live-playback-json-meta", "user-status",
 )
 
 

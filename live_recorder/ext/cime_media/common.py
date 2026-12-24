@@ -24,7 +24,7 @@ from ...platforms.cime import platform as cmp
 from ..downloads import media
 from ..downloads.media import Failure
 
-FILE_HOSTS = ("streaming.cf.ci.me",)
+FILE_HOSTS = ("ci.me",)  # 서명 쿠키를 보내도 되는 호스트. 실제 파일은 streaming.cf.ci.me에 있다
 INFO_PATH = {"vod": "/api/app/videos/{}", "clip": "/api/app/clips/{}"}
 SIGN_PATH = "/api/app/streams/sign-cookie"
 SIGN_TYPE = {"vod": ("VIDEO", "videoId"), "clip": ("CLIP", "clipId")}
@@ -62,7 +62,7 @@ def site_headers(cookies: dict[str, str] | None, referer: str) -> dict[str, str]
 
 def _api_url(path: str) -> str:
     url = cmp.base() + path
-    if not media.host_ok(url) and not _site_ok(url):
+    if not media.known_host(url) and not _site_ok(url):
         raise Failure("protocol_denied")
     return url
 
@@ -72,7 +72,7 @@ def _site_ok(url: str) -> bool:
 
 
 def setup() -> None:
-    """이 프로세스의 요청 규칙: 파일 호스트(streaming.cf.ci.me)와 머리글(서명 쿠키는 따로 더한다)."""
+    """이 프로세스의 요청 규칙: 파일 호스트(ci.me 아래)와 머리글(서명 쿠키는 따로 더한다)."""
     extra = tuple(h for h in cmp.site_hosts() if h not in cmp.SITE_HOSTS)  # 시험의 가짜 서버
     media.configure(FILE_HOSTS + extra, {"User-Agent": cmp.UA, "Origin": "https://ci.me", "Referer": "https://ci.me/"})
 
@@ -166,8 +166,8 @@ class SignedCookies:
 
     def headers(self, url: str) -> dict[str, str]:
         """그 영상의 파일 호스트·경로 요청에만 서명 쿠키를 싣는다."""
-        if not media.host_ok(url):
-            return {}
+        if not media.known_host(url):
+            return {}  # 씨미가 내준 서명 쿠키는 씨미 도메인 밖으로 보내지 않는다(브라우저와 같다)
         if not self.values or self.clock() >= self.refresh_at:
             self.renew()
         with self.lock:

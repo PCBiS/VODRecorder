@@ -142,6 +142,21 @@ def test_failed_raw_is_refinalized_once_on_start(tmp_path, server, media, tools)
     assert bad["finalize_retries"] == 1 and bad["finalize_detail"] == detail and bad_raw.exists()
 
 
+def test_retry_that_backs_off_on_shutdown_is_not_counted(tmp_path, media, tools):
+    """종료 중이라 시작하지 못한 재시도는 세지 않는다. 세면 다음 기동에 다시 시도하지 않는다."""
+    from live_recorder.recording.finalize import Finalizer
+    cfg = AppConfig(data_dir=tmp_path / "data", record_root=tmp_path / "rec", ffmpeg=tools[0], ffprobe=tools[1])
+    (tmp_path / "rec").mkdir()
+    store = st.Store(cfg.db_path, cfg.record_root)
+    store.add_channel(CHANNEL, "채널", "ch1", auto_record=False)
+    sid, raw, _ = _failed_session(store, media, cfg.record_root / "ch1")
+    fin = Finalizer(cfg, store)
+    fin.closing = True
+    assert asyncio.run(fin.finalize_session(sid, retry=True)) == "pending"
+    assert store.get_session(sid)["finalize_retries"] == 0 and raw.exists()
+    assert [s["id"] for s in store.retryable_sessions()] == [sid]
+
+
 def test_cli_refinalize_by_session_number(tmp_path, media, tools, capsys):
     cfg = AppConfig(data_dir=tmp_path / "data", record_root=tmp_path / "rec", ffmpeg=tools[0], ffprobe=tools[1])
     (tmp_path / "rec").mkdir()

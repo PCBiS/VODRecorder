@@ -45,7 +45,7 @@ import httpx
 from ..core import codec as codec_mod
 from ..core import httpread
 
-MAX_PLAYLIST = 4 * 1024 * 1024  # 재생목록 응답 상한
+MAX_PLAYLIST = 32 * 1024 * 1024  # 재생목록 응답 상한. 유튜브 초저지연 방송(1초 조각)은 한 시간 창이 약 5MB다
 MAX_SEGMENT = 64 * 1024 * 1024  # 조각 하나의 상한(실시간 조각은 보통 수 MB)
 # 음성을 따로 받을 때 재생목록을 한 번 읽고 받는 미디어 길이의 상한(초). 밀린 구간을 따라잡는 동안
 # 한쪽이 밀린 조각을 다 받을 때까지 다른 쪽이 기다리지 않도록 영상과 음성을 이만큼씩 번갈아 받는다
@@ -57,7 +57,7 @@ BUSY_SEGMENTS = 3  # 한 번에 이보다 많은 새 조각이 있으면 밀린 
 
 from ..core.naming import audio_part
 from ..platforms import registry
-from ..platforms.base import ApiError, BroadcastChanged, Platform, host_allowed
+from ..platforms.base import ApiError, BroadcastChanged, Platform, host_allowed, stream_allowed
 
 EXIT_OK, EXIT_ERROR, EXIT_BAD_JOB, EXIT_STREAM_TIMEOUT, EXIT_PLAYLIST, EXIT_UNSUPPORTED, EXIT_WRITE = 0, 1, 2, 3, 4, 5, 6
 
@@ -363,6 +363,7 @@ class Track:
         self.realign: tuple[int, datetime | None] | None = None  # 영상 시작을 음성 첫 조각(번호, 시각)에 다시 맞춘다
         self.last_new = time.monotonic()
         self.auth_failed_seq: int | None = None
+        self.refreshed_without_data = False
         self.done = False  # ENDLIST까지 받았다
 
     @property
@@ -389,6 +390,7 @@ class Receiver:
         self.platform: Platform = registry.load_module_platform(module) if module else registry.get(None)
         self.cookies = job.get("cookies") or {}
         self.allowed_hosts = tuple(job.get("allowed_hosts") or ())
+        self.new_hosts: set[str] = set()
         self.allow_http = bool(job.get("allow_http"))
         self.segment_timeout = float(job.get("segment_timeout", 15))
         self.segment_attempts = int(job.get("segment_attempts", 12))
@@ -463,8 +465,18 @@ class Receiver:
 
     # ---- HTTP ----
     def _check_host(self, request: httpx.Request) -> None:
-        if not host_allowed(str(request.url), self.allowed_hosts, self.allow_http):
+        url = str(request.url)
+        if host_allowed(url, self.allowed_hosts, self.allow_http):
+            return
+        if not stream_allowed(url, self.allowed_hosts, self.allow_http):
             raise httpx.RequestError("허용하지 않는 호스트", request=request)
+        # 우리 쿠키(로그인 값)는 정해진 호스트로만 보낸다. CDN이 응답으로 준 쿠키는 그 CDN에만 되돌려 준다
+        request.headers.pop("cookie", None)
+        self.client.cookies.set_cookie_header(request)
+        host = request.url.host
+        if host not in self.new_hosts:  # 처음 보는 CDN은 받되 한 번 남긴다
+            self.new_hosts.add(host)
+            self.log(f"처음 보는 호스트에서 영상을 받습니다: {host}")
 
     def _get_text(self, url: str) -> str:
         resp = httpread.get(self.client, url, MAX_PLAYLIST, headers=self.platform.request_headers("stream", None))
@@ -487,7 +499,7 @@ class Receiver:
         else:
             self.variant = None
             media_url = master_url
-        if audio_url and not host_allowed(audio_url, self.allowed_hosts, self.allow_http):
+        if audio_url and not stream_allowed(audio_url, self.allowed_hosts, self.allow_http):
             raise Unsupported("허용하지 않는 호스트의 음성 재생목록")
         self.video.media_url = media_url
         if self.audio is not None:
@@ -552,13 +564,14 @@ class Receiver:
                 delay = min(delay * 1.6, 3.0)
             try:
                 headers = dict(self.platform.request_headers("stream", None), **httpread.MEDIA_ENCODINGS)
-                with self.client.stream("GET", self._segment_url(url), headers=headers) as resp:
+                request_url = self._segment_url(url)
+                with self.client.stream("GET", request_url, headers=headers) as resp:
                     status = resp.status_code
-                    if status in (401, 403):
-                        if self.segment_token and not self.use_segment_token:
-                            # 플랫폼이 정한 조각 토큰 인자. 필요할 때만 붙인다
-                            self.use_segment_token = True
-                            continue
+                    if status in (400, 401, 403) and self.segment_token and not self.use_segment_token:
+                        # 플랫폼이 정한 조각 토큰 인자. 필요할 때만 붙인다(400으로 거부하는 CDN 포함)
+                        self.use_segment_token = True
+                        continue
+                    if status in (401, 403) or (status == 400 and request_url != url):
                         raise SegmentAuthError(f"{what} http {status}")
                     if status in (404, 410):
                         gone += 1
@@ -593,7 +606,7 @@ class Receiver:
 
     def run(self) -> int:
         try:
-            if not host_allowed(self.master_url, self.allowed_hosts, self.allow_http):
+            if not stream_allowed(self.master_url, self.allowed_hosts, self.allow_http):
                 self.log("허용하지 않는 호스트의 재생 주소")
                 return self._exit(EXIT_BAD_JOB, "bad_host")
             return self._loop()
@@ -702,6 +715,19 @@ class Receiver:
             data["track"] = "audio"
         self.emit("gap", **data)
 
+    def _refresh_track(self, track: Track, reason: str, failure: str) -> tuple[str, Any]:
+        # 목록과 조각의 거부를 함께 센다. 새 조각을 저장한 뒤 첫 갱신만 바로 한다.
+        if track.refreshed_without_data:
+            left = self.stream_timeout - (time.monotonic() - track.last_new)
+            if left > 0 and self.stop.wait(min(self.refresh_delay, left)):
+                return "stop", None
+            if time.monotonic() - track.last_new >= self.stream_timeout:
+                return "exit", self._exit(EXIT_STREAM_TIMEOUT, "stream_timeout")
+        if not self._refresh(reason):
+            return "exit", self._refresh_failed(failure)
+        track.refreshed_without_data = True
+        return "again", 0.0
+
     def _poll(self, track: Track) -> tuple[str, Any]:
         """재생목록 하나를 한 번 읽고 새 조각을 받는다.
 
@@ -710,9 +736,7 @@ class Receiver:
             playlist = parse_media(self._get_text(track.media_url), track.media_url)  # type: ignore[arg-type]
         except PlaylistHTTPError as e:
             self.log(f"{track.label}재생목록 요청 실패: http {e.status}")
-            if not self._refresh(f"playlist_http_{e.status}"):
-                return "exit", self._refresh_failed("playlist_unavailable")
-            return "again", 0.0
+            return self._refresh_track(track, f"playlist_http_{e.status}", "playlist_unavailable")
         except httpx.HTTPError as e:
             self.log(f"{track.label}재생목록 요청 오류: {type(e).__name__}")
             if time.monotonic() - track.last_new > self.stream_timeout:
@@ -729,7 +753,6 @@ class Receiver:
             if track.last_seq is None:
                 track.last_seq = todo[0].seq - 1  # 정한 시작 조각부터 잇는다
             return "ok", (BUSY_SEGMENTS + 1, playlist.target_duration)
-        auth_failed = False
         sliced = 0.0
         cut = False
         for seg in todo:
@@ -761,12 +784,13 @@ class Receiver:
                 self._note_codec_change(e.codec)
                 return "exit", self._codec_exit()
             except SegmentAuthError:
-                if track.auth_failed_seq == seg.seq:
-                    data = None  # 갱신해도 거부되면 건너뛴다
-                else:
+                # 초기화 조각 없이는 다음 조각도 쓸 수 없으므로 번호를 넘기지 않는다.
+                if seg.map_uri and seg.map_uri != track.last_map:
+                    return self._refresh_track(track, "segment_auth", "segment_auth")
+                if track.auth_failed_seq != seg.seq:
                     track.auth_failed_seq = seg.seq
-                    auth_failed = True
-                    break
+                    return self._refresh_track(track, "segment_auth", "segment_auth")
+                data = None  # 갱신해도 거부된 미디어 조각은 건너뛴다
             if self.stop.is_set() and data is None:
                 break
             track.last_seq = seg.seq
@@ -800,12 +824,9 @@ class Receiver:
                     **({"separate_audio": True} if self.audio else {}),
                 )
             track.last_new = time.monotonic()
+            track.refreshed_without_data = False
             self._progress()
 
-        if auth_failed:
-            if not self._refresh("segment_auth"):
-                return "exit", self._refresh_failed("segment_auth")
-            return "again", 0.0
         if self.stop.is_set():
             return "stop", None
         if playlist.endlist and not cut:
@@ -829,9 +850,11 @@ class Receiver:
         except (httpx.HTTPError, ApiError) as e:
             self.log(f"처음 주소를 새로 받지 못해 받은 주소를 씁니다: {type(e).__name__}")
             return
-        if host_allowed(fresh, self.allowed_hosts, self.allow_http):
+        if stream_allowed(fresh, self.allowed_hosts, self.allow_http):
             self.master_url = fresh
             self.log("처음 열기 전에 재생 주소를 새로 받았습니다")
+        else:
+            self.log("새로 받은 재생 주소를 쓸 수 없어 받은 주소를 씁니다")
 
     def _loop(self) -> int:
         if self.refresh_first and self.refresh_spec:

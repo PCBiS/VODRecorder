@@ -42,7 +42,7 @@ FIELDS: dict[str, str] = {
     "event": "code", "channel_id": "channel", "session_id": "keep", "merge_id": "keep", "client": "address", "fails": "keep", "header_present": "keep",
     "error_flag": "keep", "source": "code", "pid": "keep", "rewind": "keep", "kind": "code", "exit_code": "keep",
     "bytes": "keep", "end_reason": "code", "live_id": "live", "result": "code", "reason": "code",
-    "notify_event": "code", "status": "code",
+    "notify_event": "code", "attempt": "keep", "status": "code",
     # 플랫폼 식별자(예: chzzk)는 프로그램이 정한 값이라 더 가리기에서도 남긴다. 저장소 옮기기
     "platform": "code", "from_version": "keep", "db": "code",
     # 사건 알림과 확장
@@ -50,7 +50,9 @@ FIELDS: dict[str, str] = {
     # 요청 창구
     "channels": "keep", "interval": "keep", "cycle": "keep",
     # 접근 키(이름은 관리자가 붙인 글, 앞 8자는 값의 일부지만 키를 쓸 수 없는 길이), 키 요청의 방법·경로의 꼴
-    "key_name": "keep", "key_prefix": "code", "scope": "code", "method": "code", "route": "code",
+    # Chat worker liveness verdict on the recorder side
+    "status_age": "keep", "status_problem": "code", "worker_state": "code", "notify_result": "code", "offline_seconds": "keep",
+    "tool": "code", "key_name": "keep", "key_prefix": "code", "scope": "code", "method": "code", "route": "code",
     # 받은 스트림. 모두 프로그램이 정했거나 재생목록에서 꼴을 검사한 값이고 주소는 없다
     "quality_wanted": "code", "codec_prefer": "code", "track_height": "keep", "track_fps": "keep", "track_codec": "code",
     "track_bitrate": "keep", "codec": "code", "codecs": "code", "width": "keep", "height": "keep", "frame_rate": "keep",
@@ -141,6 +143,7 @@ _VIDEO = re.compile(r"(?i)((?:" + _VIDEO_PATHS + r"|(?:" + _VIDEO_KEYS + r")[\"'
 _LIVE = re.compile(r"(?i)((?:(?<![A-Za-z0-9_])" + _LIVE_KEYS.replace("|", "|(?<![A-Za-z0-9_])") + r")[\"']?\s*[:=]\s*[\"']?)("
                    + _LIVE_VALUES + r")(?![A-Za-z0-9_-])")
 _SIGNED_URL = re.compile(r"(?i)\bhttps?://([^/\s\"'<>?#]+)(/[^\s\"'<>]*)")
+_PATH_SIGNED = re.compile(r"(?i)/expire/\d+/.*/(?:sig|lsig|signature)/")  # 처음 보는 호스트여도 서명 경로의 꼴이면 가린다
 _PATH_VALUE = re.compile(r"(/(?:" + (_PATH_PARAMS or r"(?!)") + r")/)([^/?#\s\"'<>]+)")
 
 
@@ -241,7 +244,8 @@ class Masker:
                               if seg else seg for seg in path.split("/"))
             self.counts["query"] += 1
             return match.group(0)[: match.start(2) - match.start(0)] + shaped + ("?" + query if query else "")
-        if not _PATH_PARAMS or not any(host == h or host.endswith("." + h) for h in _PATH_HOSTS):
+        if not _PATH_PARAMS or not (any(host == h or host.endswith("." + h) for h in _PATH_HOSTS)
+                                    or _PATH_SIGNED.search(match.group(2))):
             return match.group(0)
         path, n = _PATH_VALUE.subn(r"\1" + SECRET, match.group(2))
         if n:

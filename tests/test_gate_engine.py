@@ -94,22 +94,35 @@ def test_platform_pause_shows_on_all_channels_and_front_still_goes(tmp_path, ser
             return base.CheckResult(base.Verdict.UNKNOWN, detail="봇 확인 요구", throttled=True)
         return base.CheckResult(base.Verdict.OFFLINE)
 
-    calls = recorder(monkeypatch, results)
+    recorder(monkeypatch, results)
+    # 확인이 나가는 순간의 창구 상태를 적는다: (채널, 멈춘 상태였나, 찔러 보기였나).
+    # "멈춘 동안 앞줄은 나간다"를 시각(1초 안)이 아니라 이 상태로 단정한다. 병렬 시험으로 CPU가 바쁘면 1초를
+    # 넘길 수 있고(vodrecorder#15), 제한만 늘리면 멈춤이 풀린 뒤의 찔러 보기·재개 뒤 확인과 가리지 못한다
+    inner, seen, holder = fake_platform.FakeClient.check_live, [], {}
+
+    async def check_live(self, channel_id, creds):
+        g = holder.get("gate")
+        seen.append((channel_id, bool(g and g.paused()), bool(g and g.probing)))
+        return await inner(self, channel_id, creds)
+
+    monkeypatch.setattr(fake_platform.FakeClient, "check_live", check_live)
     h = Harness(tmp_path, server, tools, timings=fast_timings(throttle_steps=(1.5, 3.0, 6.0)))
     h.enable_telegram(notify_abnormal_end=True)
     chans = ids(3)
 
     async def scenario():
         async with h:
+            gate = holder["gate"] = h.engine.gate_for("fakeplat")
             for cid in chans:
                 await h.engine.add_channel(channel_id=cid, name=cid, output_dir="f", platform="fakeplat")
-            gate = h.engine.gate_for("fakeplat")
             await h.until(gate.paused, what="멈춤")
             await asyncio.sleep(0.4)
             states = [h.store.get_state(c, "fakeplat").get("error") or "" for c in chans]
-            during = len(calls)
+            during = len(seen)
             await h.engine.manual_start(chans[2], "fakeplat")  # 앞줄
-            await h.until(lambda: len(calls) > during, timeout=1.0, what="앞줄 확인")
+            # 앞줄 확인은 멈춘 동안, 찔러 보기가 아닌 요청으로 나간다(앞줄이 감시 줄처럼 기다리면 찔러 보기나 재개 뒤에 나간다)
+            await h.until(lambda: any(c == chans[2] and paused and not probe for c, paused, probe in seen[during:]),
+                          timeout=10, what="앞줄 확인")
             await h.until(lambda: not gate.paused(), timeout=10, what="재개")
             await h.until(lambda: all(not (h.store.get_state(c, "fakeplat").get("error")) for c in chans), what="상태 되돌림")
             return states

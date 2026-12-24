@@ -23,6 +23,7 @@ ERROR_MESSAGES = {
     'tool_missing': '다운로드에 필요한 실행 도구를 찾지 못했습니다.',
     'storage_unavailable': '저장 공간 또는 저장 경로에 문제가 있습니다.',
     'insufficient_space': '다운로드를 시작하기에 저장 공간이 부족합니다.',
+    'space_wait': '영상 크기만큼 저장 공간을 미리 잡기에는 여유 공간이 모자랍니다. 공간이 생기면 다시 받습니다.',
     'invalid_media': '다운로드한 파일에서 유효한 영상을 확인하지 못했습니다.',
     'quality_changed': '선택한 품질이 변경되었습니다. 영상을 다시 분석해 주세요.',
     'engine_operation_failed': '영상 처리에 실패했습니다. 다시 시도해 주세요.',
@@ -75,6 +76,20 @@ def record_diagnostic(diagnostics, value):
         diagnostics['code'] = code
 
 
+def _exec_failure(exc):
+    """subprocess가 자식 프로세스에서 실행 파일을 띄우지 못해 올린 예외인가(asyncio의 프로세스 실행도 같은 길을 탄다)."""
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_name == '_execute_child' and code.co_filename == _SUBPROCESS_FILE:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+_SUBPROCESS_FILE = subprocess.__file__
+
+
 def classify_exception(exc, diagnostics=None):
     if isinstance(exc, ReplayFailure):
         return exc.code
@@ -87,7 +102,8 @@ def classify_exception(exc, diagnostics=None):
     if isinstance(exc, ssl.SSLError) or type(exc).__name__ == 'SSLError':
         return 'tls_error'
     if isinstance(exc, FileNotFoundError):
-        return 'tool_missing'
+        # 실행 파일을 띄우다 난 것만 도구 없음이다. 작업 폴더의 파일이 사라진 것 같은 나머지는 저장 경로 문제로 둔다
+        return 'tool_missing' if _exec_failure(exc) else 'storage_unavailable'
     if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES):
         return 'storage_unavailable'
     if isinstance(exc, ValueError):

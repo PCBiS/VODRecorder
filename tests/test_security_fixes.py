@@ -590,9 +590,9 @@ def test_connection_limit_does_not_block_normal_use(tmp_path, server, tools, mon
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-        s.close()
         srv = uvicorn.Server(webapp.server_config(app, "127.0.0.1", port))
-        t = threading.Thread(target=srv.run, daemon=True)
+        # 잡은 소켓을 닫지 않고 넘긴다. 닫은 뒤 같은 포트로 다시 bind하면 그사이 병렬 시험이 가져갈 수 있다(vodrecorder#15)
+        t = threading.Thread(target=srv.run, kwargs={"sockets": [s]}, daemon=True)
         t.start()
         deadline = _time.monotonic() + 30
         while not srv.started:

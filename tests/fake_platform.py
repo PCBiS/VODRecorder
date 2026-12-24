@@ -19,8 +19,7 @@ from typing import Any
 
 import httpx
 
-from live_recorder.platforms.base import (ApiError, CheckResult, CredentialSpec, Features, LiveInfo, Playback, Verdict,
-                                          host_allowed)
+from live_recorder.platforms.base import (ApiError, CheckResult, CredentialSpec, Features, LiveInfo, Playback, Verdict)
 from live_recorder.core.quality import Track
 
 ID_RE = re.compile(r"^fp[0-9]{6}$")
@@ -93,7 +92,6 @@ class FakePlatform:
     opt_out = False
     url_refresh_max = 0.0
     credential_spec = CredentialSpec(names=("FP_TOKEN",), title="가짜 토큰", help="시험용 토큰입니다.", checkable=False)
-    thumbnail_hosts = ("fake-thumbs.example",)
     channel_hint = "https://fake.example/c/… 또는 fp000000"
     channel_id_error = "채널 ID는 fp와 숫자 6자리입니다"
     channel_rule = {"id_pattern": "^fp[0-9]{6}$", "hosts": ["fake.example"], "path_prefix": "c",
@@ -155,7 +153,7 @@ class FakePlatform:
         return headers
 
     def thumbnail_url(self, raw: str | None) -> str | None:
-        return raw if raw and host_allowed(raw, self.thumbnail_hosts) else None
+        return raw or None
 
     def client(self, cfg: Any) -> FakeClient:
         return FakeClient(self.base or os.environ["FAKE_PLATFORM_BASE"], bool(getattr(cfg, "allow_http", False)))

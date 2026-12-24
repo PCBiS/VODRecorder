@@ -1,0 +1,15 @@
+# gitleaks 설정: 기본 규칙 + 시험 코드의 가짜 값 두 줄만 허용.
+# paths 조건은 쓰지 않는다. gitleaks 8.30.1에서 condition = "AND"와 paths를 함께 두면
+# 경로만으로 파일 전체가 허용됐다. 줄 안의 가짜 값과 맞는 정규식만 둔다(^ 앵커는 맞지 않았다).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "tests/fake_cime.py: 시험용 가짜 JWT(서명 부분이 'sig'의 base64)"
+regexTarget = "line"
+regexes = ['''GOOD_AUTH = "eyJhbGciOiJIUzI1NiJ9\.[A-Za-z0-9_-]+\.c2ln"''']
+
+[[allowlists]]
+description = "tests/test_cime.py: 로그 가림 시험의 가짜 재생 토큰"
+regexTarget = "line"
+regexes = ['''token=eyJabc\.def\.ghi1234 ''']
