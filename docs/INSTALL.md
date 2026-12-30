@@ -7,22 +7,153 @@ VOD Recorder는 치지직·유튜브·씨미의 실시간 방송을 녹화하고
 | 운영체제 | 파이썬 | 비고 |
 |---|---|---|
 | 리눅스 x86_64 | 3.13, 3.15 | 전체 시험 통과 |
-| 리눅스 arm64 | 3.15(컨테이너 이미지) | 이미지는 두 아키텍처를 가리지 않게 만듭니다 |
+| 리눅스 arm64 | 3.15(컨테이너 이미지) | 이미지는 두 아키텍처를 가리지 않게 만듭니다. 실기 확인 전입니다 |
 | macOS(Apple Silicon) | 3.13 이상 | 운영체제에 기대는 부분을 맞춰 두었습니다. 실기 확인 전입니다 |
 
 필요한 파이썬은 **3.13 이상**입니다. 3.12 이하에서는 설치되지 않습니다.
 
 ## 1. 컨테이너로 쓰기
 
+### Docker Compose
+
+허브 하나와 플랫폼마다 하나씩, 모두 네 컨테이너로 띄웁니다. 웹 화면은 허브가 내고 포트도 허브만 엽니다. 플랫폼 컨테이너는 허브와만 이어지는 망에 있고 자기 폴더만 씁니다. 한 플랫폼에 문제가 생기거나 다시 띄워도 다른 플랫폼의 녹화는 이어집니다.
+
+저장소의 `compose.yaml`을 새 폴더에 두고 그 폴더에서 실행합니다.
+
+```sh
+mkdir -p vodrecorder/{data,logs}/{hub,chzzk,youtube,cime} recordings/{chzzk,youtube,cime}
+sudo chown -R 10001:10001 vodrecorder recordings
+(umask 077; for p in CHZZK YOUTUBE CIME; do echo "LINK_SECRET_$p=$(openssl rand -hex 32)"; done > .env)
+docker compose up -d
+docker compose logs hub          # 첫 설정 코드가 찍힙니다
+```
+
+브라우저로 `http://127.0.0.1:8080`에 들어가 코드와 관리자 이름·비밀번호를 넣고, 쓸 플랫폼을 켭니다.
+
+- `.env`에는 허브와 플랫폼이 서로를 확인하는 값이 들어갑니다. 비밀번호처럼 다루십시오. 바꾸면 네 컨테이너를 함께 다시 만듭니다.
+- 쓰지 않는 플랫폼은 켜지 않으면 됩니다. 컨테이너까지 없애려면 `compose.yaml`에서 그 서비스와 망, 허브 쪽의 그 이름을 함께 지웁니다.
+- 멈출 때는 녹화를 닫고 파일을 정리하도록 120초까지 기다립니다(`stop_grace_period`).
+- 명령줄은 다룰 컨테이너에서 씁니다. 계정은 `docker compose exec hub python -m live_recorder account status`, 채널은 `docker compose exec chzzk python -m live_recorder channel list`처럼 합니다.
+
+새 판으로 올릴 때는 릴리스에 나온 판 번호로 `compose.yaml`과 `compose.chat.yaml`(쓰는 경우)의 이미지 태그를 모두 맞춥니다. 같은 덧붙임 파일을 지정해 `docker compose pull`이 성공한 뒤 `docker compose up -d`를 실행합니다. 현재 예시는 0.5.0으로 고정되어 있습니다.
+
+**rootless Podman**에서는 `chown` 대신 `compose.podman.yaml`을 함께 적습니다. 폴더를 내 계정 소유 그대로 씁니다. SELinux를 쓰는 호스트에서는 처음 한 번 라벨을 맞춥니다.
+
+```sh
+chcon -Rt container_file_t vodrecorder recordings
+podman compose -f compose.yaml -f compose.podman.yaml up -d
+```
+
+### 컨테이너 하나로 쓰기
+
+직접 빌드한 이미지에는 세 플랫폼이 모두 들어가고, 컨테이너 하나 안에서 허브와 플랫폼이 나뉘어 뜹니다.
+
 ```sh
 docker build -t vodrecorder .
-docker run -d --name vodrecorder -p 127.0.0.1:8080:8080 \
-  -v "$PWD/data:/data" -v "$PWD/logs:/logs" -v /srv/recordings:/recordings \
-  --stop-timeout 60 vodrecorder
+docker run -d --init --name vodrecorder -p 127.0.0.1:8080:8080 \
+  -v "$PWD/vodrecorder/data:/data" -v "$PWD/vodrecorder/logs:/logs" -v "$PWD/recordings:/recordings" \
+  --stop-timeout 120 vodrecorder
 docker logs vodrecorder   # 첫 설정 코드가 찍힙니다
 ```
 
-이미지 안의 위치는 자료 `/data`, 로그 `/logs`, 녹화 `/recordings`입니다(이미지가 환경변수로 정합니다). 저장소의 `compose.docker.yaml`, `compose.podman.yaml`도 예시로 쓸 수 있습니다.
+이미지 안의 위치는 자료 `/data`, 로그 `/logs`, 녹화 `/recordings`입니다(이미지가 환경변수로 정합니다).
+
+### 넣을 플랫폼 고르기
+
+넣을 플랫폼은 빌드 인자 `PLATFORMS`로 고를 수 있습니다(기본값 `chzzk,youtube,cime`). 고르지 않은 플랫폼의 코드와 도구는 이미지에 넣지 않습니다(`youtube`를 빼면 `yt-dlp`·`yt-dlp-ejs`·`deno`도 빠집니다). 값을 비우면 허브만 든 이미지가 되고, 하나만 적으면 그 플랫폼의 이미지가 됩니다. 모르는 이름이 있으면 빌드를 거부합니다. Compose에 쓸 이미지 넷을 직접 만들려면 다음처럼 합니다.
+
+```sh
+docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.0 .
+for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io/pcbis/vodrecorder-$p:0.5.0 .; done
+```
+
+### 0.4.1에서 올리기
+
+0.5.0부터 자료 폴더를 허브와 플랫폼마다 나눠 씁니다. 옮기는 도구는 옛 자료를 읽기만 하고 새 폴더에 따로 만들므로, 문제가 생기면 옛 폴더와 옛 이미지로 돌아갈 수 있습니다. 녹화 파일은 옮기지 않습니다.
+
+먼저 옛 화면에서 다음을 확인합니다.
+
+- 0.4.1보다 낮은 판이면 0.4.1로 올려 한 번 띄웁니다.
+- 녹화, 마무리, 합치기, 후처리가 모두 끝났고, 받는 중·대기·일시정지인 다운로드가 없어야 합니다. 남아 있으면 옮기는 도구가 까닭을 알리고 멈춥니다.
+- 채널의 저장 폴더는 `chzzk/`처럼 그 플랫폼의 폴더 안이어야 합니다. 따로 정하지 않은 채널은 이미 그렇습니다. 밖에 둔 채널은 올린 뒤 채널 수정에서 저장 폴더를 바꿀 때까지 녹화하지 않습니다.
+
+옛 설치에서 `LIVE_RECORDER_YOUTUBE=off` 또는 `LIVE_RECORDER_CIME=off`로 플랫폼을 껐다면, 아래 변환과 대조에 같은 옵션을 넣습니다. 두 플랫폼 모두 껐다면 예시의 `#`을 뗍니다. 하나만 껐다면 그 플랫폼의 `--disable-platform <이름>`만 남깁니다.
+
+**Docker Compose**: 옛 `compose.yaml`이 있는 폴더(`data`, `logs`, `recordings`가 있는 곳)에서 합니다. 옛 `.env`가 있으면 따로 보관합니다.
+
+```sh
+(
+  set -e
+  set --
+  # set -- --disable-platform youtube --disable-platform cime
+  if [ -e compose-0.4.1.yaml ]; then
+    echo 'compose-0.4.1.yaml이 이미 있습니다. 기존 사본을 확인합니다.' >&2
+    exit 1
+  fi
+  docker compose down
+  mv compose.yaml compose-0.4.1.yaml
+  curl -fsSL -o compose.yaml https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.0/compose.yaml
+  mkdir -p vodrecorder
+  sudo chown 10001:10001 vodrecorder
+  docker run --rm -v "$PWD/data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+    -m live_recorder.splitmigrate convert --source /old --out /new/data "$@"
+  docker run --rm -v "$PWD/data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+    -m live_recorder.splitmigrate verify --source /old --out /new/data "$@"
+  for p in hub chzzk youtube cime; do
+    sudo mkdir -p "vodrecorder/data/$p" "vodrecorder/logs/$p"
+  done
+  sudo mkdir -p recordings/chzzk recordings/youtube recordings/cime
+  sudo chown -R 10001:10001 vodrecorder recordings
+  umask 077
+  for p in CHZZK YOUTUBE CIME; do
+    secret="$(openssl rand -hex 32)"
+    echo "LINK_SECRET_$p=$secret"
+  done > .env
+)
+```
+
+`verify`가 `결과=통과`라고 답하고 위 명령이 성공한 뒤에만 새 서버를 띄웁니다. 변환이나 대조가 실패하면 원인을 해결하고 위 묶음에서 `docker compose down`, `mv`, `curl`과 그 직전의 사본 확인을 빼고 다시 실행합니다. 기존 자료는 `data`에 있으며, 변환이 만든 새 자료의 위치는 `vodrecorder/data`입니다.
+
+옛 `compose.yaml`에 직접 적은 환경변수는 용도에 맞는 서비스에 옮깁니다.
+
+- 웹 접속·역방향 프록시 관련 값(`LIVE_RECORDER_ALLOWED_WEB_HOSTS`, `LIVE_RECORDER_TRUSTED_PROXIES`, `LIVE_RECORDER_PROXY_SECRET`)과 알림 이름(`LIVE_RECORDER_NOTIFY_LABEL`)은 `hub`에 적습니다.
+- 녹화에 쓰는 값은 해당 플랫폼 서비스에 적습니다. 예를 들어 `LIVE_RECORDER_API_BASE`와 `LIVE_RECORDER_USER_STATUS_URL`은 `chzzk`에 적습니다. 녹화 폴더를 바꿔 썼다면 새 Compose의 볼륨에 맞춥니다.
+- `LIVE_RECORDER_YOUTUBE=off`와 `LIVE_RECORDER_CIME=off`는 앞에서 지정한 변환 옵션으로 반영합니다. 이후에는 허브의 전역설정 > 플랫폼에서 켜거나 끕니다.
+
+채팅·시청·후처리 작업기를 쓰고 있었다면 그 덧붙임 파일을 같은 판의 것으로 바꾸고, 아래 두 명령에 같은 `-f` 옵션을 넣습니다. 작업기의 자료 폴더는 그대로 씁니다. 시청·후처리 작업기는 각 설치 안내에 따라 먼저 빌드합니다. 이 경우 `pull`에는 `--ignore-buildable`을 더합니다.
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+치지직 자동 시청을 쓰고 있었다면 `convert`가 `ext/chzzk_log_ssalmuk`에 정리되지 않은 DB가 있다며 멈출 수 있습니다. 0.4.1은 정상으로 끝나도 시청 기록 일부를 옆 파일에 남기기 때문입니다. 아래 명령으로 합친 뒤 변환이 만든 `vodrecorder/data`만 정리하고, 위의 실패 시 재실행 방법을 따릅니다. `(0, 0, 0)`이 나와야 합니다. 옛 자료를 고치는 명령이므로 먼저 `data` 폴더를 복사해 두기를 권합니다.
+
+```sh
+docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+  -c 'import sqlite3; print(sqlite3.connect("/old/ext/chzzk_log_ssalmuk/watch.sqlite3").execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())'
+```
+
+**직접 설치**: 서버를 끝내고 새 판을 설치한 뒤, 옛 자료 폴더의 이름을 바꾸고 그것을 원본으로 옮깁니다. 서비스로 등록했다면 서비스 파일도 새 것으로 바꿉니다([갱신과 제거](#갱신과-제거)). 아래는 리눅스의 기본 위치입니다.
+
+```sh
+(
+  set -e
+  set --
+  # set -- --disable-platform youtube --disable-platform cime
+  mv ~/.local/share/vod-recorder ~/.local/share/vod-recorder-0.4.1
+  py="$(pipx environment --value PIPX_LOCAL_VENVS)/vod-recorder/bin/python"
+  "$py" -m live_recorder.splitmigrate convert --source ~/.local/share/vod-recorder-0.4.1 --out ~/.local/share/vod-recorder "$@"
+  "$py" -m live_recorder.splitmigrate verify --source ~/.local/share/vod-recorder-0.4.1 --out ~/.local/share/vod-recorder "$@"
+)
+```
+
+직접 설치한 서버도 `verify`가 `결과=통과`라고 답한 뒤에 띄웁니다. 올린 뒤 달라지는 것은 다음과 같습니다.
+
+- 계정, 알림 설정, 접근 키, 채널, 녹화 기록, 쿠키는 그대로 이어집니다. 플랫폼은 이전의 켜짐·꺼짐 상태로 뜹니다. 옛 로그 파일은 옮기지 않습니다.
+- API를 쓰는 프로그램은 주소를 바꿔야 합니다. `/api/channels`가 `/p/chzzk/api/channels`처럼 플랫폼마다 나뉩니다([API 안내](API.md)).
+- 새 다운로드는 `recordings/<플랫폼>/downloads/`에 저장합니다. 예전에 받은 파일은 그 자리에 남습니다. 허브의 **전역설정 > 파일 관리자 > 추가 폴더**에 옛 다운로드 폴더(기본 `/recordings/replay`)를 넣어야 허브의 파일 탭과 아카이브 후보에 나옵니다. 추가 폴더에 녹화 폴더 전체(예: `/recordings`)를 넣어 뒀다면 그 항목을 빼야 설정을 저장할 수 있습니다. 플랫폼의 작업 목록에서도 내려받으려면 옛 다운로드 폴더(기본 `recordings/replay`)를 `- ./recordings/replay:/recordings/replay:ro`처럼 그 플랫폼의 `volumes`에 더합니다.
+
+되돌리려면 새 서버를 `docker compose down`으로 끝내고 보관한 옛 `.env`가 있으면 복원하고, 옛 `compose-0.4.1.yaml`의 이미지를 `:0.4.1`로 고쳐 띄웁니다. 그 사이의 녹화 파일은 남지만 새 기록은 옛 자료에 없습니다.
 
 ### 치지직 채팅 작업기
 
@@ -58,14 +189,19 @@ FFmpeg는 https와 hls·mp4·mpegts·aac 구성요소가 들어 있어야 합니
 ### pipx로 설치
 
 ```sh
+# 기본 설치(치지직·씨미 등 기본 의존만 포함. 유튜브 도구는 깔지 않음)
 pipx install --python python3.13 ./vod-recorder    # 소스 폴더에서(또는 만든 휠 파일 경로)
+
+# 유튜브까지 쓰려면 [youtube] 선택 의존을 함께 설치(yt-dlp·yt-dlp-ejs·deno 포함)
+pipx install --python python3.13 './vod-recorder[youtube]'
+
 vod-recorder --version
 vod-recorder doctor                                 # 실행 환경 점검
 ```
 
-`vod-recorder` 명령은 `python -m live_recorder`와 같은 일을 합니다. 유튜브에 쓰는 yt-dlp와 deno도 함께 설치됩니다.
+`vod-recorder` 명령은 `python -m live_recorder`와 같은 일을 합니다. 유튜브에 쓰는 `yt-dlp`·`yt-dlp-ejs`·`deno`는 선택 의존 `[youtube]`에 들어 있어 기본 설치에서는 받지 않습니다.
 
-`vod-recorder doctor`는 파이썬 판, ffmpeg·ffprobe와 필요한 구성요소, 유튜브용 도구, 저장 위치의 쓰기 권한과 여유 공간, 포트를 보고 모자란 것을 고치는 방법과 함께 알려 줍니다. 서버를 시작할 때도 ffmpeg·ffprobe나 쓸 수 있는 저장 위치가 없으면 뜨지 않고 까닭을 알립니다. 유튜브용 도구가 없으면 서버는 뜨고 유튜브를 켤 때 알립니다.
+`vod-recorder doctor`는 파이썬 판, ffmpeg·ffprobe와 필요한 구성요소, 유튜브용 도구, 저장 위치의 쓰기 권한과 여유 공간, 포트를 보고 모자란 것을 고치는 방법과 함께 알려 줍니다. 허브와 플랫폼마다의 폴더, 옛 자료, 소켓 경로 길이, 서버에 전달할 수 없는 `LIVE_RECORDER_` 환경변수도 봅니다. 아무것도 만들거나 고치지 않으며, 서버가 실행 중이어도 돌릴 수 있습니다. 유튜브용 도구가 없으면 서버는 뜨고, `doctor`에는 선택 항목으로 나오며 유튜브를 켤 때 자체 점검에서 막힙니다.
 
 ### 처음 실행과 첫 설정
 
@@ -73,15 +209,31 @@ vod-recorder doctor                                 # 실행 환경 점검
 vod-recorder web            # 기본은 127.0.0.1:8080
 ```
 
+웹 화면을 맡는 허브와 플랫폼(치지직·유튜브·씨미)마다의 녹화 프로세스가 따로 뜹니다. 접속하는 주소는 하나입니다. 끝나 버린 프로세스는 간격을 늘려 가며 다시 띄우고, 그동안 다른 프로세스는 계속 돕니다. ffmpeg·ffprobe가 없거나 저장 위치에 쓸 수 없는 프로세스는 까닭을 표준 오류에 알리고 뜨지 않습니다. 0.4.1까지 쓰던 자료가 자료 폴더에 있으면 서버는 뜨지 않고 옮기는 방법을 안내합니다([0.4.1에서 올리기](#041에서-올리기)).
+
 1. 표준 오류(터미널)에 **첫 설정 코드**가 한 번 찍힙니다. 다시 보려면 `vod-recorder account setup-code`.
 2. 브라우저로 `http://127.0.0.1:8080`에 들어가 첫 설정 화면에서 코드와 관리자 이름·비밀번호를 넣습니다.
    설정 코드 단계가 필요 없으면 환경변수 `LIVE_RECORDER_SETUP_CODE=off`로 끌 수 있습니다. 끄면 코드 없이 계정을 만들 수 있으므로, 이 주소에 접속할 수 있는 누구나 먼저 계정을 만들 수 있습니다. 서버를 띄운 뒤 곧바로 계정을 만드십시오.
-3. 다른 기기에서 쓰려면 역방향 프록시(HTTPS) 뒤에 두고, 직접 열어야 하면 `--host 0.0.0.0`(또는 `LIVE_RECORDER_HOST`)을 씁니다.
-4. 이름(도메인)으로 열어 쓴다면 환경변수 `LIVE_RECORDER_ALLOWED_WEB_HOSTS`에 그 이름을 쉼표로 나눠 적어 두기를 권합니다(예: `rec.example.org`). 적어 두면 다른 이름의 `Host`로 온 요청은 400으로 거절합니다. IP 주소와 `localhost`는 늘 받습니다. 비워 두면 모든 이름을 받습니다. 악성 사이트가 자기 이름을 이 서버의 주소로 바꿔 가리키게 하는 공격(DNS 리바인딩)을 막는 데 쓰입니다.
+3. 처음에는 모든 플랫폼이 꺼져 있습니다. 전역설정 > 플랫폼에서 쓸 플랫폼의 "켜기"를 누릅니다. 고지가 있으면 읽고 동의합니다. 위쪽 줄에서 그 플랫폼 이름을 누른 뒤 채널을 추가합니다.
+4. 다른 기기에서 쓰려면 역방향 프록시(HTTPS) 뒤에 두고, 직접 열어야 하면 `--host 0.0.0.0`(또는 `LIVE_RECORDER_HOST`)을 씁니다.
+5. 이름(도메인)으로 열어 쓴다면 환경변수 `LIVE_RECORDER_ALLOWED_WEB_HOSTS`에 그 이름을 쉼표로 나눠 적어 두기를 권합니다(예: `rec.example.org`). 적어 두면 다른 이름의 `Host`로 온 요청은 400으로 거절합니다. IP 주소와 `localhost`는 늘 받습니다. 비워 두면 모든 이름을 받습니다. 악성 사이트가 자기 이름을 이 서버의 주소로 바꿔 가리키게 하는 공격(DNS 리바인딩)을 막는 데 쓰입니다.
 
 요청 본문은 1 MiB까지 받습니다(쿠키 파일 올리기는 2 MiB). 넘으면 413으로 거절합니다. 동시 연결은 200개까지 받고 넘으면 503입니다. `LIVE_RECORDER_MAX_CONNECTIONS`(20 이상)로 바꿀 수 있습니다.
 로그인 실패 제한은 주소마다 셉니다(IPv6는 /64 묶음 단위). 여러 곳에서 틀린 시도가 몰리면 로그인 확인을 조금 늦추고, 확인을 기다리는 요청이 16개를 넘으면 잠시 429로 돌려보냅니다.
 녹화·다운로드 하위 프로세스에는 필요한 환경변수만 넘깁니다. 나가는 프록시(`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`·`ALL_PROXY`)와 사설 인증서(`SSL_CERT_FILE`·`SSL_CERT_DIR`·`REQUESTS_CA_BUNDLE`) 설정은 넘깁니다. 역방향 프록시가 넘기는 `X-Forwarded-For`·`X-Forwarded-Proto`는 설정의 "신뢰할 프록시"(또는 `LIVE_RECORDER_TRUSTED_PROXIES`)에 적은 주소에서 온 요청일 때만 봅니다. 프록시와 같은 컴퓨터의 다른 프로그램도 같은 주소로 붙을 수 있는 배치(예: Podman 포트 전달)라면 환경변수 `LIVE_RECORDER_PROXY_SECRET`에 공백 없는 32자 이상의 값을 정하고, 프록시가 같은 값을 `X-Proxy-Secret` 헤더로 넘기게 하십시오. 그러면 이 헤더가 맞는 요청만 프록시로 믿습니다.
+
+### 명령줄
+
+명령이 볼 곳을 정해 줍니다. `account`는 그대로 쓰고, `settings`·`diagnostics`에는 `--hub`나 `--platform <이름>`을, `channel`·`cookie`·`status`·`sessions`·`start`·`stop`·`refinalize`에는 `--platform <이름>`(`chzzk`, `youtube`, `cime`)을 붙입니다.
+
+```sh
+vod-recorder status --platform chzzk
+vod-recorder channel list --platform chzzk
+vod-recorder settings show --hub
+vod-recorder restart --platform chzzk    # 실행 중인 서버에서 그 플랫폼만 다시 시작
+```
+
+화면에서 플랫폼의 확장을 켜거나 끈 것은 `restart`로 그 플랫폼을 다시 시작하면 적용됩니다. 녹화 중이면 거부하며 `--force`를 붙이면 녹화를 닫고 다시 시작합니다.
 
 ### 자료 위치
 
@@ -93,7 +245,16 @@ vod-recorder web            # 기본은 127.0.0.1:8080
 | 로그 | `$XDG_STATE_HOME/vod-recorder/logs` (기본 `~/.local/state/vod-recorder/logs`) | `~/Library/Logs/VOD Recorder` |
 | 녹화 | `~/Videos/vod-recorder` | `~/Movies/VOD Recorder` |
 
-명령줄(`--data-dir`, `--log-dir`, `--record-root`)이나 환경변수(`LIVE_RECORDER_DATA_DIR`, `LIVE_RECORDER_LOG_DIR`, `LIVE_RECORDER_RECORD_ROOT`)로 바꿀 수 있습니다. 자료 폴더만 정하면 로그는 그 아래 `logs`에 둡니다. 만든 폴더와 파일은 실행한 사용자만 읽을 수 있습니다.
+그 아래는 다음과 같이 나뉩니다. `<이름>`은 `chzzk`, `youtube`, `cime`입니다.
+
+| 위치 | 담는 것 |
+|---|---|
+| `<자료>/hub/` | 관리자 계정, 알림, 허브 설정 |
+| `<자료>/<이름>/` | 그 플랫폼의 설정·채널·녹화 기록·쿠키 |
+| `<로그>/hub/`, `<로그>/<이름>/` | 로그 파일 |
+| `<녹화>/<이름>/` | 녹화한 파일 |
+
+자료 폴더의 경로가 길어 `<자료>/<이름>/link.sock`이 103바이트를 넘으면 뜨지 않습니다. 명령줄(`--data-dir`, `--log-dir`, `--record-root`)이나 환경변수(`LIVE_RECORDER_DATA_DIR`, `LIVE_RECORDER_LOG_DIR`, `LIVE_RECORDER_RECORD_ROOT`)로 바꿀 수 있습니다. 자료 폴더만 정하면 로그는 그 아래 `logs`에 둡니다. 만든 폴더와 파일은 실행한 사용자만 읽을 수 있습니다. 서버의 위치를 바꿨으면 `doctor`·`account` 같은 명령에도 같은 값을 주어야 같은 자료를 봅니다.
 
 ### 서비스로 등록
 
@@ -110,7 +271,9 @@ journalctl --user -u vod-recorder       # 첫 설정 코드와 서버 메시지
 
 이 단위 파일은 새 권한을 얻지 못하게 하고(`NoNewPrivileges`), 시스템을 읽기 전용으로 두며(`ProtectSystem=strict`), 쓸 수 있는 경로를 위의 세 폴더로 한정하고(`ReadWritePaths`), 전용 임시 폴더(`PrivateTmp`)를 씁니다. 위치를 바꾸면 `Environment`와 `ReadWritePaths`를 함께 고칩니다. 쓸 경로는 미리 만들어 두어야 합니다.
 
-**macOS(launchd)**: 저장소의 `packaging/launchd/dev.vodrecorder.plist`에서 `USERNAME`을 바꾼 뒤 씁니다.
+서비스를 멈추면(`systemctl --user stop vod-recorder`) 녹화를 닫고 플랫폼, 허브 순서로 끝냅니다. 플랫폼은 75초, 허브는 15초까지 기다리며, 그동안 명령이 돌아오지 않을 수 있습니다. 단위 파일의 대기 시간은 120초입니다.
+
+**macOS(launchd, 실기 확인 전)**: 저장소의 `packaging/launchd/dev.vodrecorder.plist`에서 `USERNAME`을 바꾼 뒤 씁니다. 멈출 때는 120초까지 기다립니다.
 
 ```sh
 mkdir -p ~/Library/Logs/"VOD Recorder"
@@ -122,12 +285,15 @@ launchctl bootout gui/$(id -u)/dev.vodrecorder      # 멈추기
 
 ### 갱신과 제거
 
+0.4.1까지의 판에서 올린다면 먼저 [0.4.1에서 올리기](#041에서-올리기)를 봅니다.
+
 ```sh
 pipx upgrade vod-recorder            # 또는 새 판의 소스·휠로 pipx install --force
+pipx install --force --python python3.13 './vod-recorder[youtube]'   # 유튜브를 계속 쓰거나 나중에 더할 때
 pipx uninstall vod-recorder          # 프로그램만 지웁니다. 자료·로그·녹화 폴더는 남습니다
 ```
 
-서비스로 등록했다면 갱신한 뒤 `systemctl --user restart vod-recorder`(macOS는 bootout 뒤 bootstrap)로 다시 시작합니다. 유튜브용 yt-dlp는 설정 화면에서 더 새 판으로 바꿔 쓸 수 있고, 되돌리면 설치된 기본 판을 씁니다.
+예전 판에서 `pipx install vod-recorder`로 유튜브를 쓰다가 올릴 때는 위처럼 `[youtube]`를 붙여 다시 설치하십시오. 서비스로 등록했다면 갱신한 뒤 서비스 파일(단위 파일·plist)도 새 것으로 다시 복사하고(systemd는 `systemctl --user daemon-reload`) `systemctl --user restart vod-recorder`(macOS는 bootout 뒤 bootstrap)로 다시 시작합니다. 유튜브용 yt-dlp는 설정 화면에서 더 새 판으로 바꿔 쓸 수 있고, 되돌리면 설치된 기본 판을 씁니다.
 
 ## 후처리(재인코딩) 작업기 (선택)
 
@@ -136,53 +302,16 @@ pipx uninstall vod-recorder          # 프로그램만 지웁니다. 자료·로
 작업기 이미지는 저장소의 `Dockerfile.worker`로 만듭니다. 인코더가 든 FFmpeg를 소스에서 빌드하므로 처음 빌드는 오래 걸립니다. 작업기 이미지의 FFmpeg는 GPL 2 이상입니다([다른 소프트웨어 고지](THIRD-PARTY.md)).
 
 ```sh
-docker build -t vodrecorder-reencode -f Dockerfile.worker .
-mkdir -p recordings/.reencode-staging reencode-queue
+mkdir -p reencode-queue recordings/.reencode-staging
+sudo chown 10001:10001 reencode-queue recordings/.reencode-staging
+docker compose -f compose.yaml -f compose.reencode.yaml build reencode
+docker compose -f compose.yaml -f compose.reencode.yaml up -d
 ```
 
-compose에 넣을 것(녹화기 서비스에 두 줄, 작업기 서비스 하나):
-
-```yaml
-services:
-  vodrecorder:
-    # ... 기존 설정에 더한다
-    environment:
-      REENCODE_WORKER_QUEUE: /queue          # 녹화기가 작업기에 일을 넘기는 폴더
-    volumes:
-      - ./reencode-queue:/queue
-
-  reencode:
-    image: vodrecorder-reencode
-    init: true
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp:size=64m,mode=1777
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    network_mode: none                       # 작업기는 네트워크가 필요 없습니다
-    cpu_shares: 128                          # 녹화기에 CPU를 먼저 내어 줍니다
-    volumes:
-      - ./recordings:/recordings:ro          # 원본은 읽기만
-      - ./recordings/.reencode-staging:/recordings/.reencode-staging   # 결과를 만드는 곳
-      - ./reencode-queue:/queue
-    # GPU를 쓸 때(인텔·AMD): 쓸 render 노드 하나만 넘깁니다
-    # devices: ["/dev/dri/renderD128"]
-    # group_add: ["<render 그룹 번호>"]
-    healthcheck:
-      test: ["CMD", "python", "-m", "reencode_worker.health"]
-      interval: 30s
-      timeout: 5s
-      start_period: 180s
-      retries: 3
-    stop_grace_period: 30s
-```
-
-- 두 컨테이너가 같은 `recordings` 폴더와 `reencode-queue` 폴더를 씁니다. 녹화기는 결과를 같은 파일 시스템 안에서 옮기므로 `.reencode-staging`은 녹화 폴더 안에 두어야 합니다.
-- SELinux를 쓰는 rootless Podman에서는 두 컨테이너가 함께 쓰는 폴더에 `:z`(공유)를 붙입니다. `:Z`는 한 컨테이너만 쓰게 해서 다른 쪽이 읽지 못합니다.
+- 허브와 작업기가 같은 `recordings` 폴더와 `reencode-queue` 폴더를 씁니다. 결과를 같은 파일 시스템 안에서 옮기므로 `.reencode-staging`은 녹화 폴더 안에 두어야 합니다.
+- rootless Podman에서는 `chown`을 하지 않고, `compose.podman.yaml`을 함께 적고, `compose.reencode.yaml`의 `userns_mode` 줄을 켭니다. SELinux를 쓰면 두 폴더의 라벨도 위와 같이 맞춥니다.
 - 작업기는 뜰 때 쓸 수 있는 인코더와 장치를 짧은 시험 인코딩으로 찾습니다. 설정 > 후처리에서 결과를 볼 수 있습니다.
-- 직접 적은 FFmpeg 인자(고급)는 녹화기에 `REENCODE_ALLOW_CUSTOM: "1"`, 작업기에 `REENCODE_WORKER_ALLOW_CUSTOM: "1"`을 둘 다 넣어야 쓸 수 있습니다.
+- 직접 적은 FFmpeg 인자(고급)는 허브에 `REENCODE_ALLOW_CUSTOM: "1"`, 작업기에 `REENCODE_WORKER_ALLOW_CUSTOM: "1"`을 둘 다 넣어야 쓸 수 있습니다.
 
 ## 3. 윈도우
 

@@ -18,9 +18,11 @@ import json
 import logging
 import os
 import signal
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .. import lowprio
 from ..core import codec as codec_mod
@@ -28,6 +30,30 @@ from ..core import childenv
 from ..core import store as st
 from ..core.config import AppConfig
 from ..core.naming import PART_SUFFIX, audio_part
+from ..core.pathguard import Busy, Reservation, guard
+from ..instance import scope
+from .aac import MAX_HOLE
+
+
+def session_output_problem(record_root: Path, session: dict) -> str | None:
+    """플랫폼 역할에서 세션의 파일 경로가 상한 밖이면 문제 문장을 돌려준다."""
+    if scope.platform() is None:
+        return None
+    for key in ("part_path", "final_path", "output_path"):
+        raw = session.get(key)
+        if raw and (problem := st.output_dir_problem(record_root, str(raw))) is not None:
+            return problem
+    return None
+
+def _safe_log(logger: logging.Logger, level: int, msg: str, *args: Any, extra: dict[str, Any],
+              exc_info: Any = None, keep_none: tuple[str, ...] = ()) -> None:
+    """로그 호출이 예외를 내거나 값이 비어 있어도 녹화·마무리를 멈추지 않는다."""
+    try:
+        clean = {k: v for k, v in extra.items() if v is not None or k in keep_none}
+        logger.log(level, msg, *args, **{"exc_info": exc_info, "extra": clean})  # 필드 이름은 부르는 쪽의 글자 그대로의 dict에서 검사한다
+    except Exception:  # noqa: BLE001
+        pass
+
 
 log = logging.getLogger("live_recorder.finalize")
 
@@ -95,6 +121,11 @@ def sniff_audio(path: Path) -> str:
 AV_GAP_WARN = 2.0  # 영상과 음성 길이가 이보다 더 다르면 기록에 경고를 남긴다
 
 
+def raw_audio_paths(raw: Path) -> tuple[Path, ...]:
+    """sniff_audio가 만드는 짝 이름을 폴더를 훑지 않고 구한다."""
+    return tuple(raw.with_suffix(".audio" + ext) for ext in (".aac", *FORMATS))
+
+
 def raw_audio_of(raw: Path) -> Path | None:
     """남겨 둔 영상 원본(`<줄기>.raw.ts`) 옆의 음성 원본(`<줄기>.raw.audio.*`)."""
     stem = os.path.splitext(raw.name)[0]
@@ -116,20 +147,76 @@ def _size(path: Path) -> int:
         return 0
 
 
+def _measure_handoff(record_root: Path, output: Path | None, platform_id: str | None) -> dict[str, Any] | None:
+    """결과 파일의 상대 경로·크기·수정 시각을 링크를 따라가지 않고 잰다."""
+    if output is None:
+        log.warning("후처리 인계를 건너뛴다: 결과 파일 경로가 없다",
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "missing_output"})
+        return None
+    try:
+        out_abs = Path(os.path.abspath(output))
+        st_out = os.lstat(out_abs)
+    except OSError as exc:
+        log.warning("후처리 인계를 건너뛴다: 결과 파일을 잴 수 없다(%s)", type(exc).__name__,
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "stat_failed"})
+        return None
+    if not stat.S_ISREG(st_out.st_mode):
+        log.warning("후처리 인계를 건너뛴다: 결과 파일이 일반 파일이 아니다",
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "not_regular"})
+        return None
+    root_real = Path(os.path.realpath(record_root))
+    root_abs = Path(os.path.abspath(record_root))
+    rel: Path | None = None
+    for base in (root_real, root_abs):
+        try:
+            rel = out_abs.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None or not rel.parts or ".." in rel.parts:
+        log.warning("후처리 인계를 건너뛴다: 결과 파일이 녹화 루트 밖이다",
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "outside_root"})
+        return None
+    try:
+        cur = root_real
+        st_part = st_out
+        for part in rel.parts:
+            cur = cur / part
+            st_part = os.lstat(cur)
+            if stat.S_ISLNK(st_part.st_mode):
+                log.warning("후처리 인계를 건너뛴다: 결과 경로에 심볼릭 링크가 있다",
+                            extra={"event": "handoff_skipped", "platform": platform_id, "reason": "symlink"})
+                return None
+    except OSError as exc:
+        log.warning("후처리 인계를 건너뛴다: 결과 경로를 확인할 수 없다(%s)", type(exc).__name__,
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "stat_failed"})
+        return None
+    if not stat.S_ISREG(st_part.st_mode) or (st_part.st_dev, st_part.st_ino) != (st_out.st_dev, st_out.st_ino):
+        log.warning("후처리 인계를 건너뛴다: 결과 파일이 일반 파일이 아니다",
+                    extra={"event": "handoff_skipped", "platform": platform_id, "reason": "not_regular"})
+        return None
+    return {
+        "path": rel.as_posix(),
+        "size": int(st_part.st_size),
+        "mtime_ns": int(st_part.st_mtime_ns),
+        "kind": "recording",
+    }
+
+
 def _link_exclusive(src: Path, dst: Path) -> None:
     """dst가 이미 있으면 실패한다. 덮어쓰는 경로를 만들지 않는다."""
     os.link(src, dst)
     os.unlink(src)
 
 
-def free_name(path: Path) -> Path:
-    if not path.exists():
+def free_name(path: Path, busy: Busy = lambda _: False) -> Path:
+    if not path.exists() and not busy(path):
         return path
     stem, ext = os.path.splitext(path.name)
     n = 1
     while True:
         cand = path.with_name(f"{stem} ({n}){ext}")
-        if not cand.exists():
+        if not cand.exists() and not busy(cand):
             return cand
         n += 1
 
@@ -313,7 +400,9 @@ class Finalizer:
         except Exception:  # noqa: BLE001
             return True
 
-    async def scan_duration(self, path: Path, size: int | None = None) -> float | None:
+    async def scan_duration(self, path: Path, size: int | None = None, *,
+                            session_id: int | None = None, channel_id: str | None = None,
+                            platform_id: str | None = None) -> float | None:
         """영상 패킷을 끝까지 읽어 실제 길이를 잰다. 조각난 MP4처럼 머리말에 길이가 없는 원본에 쓴다."""
         lo: float | None = None
         hi: float | None = None
@@ -344,7 +433,9 @@ class Finalizer:
             low_priority=await asyncio.to_thread(self._low),
         )
         if lo is None or hi is None:
-            log.warning("길이 측정 실패 rc=%s %s", rc, err.strip()[-200:])
+            _safe_log(log, logging.WARNING, "길이 측정 실패 rc=%s %s", rc, err.strip()[-200:],
+                      extra={"event": "duration_scan_failed", "session_id": session_id,
+                             "channel_id": channel_id, "platform": platform_id})
             return None
         return hi - lo
 
@@ -362,19 +453,32 @@ class Finalizer:
         session = await asyncio.to_thread(self.store.get_session, session_id)
         if session is None:
             return "skipped"
-        if retry:
-            raw = retry_source(session)
-            if raw is None:
-                return "skipped"
+        if (problem := session_output_problem(self.cfg.record_root, session)) is not None:
+            log.warning("세션 파일이 허용 범위 밖이라 마무리를 건너뛴다 session=%s (%s)", session_id, problem,
+                        extra={"event": "output_dir_outside", "session_id": session_id, "platform": session.get("platform")})
+            return "skipped"
         channel_id = session["channel_id"]
         platform_id = session.get("platform")
         settings = await asyncio.to_thread(self.store.get_settings)
         lock = self._channel_locks.setdefault((platform_id, channel_id), asyncio.Lock())
         sem = self._semaphore(settings.finalize_concurrency)
-        async with lock, sem:
+        async with lock, sem, guard.reserve(session_id) as reservation:
             if self.closing:
                 return "pending"
             if retry:  # 한 번뿐인 재시도는 실제로 시도할 때 센다(종료 중이라 물러난 것은 세지 않는다)
+                # 채널 차례를 기다리는 사이 파일 관리자가 바꾼 경로를 다시 읽는다.
+                def inputs(busy: Busy) -> tuple[Path, ...]:
+                    current = self.store.get_session(session_id)
+                    raw = retry_source(current) if current else None
+                    if raw is None or busy(raw):
+                        raise FileNotFoundError
+                    session.update(current)
+                    return raw, *raw_audio_paths(raw)
+
+                try:
+                    raw = await asyncio.to_thread(reservation.choose, inputs)
+                except FileNotFoundError:
+                    return "skipped"
                 await asyncio.to_thread(self.store.update_session, session_id,
                                         finalize_retries=int(session.get("finalize_retries") or 0) + 1)
             await asyncio.to_thread(self.store.add_finalizing, channel_id, 1, platform_id)
@@ -383,16 +487,18 @@ class Finalizer:
                 self.events.emit("finalize_started", platform_id, channel_id, session_id=session_id)
             try:
                 if retry:
-                    status, detail, output = await self._refinalize(session, settings)
+                    status, detail, output = await self._refinalize(session, settings, reservation)
                 else:
-                    status, detail, output = await self._finalize(session, settings)
+                    status, detail, output = await self._finalize(session, settings, reservation)
             except asyncio.CancelledError:
                 # 다시 마무리는 원본이 `.raw.*` 그대로이므로 실패 기록을 되돌려 둔다
                 back = dict(finalize_status="failed") if retry else dict(finalize_status="pending")
                 await asyncio.shield(asyncio.to_thread(self.store.update_session, session_id, **back))
                 raise
             except Exception as e:  # noqa: BLE001
-                log.exception("마무리 중 예외 session=%s", session_id)
+                _safe_log(log, logging.ERROR, "마무리 중 예외 session=%s", session_id, exc_info=e,
+                          extra={"event": "finalize_exception", "session_id": session_id,
+                                 "channel_id": channel_id, "platform": platform_id})
                 status, detail, output = "failed", f"exception: {type(e).__name__}: {e}", None
             finally:
                 await asyncio.shield(asyncio.to_thread(self.store.add_finalizing, channel_id, -1, platform_id))
@@ -403,8 +509,13 @@ class Finalizer:
             if retry and status in ("pending", "failed") and output is None:
                 status, output = "failed", raw  # 원본 위치를 기록에 남긴다(다시 마무리할 수 있게)
                 detail = detail or "다시 마무리 실패"
-            await asyncio.to_thread(self.store.update_session, session_id, finalize_status=status,
-                                    finalize_detail=detail, output_path=str(output) if output else None)
+            handoff = None
+            if status == "done" and scope.platform() is not None:
+                if output is not None:
+                    await asyncio.to_thread(reservation.hold, output)
+                handoff = await asyncio.to_thread(_measure_handoff, self.cfg.record_root, output, platform_id)
+            await asyncio.to_thread(self.store.finish_finalize, session_id, status, detail,
+                                    str(output) if output else None, handoff=handoff)
             if self.notifier and status in ("done", "failed"):
                 ch = await asyncio.to_thread(self.store.get_channel, channel_id, platform_id)
                 self.notifier.notify(settings, "finalize_done" if status == "done" else "finalize_failed", channel_id,
@@ -419,31 +530,36 @@ class Finalizer:
                                  path=str(output) if output else None)
             return status
 
-    async def _finalize(self, session: dict, settings) -> tuple[str, str, Path | None]:
+    async def _finalize(self, session: dict, settings, reservation: Reservation) -> tuple[str, str, Path | None]:
         part = Path(session["part_path"]) if session.get("part_path") else None
         final = Path(session["final_path"]) if session.get("final_path") else None
         if part is None or final is None:
             return "skipped", "파일 없음", None
         if not part.exists():
             if final.exists():
+                await asyncio.to_thread(reservation.hold, final)
                 return "done", "이미 완성본이 있습니다", final
             return "skipped", "원본 파일이 없습니다", None
         audio = audio_part(part)
         has_audio = _size(audio) > 0
-        return await self.finalize_file(part, final, settings, expected=self._expected(session),
+        return await self.finalize_file(part, final, settings, reservation=reservation, expected=self._expected(session),
                                         audio=audio if has_audio else None, scan_codecs=self._needs_scan(session),
-                                        empty_audio=audio if not has_audio and audio.exists() else None)
+                                        empty_audio=audio if not has_audio and audio.exists() else None,
+                                        session_id=session.get("id"), channel_id=session.get("channel_id"),
+                                        platform_id=session.get("platform"))
 
-    async def _refinalize(self, session: dict, settings) -> tuple[str, str, Path | None]:
+    async def _refinalize(self, session: dict, settings, reservation: Reservation) -> tuple[str, str, Path | None]:
         """남은 원본에서 다시 마무리한다. 실패하면 원본은 같은 이름으로 그대로 남는다."""
         raw = retry_source(session)
         final = Path(session["final_path"]) if session.get("final_path") else None
         if raw is None or final is None:
             return "failed", "다시 마무리할 원본이 없습니다", None
-        status, detail, out = await self.finalize_file(raw, final, settings, expected=self._expected(session),
+        status, detail, out = await self.finalize_file(raw, final, settings, reservation=reservation, expected=self._expected(session),
                                                        source_is_raw=True,
                                                        audio=await asyncio.to_thread(raw_audio_of, raw),
-                                                       scan_codecs=self._needs_scan(session))
+                                                       scan_codecs=self._needs_scan(session),
+                                                       session_id=session.get("id"), channel_id=session.get("channel_id"),
+                                                       platform_id=session.get("platform"))
         return status, "다시 마무리: " + detail, out
 
     @staticmethod
@@ -470,11 +586,25 @@ class Finalizer:
 
     async def finalize_file(self, part: Path, final: Path, settings, expected: float | None = None,
                             source_is_raw: bool = False, audio: Path | None = None,
-                            scan_codecs: bool = True, empty_audio: Path | None = None) -> tuple[str, str, Path | None]:
+                            scan_codecs: bool = True, empty_audio: Path | None = None,
+                            *, reservation: Reservation | None = None,
+                            session_id: int | None = None, channel_id: str | None = None,
+                            platform_id: str | None = None) -> tuple[str, str, Path | None]:
         """source_is_raw면 part는 이미 남겨 둔 원본(`.raw.*`)이다. 실패해도 이름을 바꾸지 않는다.
         audio가 있으면 따로 받은 음성 원본이다. 다시 인코딩하지 않고 영상과 합친다.
         empty_audio는 음성을 따로 받기로 했지만 한 조각도 받지 못한 빈 음성 원본이다. 영상만 마무리하고 기록에 경고를 남긴 뒤
         지운다. 서버 종료로 미루면 다음 기동에 같은 판단을 하도록 남겨 둔다."""
+        if reservation is None:
+            async with guard.reserve() as own:
+                return await self.finalize_file(part, final, settings, expected, source_is_raw, audio,
+                                                scan_codecs, empty_audio, reservation=own,
+                                                session_id=session_id, channel_id=channel_id, platform_id=platform_id)
+
+        await asyncio.to_thread(reservation.hold, *(p for p in (part, audio, empty_audio) if p is not None))
+
+        def destination(path: Path) -> Path:
+            return reservation.choose(lambda busy: (free_name(path, busy),))
+
         def drop_empty_audio(done: bool) -> str:
             if empty_audio is None:
                 return ""
@@ -501,10 +631,19 @@ class Finalizer:
             """원본을 `.part`에서 빼서 남긴다. 다음 기동 때 다시 마무리 대상이 되지 않는다."""
             if source_is_raw:
                 return part
-            dst = free_name(part.with_name(f"{stem}.raw{raw_ext}"))
+            def pair(busy: Busy) -> tuple[Path, ...]:
+                def taken(path: Path) -> bool:
+                    if busy(path):
+                        return True
+                    return audio is not None and any(p.exists() or busy(p) for p in raw_audio_paths(path))
+
+                video = free_name(part.with_name(f"{stem}.raw{raw_ext}"), taken)
+                return (video, video.with_suffix(".audio" + audio_ext)) if audio is not None else (video,)
+
+            dst = reservation.choose(pair)
             _link_exclusive(part, dst)
             if audio is not None and audio.exists():
-                a_dst = free_name(part.with_name(f"{os.path.splitext(dst.name)[0]}.audio{audio_ext}"))
+                a_dst = dst.with_suffix(".audio" + audio_ext)
                 _link_exclusive(audio, a_dst)
                 kept_audio.append(a_dst)
             drop_empty_audio(False)  # 원본을 `.part`에서 뺐으니 빈 음성은 다시 볼 일이 없다
@@ -540,28 +679,27 @@ class Finalizer:
             warn_container = ""
         if not settings.remux_enabled and audio is None:
             # 변환을 끄면 원본 그대로 둔다. 확장자는 실제 컨테이너를 따른다.
-            dst = free_name(final if target_ext == raw_ext else final.with_suffix(raw_ext))
+            dst = await asyncio.to_thread(destination, final if target_ext == raw_ext else final.with_suffix(raw_ext))
             await asyncio.to_thread(_link_exclusive, part, dst)
             return "done", "변환 없이 이름만 바꿨습니다" + await asyncio.to_thread(drop_empty_audio, True), dst
 
-        tmp = Path(str(final) + REMUX_SUFFIX)
-        if tmp.exists():
-            tmp.unlink()
+        def temp(busy: Busy) -> tuple[Path]:
+            path = Path(str(final) + REMUX_SUFFIX)
+            return (free_name(path, busy) if busy(path) else path,)
+
+        tmp = await asyncio.to_thread(reservation.choose, temp)
+        copy = ["-c", "copy", "-avoid_negative_ts", "make_zero"]
         if audio is None:
-            args = [self.cfg.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
-                    "-fflags", "+genpts", "-i", str(part),
-                    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero"]
+            inputs = ["-fflags", "+genpts", "-i", str(part), "-map", "0:v:0", "-map", "0:a:0?", *copy]
         else:
             # 변환을 꺼 두었어도 음성을 붙이려면 합쳐야 한다. 다시 인코딩하지 않는다
-            args = [self.cfg.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
-                    "-fflags", "+genpts", "-i", str(part), "-fflags", "+genpts", "-i", str(audio),
-                    "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-avoid_negative_ts", "make_zero"]
+            inputs = ["-fflags", "+genpts", "-i", str(part), "-fflags", "+genpts", "-i", str(audio),
+                      "-map", "0:v:0", "-map", "1:a:0", *copy]
             size += _size(audio)
         if target_ext == ".mp4":
-            args += ["-movflags", "+faststart"]
-        args += ["-f", FORMATS.get(target_ext, "mp4"), str(tmp)]
+            inputs += ["-movflags", "+faststart"]
+        inputs += ["-f", FORMATS.get(target_ext, "mp4"), str(tmp)]
         remux_limit = max(REMUX_TIMEOUT, scaled_timeout(size, 3600.0, REMUX_PER_GIB))
-        rc, _, err = await self._run(args, remux_limit, low_priority=settings.finalize_low_priority)
 
         def fail(reason: str) -> tuple[str, str, Path | None]:
             try:
@@ -573,29 +711,45 @@ class Finalizer:
             kept = keep_raw()
             return "failed", f"{reason}. 원본 보존: {kept_text(kept)}", kept
 
-        if rc != 0:
-            return await asyncio.to_thread(fail, f"변환 실패 rc={rc}: {err.strip()[-200:]}")
-        if not tmp.exists():
-            return await asyncio.to_thread(fail, "변환 결과 파일이 없습니다")
-        out = await self.probe(tmp, timeout=scaled_timeout(size, PROBE_TIMEOUT, RESULT_PROBE_PER_GIB))
-        if not out.ok or not out.has_video or not out.duration:
-            return await asyncio.to_thread(fail, f"변환 결과 검증 실패({out.detail or '영상·길이 없음'})")
-        if audio is not None and not out.has_audio:
-            return await asyncio.to_thread(fail, "변환 결과 검증 실패(음성 스트림 없음)")
-        if src.video_codec and out.video_codec and src.video_codec != out.video_codec:
-            return await asyncio.to_thread(
-                fail, f"변환 결과의 영상 코덱이 원본과 다릅니다(원본 {codec_mod.label(src.video_codec)}, 결과 {codec_mod.label(out.video_codec)})")
-        # 따로 받은 음성을 붙였으면 결과의 영상 길이로 잰다. 음성이 더 길면 파일 길이는 음성을 따르지만(뒤에 음성만 남음)
-        # 그것은 아래 길이 차 경고로 알린다. 따라잡는 도중 멈추면 음성이 한 번에 받는 상한만큼 앞설 수 있다
-        length = out.video_duration if audio is not None and out.video_duration else out.duration
-        ok = expected is not None and within_tolerance(length, expected)
+        # ffmpeg는 MPEG-TS의 시각이 10초 넘게 뛰면 시계가 바뀐 것으로 보고 당겨 붙인다. 조각이 빠진 자리도 그렇게
+        # 줄어들어 길이가 맞지 않으므로 빈자리를 남기고 한 번 더 만든다. 따로 받은 음성은 빈자리를 무음으로 채워
+        # 두었으므로(aac.py) 처음부터 남긴다. 시계가 정말 바뀐 자리는 어느 쪽이든 당겨 붙는다(한 시간을 넘거나 뒤로 간다)
+        keep_holes = ["-dts_delta_threshold", str(int(MAX_HOLE))]
+        plans = [[]] if raw_ext != ".ts" else [[], keep_holes] if audio is None else [keep_holes]
         measured = None
-        if not ok:
-            measured = await self.scan_duration(part, size)
+        for i, plan in enumerate(plans):
+            if tmp.exists():
+                tmp.unlink()
+            rc, _, err = await self._run([self.cfg.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n", *plan, *inputs],
+                                         remux_limit, low_priority=settings.finalize_low_priority)
+            if rc != 0:
+                return await asyncio.to_thread(fail, f"변환 실패 rc={rc}: {err.strip()[-200:]}")
+            if not tmp.exists():
+                return await asyncio.to_thread(fail, "변환 결과 파일이 없습니다")
+            out = await self.probe(tmp, timeout=scaled_timeout(size, PROBE_TIMEOUT, RESULT_PROBE_PER_GIB))
+            if not out.ok or not out.has_video or not out.duration:
+                return await asyncio.to_thread(fail, f"변환 결과 검증 실패({out.detail or '영상·길이 없음'})")
+            if audio is not None and not out.has_audio:
+                return await asyncio.to_thread(fail, "변환 결과 검증 실패(음성 스트림 없음)")
+            if src.video_codec and out.video_codec and src.video_codec != out.video_codec:
+                return await asyncio.to_thread(
+                    fail, f"변환 결과의 영상 코덱이 원본과 다릅니다(원본 {codec_mod.label(src.video_codec)}, 결과 {codec_mod.label(out.video_codec)})")
+            # 따로 받은 음성을 붙였으면 결과의 영상 길이로 잰다. 음성이 더 길면 파일 길이는 음성을 따르지만(뒤에 음성만 남음)
+            # 그것은 아래 길이 차 경고로 알린다. 따라잡는 도중 멈추면 음성이 한 번에 받는 상한만큼 앞설 수 있다
+            length = out.video_duration if audio is not None and out.video_duration else out.duration
+            if expected is not None and within_tolerance(length, expected):
+                break
             if measured is None:
-                measured = src.duration
-            ok = measured is not None and within_tolerance(length, measured)
-        if not ok:
+                measured = await self.scan_duration(part, size, session_id=session_id, channel_id=channel_id,
+                                                    platform_id=platform_id)
+                if measured is None:
+                    measured = src.duration
+            if measured is not None and within_tolerance(length, measured):
+                break
+            if i + 1 < len(plans) and not self.closing:
+                log.info("변환 결과의 길이가 달라 시각이 뛰는 자리를 다르게 다뤄 다시 변환한다: 결과 %.1f초", length,
+                         extra={"event": "remux_retry"})
+                continue
             want = measured if measured is not None else expected
             return await asyncio.to_thread(
                 fail, f"길이 불일치: 결과 {length:.1f}초, 원본 {want:.1f}초" if want is not None
@@ -609,7 +763,7 @@ class Finalizer:
             log.warning("영상과 음성 길이가 다르다: 영상 %.1f초, 음성 %.1f초", out.video_duration, out.audio_duration,
                         extra={"event": "av_length_mismatch"})
         merged = ", 음성 합침" if audio is not None else ""
-        dst = free_name(final)
+        dst = await asyncio.to_thread(destination, final)
         await asyncio.to_thread(_link_exclusive, tmp, dst)
         warn += await asyncio.to_thread(drop_empty_audio, True)
         if settings.delete_original:

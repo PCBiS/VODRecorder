@@ -1,9 +1,8 @@
 # 치지직 자동 시청(통나무 파워) 작업기, rootless Podman용. 쓰기 전에 docs/WATCH.md의 경고와 Podman 절을 읽어 주십시오.
-# compose.watch.yaml과 함께 쓰지 않고 그 대신 씁니다. 이미지는 podman build로 먼저 만듭니다(docs/WATCH.md).
+# compose.yaml, compose.podman.yaml에 덧붙입니다. compose.watch.yaml과 함께 쓰지 않고 그 대신 씁니다. 이미지는 podman build로 먼저 만듭니다(docs/WATCH.md).
 # 이미지에 재배포할 수 없는 Google Chrome이 들어갑니다. 빌드한 이미지를 공개 레지스트리에 올리지 마십시오.
 services:
-  vodrecorder:
-    userns_mode: "keep-id:uid=10001,gid=10001"
+  chzzk:
     environment:
       SSALMUK_WORKER_QUEUE: /watchq
     volumes:

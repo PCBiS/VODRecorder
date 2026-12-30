@@ -320,7 +320,7 @@ def _check_cookies(values: dict[str, str]) -> None:
 
 def check_target(cfg: AppConfig) -> None:
     """이미 쓰고 있는 데이터 폴더에는 덮어쓰지 않는다."""
-    from .recording.engine import InstanceLock
+    from .core.locks import InstanceLock
 
     if InstanceLock.held(cfg.lock_path):
         raise MigrationError("서버(web·serve)가 이 데이터 폴더로 돌고 있습니다. 멈춘 뒤 다시 하십시오")

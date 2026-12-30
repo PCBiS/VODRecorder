@@ -44,17 +44,30 @@ function leavingPage() {
 // 로그인 화면으로는 한 번만 넘어간다. 한 번의 주기 조회에서 401이 여럿 와도 이동은 하나다.
 // 비밀번호를 바꾸는 동안에는 붙잡아 둔다: 바꾸는 순간 세션이 끊겨 다른 조회가 401을 받는데,
 // 그때 넘어가면 안내 문구를 보여 주지 못하고 채워진 폼 때문에 미저장 확인창까지 뜬다
-let loginLeaving = false;
+let redirecting = false;
+let platformOff = false;
 let loginHeld = false;
 let loginWanted = false;
 
 function goLogin() {
   if (loginHeld) { loginWanted = true; return; }
-  if (loginLeaving) return;
-  loginLeaving = true;
-  setTimeout(() => { loginLeaving = false; }, 3000); // 미저장 확인창에서 머물기를 고르면 다음 401에 다시 묻는다
+  redirectOnce(lrHub("/login"));
+}
+
+function redirectOnce(path) {
+  if (redirecting) return;
+  redirecting = true;
+  setTimeout(() => { redirecting = false; }, 3000); // 미저장 확인창에서 머물기를 고르면 다음 401에 다시 묻는다
   leavingPage();
-  location.replace("/login");
+  location.replace(path);
+}
+
+// 꺼진 플랫폼의 미저장 확인창에서 머물러도 주기 조회나 뒤늦은 답으로 다시 옮기지 않는다.
+function onPlatformOff() {
+  if (platformOff || !hubPrefix()) return;
+  platformOff = true;
+  stopRefresh();
+  redirectOnce(lrHub("/"));
 }
 
 function holdLogin() {
@@ -73,12 +86,11 @@ function stopRefresh() {
   timer = null;
 }
 
-// own401: 이 요청의 401은 세션 만료가 아니라 요청의 답이다(현재 비밀번호가 틀림). 넘어가지 않고 오류로 돌려준다
-async function api(method, path, body, opts) {
+async function rawApi(method, url, body, opts) {
   const headers = {};
   if (method !== "GET") headers["X-CSRF-Token"] = csrf;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const resp = await fetch(path, {
+  const resp = await fetch(url, {
     method, headers, credentials: "same-origin", body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (resp.status === 401 && !(opts && opts.own401)) { goLogin(); throw new Error("로그인이 필요합니다"); }
@@ -88,12 +100,18 @@ async function api(method, path, body, opts) {
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 409 && data?.code === "platform_off") onPlatformOff();
     const err = new Error(data.error || data.detail || `요청 실패 (${resp.status})`);
     err.status = resp.status;
     err.data = data; // 중복 거부의 영상 제목
     throw err;
   }
   return data;
+}
+
+// own401: 이 요청의 401은 세션 만료가 아니라 요청의 답이다(현재 비밀번호가 틀림). 넘어가지 않고 오류로 돌려준다
+function api(method, path, body, opts) {
+  return rawApi(method, lrUrl(path), body, opts);
 }
 
 async function act(fn, okMessage) {
@@ -391,8 +409,13 @@ function createRowMenu(id) {
 //   load(): 화면을 열 때 읽기 / tick(): 주기 갱신(없으면 갱신하지 않음) / bind(): 시작할 때 한 번(로그인한 화면만)
 //   leave(next): 다른 화면으로 가기 전(거짓이면 머문다) / enter(again): 열기 전(거짓이면 다시 읽지 않는다)
 //   hash(): 주소의 #뒤 / fromHash(part, viaHashChange): #이름/part로 열 때 / hashChange(part): 그 화면에 있는 채 #이 바뀔 때
-//   ownsDisk: 그 화면이 여유 공간을 함께 갱신한다. 보기 전용 모드에서 여는 화면은 VIEW_ONLY_TABS(중심부)뿐이다
+//   ownsDisk: 그 화면이 여유 공간을 함께 갱신한다. 보기 전용 모드에서 여는 탭은 역할별 시작 규격이 정한다
 const VIEWS = {};
+const ROLE_BOOT = new Map();
+
+function registerRoleBoot(role, spec) {
+  ROLE_BOOT.set(role, spec);
+}
 let extensionsInfo = null; // GET /api/extensions(로그인한 화면만)
 const BACKGROUND = []; // 화면과 상관없이 주기마다 하는 일 [{ fn, viewOnly }]
 
@@ -441,7 +464,7 @@ async function show(view, opts = {}) {
   const spec = VIEWS[view];
   history.replaceState(null, "", (viewOnly ? "?view=1" : location.pathname) + (spec.hash ? spec.hash() : `#${view}`));
   if (spec.enter && spec.enter(again) === false) return; // 고치던 값을 다시 읽어 덮지 않는다
-  spec.load();
+  return spec.load();
 }
 
 // 주소의 #메뉴 또는 #settings/탭을 읽는다(새로고침·링크로 연 경우)
@@ -553,12 +576,10 @@ function bindCommon() {
   for (const spec of Object.values(VIEWS)) if (spec.bindCommon) spec.bindCommon();
 }
 
-const VIEW_ONLY_TABS = ["channels", "history"];
-
-async function bootViewOnly(guide) {
-  // 보기 전용: 채널 카드와 기록만 보이고 조작·다른 탭·로그아웃은 숨긴다. 서버도 같은 경로를 거부한다
+async function bootViewOnly(guide, spec) {
+  // 보기 전용: 역할이 허용한 탭만 열고 로그아웃은 숨긴다.
   viewOnly = true;
-  const tabs = VIEW_ONLY_TABS.filter((name) => VIEWS[name]);
+  const tabs = spec.viewOnlyTabs.filter((name) => VIEWS[name]);
   document.body.classList.add("view-only");
   $("view-only-text").textContent = guide;
   $("view-only-banner").hidden = false;
@@ -570,11 +591,12 @@ async function bootViewOnly(guide) {
   $("who").textContent = "보기 전용";
   bindCommon();
   const first = location.hash.slice(1);
-  show(tabs.includes(first) ? first : "channels");
+  const opening = show(tabs.includes(first) ? first : spec.firstView);
+  if (spec.waitForFirstLoad) await opening;
   timer = setInterval(async () => {
     if (document.hidden) return;
-    const m = await fetch("/api/mode", { credentials: "same-origin" }).then((r) => r.json()).catch(() => null);
-    if (m && m.mode !== "view") { location.replace("/login"); return; } // 계정이 생기면 로그인으로
+    const m = await fetch(lrHub("/api/mode"), { credentials: "same-origin" }).then((r) => r.json()).catch(() => null);
+    if (m && m.mode !== "view") { location.replace(lrHub("/login")); return; } // 계정이 생기면 로그인으로
     tick();
   }, REFRESH_MS);
 }
@@ -604,29 +626,94 @@ function addExtensionPlaces(ui) {
   }
 }
 
-async function boot() {
-  const mode = await fetch("/api/mode", { credentials: "same-origin" }).then((r) => r.json());
-  setDisplay(mode.display); // 첫 화면을 그리기 전에 화면 모양을 받는다
-  if (mode.mode === "view") { await bootViewOnly(mode.guide); return; }
-  applyPasswordRule(mode.password);
-  const session = await api("GET", "/api/session");
-  csrf = session.csrf;
-  $("who").textContent = session.username;
-  if (session.version) { $("app-version").textContent = `v${session.version}`; $("app-version").hidden = false; } //
+function hubPrefix() {
+  const node = $("lr-prefix");
+  return String((node && node.getAttribute("content")) || "");
+}
+
+// 물린 플랫폼 화면은 허브 /api/mode의 display 대신 자기 설정의 날짜·시각 모양을 받아 쓴다
+async function loadAttachedDisplay() {
+  if (!hubPrefix()) return;
+  try {
+    const data = await api("GET", "/api/display", undefined, { own401: true });
+    if (data && data.display) setDisplay(data.display);
+  } catch (e) { /* 실패하면 /api/mode의 값을 그대로 쓴다 */ }
+}
+
+// 물린 플랫폼 화면 위쪽에 허브의 홈과 다른 플랫폼으로 옮겨 가는 전환 줄을 그린다
+async function loadPlatformSwitcher() {
+  const prefix = hubPrefix();
+  if (!prefix) return;
+  try {
+    const resp = await fetch(lrHub("/api/platforms"), { credentials: "same-origin" });
+    if (!resp.ok) return;
+    const data = await resp.json().catch(() => null);
+    const list = data && Array.isArray(data.platforms) ? data.platforms : null;
+    if (!list) return;
+    const topbar = document.querySelector(".topbar");
+    if (!topbar) return;
+    const old = document.querySelector("nav.platform-switcher"); // 화면 문서에 없는, 여기서 만드는 요소다
+    if (old) old.remove();
+    const nav = el("nav", { id: "platform-switcher", class: "platform-switcher", "aria-label": "플랫폼 전환" },
+      el("a", { class: "switcher-link", href: lrHub("/"), text: "홈" }));
+    for (const p of list) {
+      const target = String(p.prefix || "");
+      const label = String(p.name || p.id || "");
+      if (!label) continue;
+      if (target === prefix) {
+        nav.append(el("span", { class: "switcher-current", "aria-current": "page", text: label }));
+      } else if (p.open !== false && /^\/p\/[a-z][a-z0-9_]{0,31}$/.test(target)) {
+        nav.append(el("a", { class: "switcher-link", href: `${target}/`, text: label }));
+      }
+    }
+    topbar.before(nav);
+  } catch (e) { /* 읽기에 실패하면 줄을 그리지 않는다 */ }
+}
+
+async function preparePlatform(isViewOnly) {
+  await Promise.all([loadAttachedDisplay(), loadPlatformSwitcher()]);
+  if (isViewOnly || platformOff) return;
   const info = await api("GET", "/api/platforms");
   platforms = Array.isArray(info.platforms) ? info.platforms : [];
   defaultPlatform = info.default || (platforms[0] && platforms[0].id) || null;
   // 확장 목록(설정 > 일반의 공통·플랫폼별 탭)과 켜진 확장의 탭·설정 묶음 자리
   extensionsInfo = await api("GET", "/api/extensions");
   addExtensionPlaces(extensionsInfo && extensionsInfo.ui);
+}
+
+const VIEW_ONLY_TABS = ["channels", "history"];
+const PLATFORM_BOOT = {
+  firstView: "channels",
+  viewOnlyTabs: VIEW_ONLY_TABS,
+  prepare: preparePlatform,
+};
+
+async function boot() {
+  const spec = ROLE_BOOT.get(document.body.dataset.role) || PLATFORM_BOOT;
+  currentView = spec.firstView;
+  const mode = await fetch(lrHub("/api/mode"), { credentials: "same-origin" }).then((r) => r.json());
+  setDisplay(mode.display); // 첫 화면을 그리기 전에 화면 모양을 받는다
+  if (mode.mode === "view") {
+    if (spec.prepare) await spec.prepare(true);
+    if (!platformOff) await bootViewOnly(mode.guide, spec);
+    return;
+  }
+  applyPasswordRule(mode.password);
+  const session = await rawApi("GET", lrHub("/api/session"));
+  csrf = session.csrf;
+  $("who").textContent = session.username;
+  if (session.version) { $("app-version").textContent = `v${session.version}`; $("app-version").hidden = false; } //
+  if (spec.prepare) await spec.prepare(false);
+  if (platformOff) return;
   for (const spec of Object.values(VIEWS)) if (spec.bind) spec.bind(); // 화면마다 단추·폼을 묶는다(등록 순서)
 
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", (ev) => show(tab.dataset.view, { trigger: ev.currentTarget }));
-  $("logout").addEventListener("click", async () => { await act(() => api("POST", "/api/logout")); goLogin(); });
+  $("logout").addEventListener("click", async () => { await act(() => rawApi("POST", lrHub("/api/logout"))); goLogin(); });
   bindCommon();
 
   const first = viewFromHash();
-  show(VIEWS[first] ? first : "channels");
+  const opening = show(VIEWS[first] ? first : spec.firstView);
+  if (spec.waitForFirstLoad) await opening;
   // 주소창에서 #settings/알림처럼 바꾸면 그 화면(과 그 안의 탭)으로 간다
   window.addEventListener("hashchange", async () => {
     const [view, ...rest] = location.hash.slice(1).split("/");
@@ -663,20 +750,24 @@ function loadScript(src) {
 }
 
 async function start() {
-  for (const href of metaList("lr-styles")) document.head.appendChild(el("link", { rel: "stylesheet", href }));
+  for (const href of metaList("lr-styles")) document.head.appendChild(el("link", { rel: "stylesheet", href: lrUrl(href) }));
   // 불러온 파일이 맨 위에서 오류를 내면(이전 빌드의 파일 등) 거기서 멈춘다. 안내는 boot.js가 이미 띄웠다
   let loadError = null;
   const onError = (event) => { loadError = loadError || event.error || new Error(event.message); };
   window.addEventListener("error", onError);
   try {
     for (const src of metaList("lr-scripts")) {
-      await loadScript(src);
+      await loadScript(lrUrl(src));
       if (loadError) throw loadError;
     }
   } finally {
     window.removeEventListener("error", onError);
   }
-  await boot();
+  try {
+    await boot();
+  } catch (e) {
+    if (!platformOff || e.status !== 409 || e.data?.code !== "platform_off") throw e;
+  }
 }
 
 // 시작이 실패하면 boot.js가 본문 자리에 고정 안내를 보인다. 오류 내용은 콘솔에만 남긴다

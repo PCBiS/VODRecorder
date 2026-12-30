@@ -27,11 +27,11 @@
 - Docker 28 이상과 Docker Compose. rootless Podman은 아래 [Podman](#podman) 절을 따라 주십시오.
 - 비특권 user namespace를 허용하는 호스트(Chrome 샌드박스). 컨테이너 안에서 이 기능을 열어 주므로 호스트 커널을 최신으로 유지해 주십시오.
 - 작업기에 메모리 1.5GB 정도, CPU 2개, 이미지에 디스크 2GB 정도. 360p로 하루 종일 시청하면 약 7.5GB를 내려받습니다. CPU가 1개인 호스트에서는 compose 파일의 `cpus`를 1로 낮춰야 컨테이너가 뜹니다.
-- 컨테이너로 돌리는 녹화기 0.4.1 이상. pipx로 직접 설치한 녹화기에서는 쓸 수 없습니다.
+- 컨테이너로 돌리는 녹화기 0.5.0 이상(허브와 치지직). pipx로 직접 설치한 녹화기에서는 쓸 수 없습니다.
 
 ## 설치 (Docker)
 
-녹화기와 작업기의 판이 같아야 합니다. 저장소를 받아 그 폴더에서 진행합니다.
+녹화기와 작업기의 판이 같아야 합니다. 저장소를 받아 그 폴더에서 진행합니다. 녹화기를 설치할 때 만든 `.env`와 자료 폴더(`vodrecorder`, `recordings`)도 그 폴더에 있어야 합니다.
 
 1. 작업기 이미지 두 개를 빌드합니다.
 
@@ -47,7 +47,7 @@
    mkdir -m 700 watchq watch-data && sudo chown 10001:10001 watchq watch-data
    ```
 
-3. 녹화가 없는 시간에 띄웁니다. 녹화기 설정이 바뀌므로 녹화기 컨테이너가 다시 만들어집니다.
+3. 녹화가 없는 시간에 띄웁니다. 치지직 컨테이너가 다시 만들어집니다.
 
    ```sh
    docker compose -f compose.yaml -f compose.watch.yaml up -d
@@ -63,7 +63,7 @@
    ```
 
 5. 화면의 쿠키 탭에 치지직 쿠키를 저장합니다. 이미 있으면 그대로 씁니다.
-6. 설정 > 일반 > 치지직의 "이 플랫폼의 확장"에서 **시청**을 켜고 녹화기를 다시 시작합니다(`docker compose -f compose.yaml -f compose.watch.yaml restart vodrecorder`). 이때부터 시청을 시작합니다.
+6. 설정 > 일반 > 치지직의 "이 플랫폼의 확장"에서 **시청**을 켜고 치지직 컨테이너를 다시 시작합니다(`docker compose -f compose.yaml -f compose.watch.yaml restart chzzk`). 이때부터 시청을 시작합니다.
 
 확장을 켜기 전에도 작업기 컨테이너는 떠 있지만 설정을 기다리기만 합니다. 쿠키를 받지 않고 Chrome으로 방송을 열지도 않습니다.
 
@@ -87,7 +87,7 @@
    docker compose -f compose.yaml -f compose.watch.yaml stop ssalmuk-worker
    ```
 
-2. 설정에서 시청 확장을 끕니다. 그다음 두 컨테이너를 지우고 녹화기를 원래 구성으로 다시 만듭니다(녹화가 없는 시간에 합니다).
+2. 설정에서 시청 확장을 끕니다. 그다음 두 컨테이너를 지우고 치지직 컨테이너를 원래 구성으로 다시 만듭니다(녹화가 없는 시간에 합니다).
 
    ```sh
    docker compose -f compose.yaml -f compose.watch.yaml rm -sf ssalmuk-worker ssalmuk-proxy
@@ -128,11 +128,10 @@ rootless Podman에서는 `compose.watch.yaml` 대신 `compose.watch.podman.yaml`
 podman build --pull=newer --build-arg REFRESH=$(date +%Y%m%d) -f Dockerfile.ssalmuk -t localhost/vodrecorder-watch:local .
 podman build --pull=newer --build-arg REFRESH=$(date +%Y%m%d) -f Dockerfile.ssalmuk-proxy -t localhost/vodrecorder-watch-proxy:local .
 mkdir -m 700 watchq watch-data                  # 내 계정 소유로 둡니다. chown하지 않습니다
-podman compose -f compose.yaml -f compose.watch.podman.yaml up -d
+podman compose -f compose.yaml -f compose.podman.yaml -f compose.watch.podman.yaml up -d
 ```
 
-- 이 파일은 녹화기에도 `keep-id`를 줍니다. `data`, `logs`, `recordings`가 내 계정 소유가 아니면 녹화기가 쓰지 못합니다.
-- SELinux를 쓰는 호스트에서는 `compose.yaml`의 `data`, `logs`, `recordings` 볼륨에도 `:z`나 라벨이 필요합니다. 녹화 파일이 많으면 `:z`의 라벨 바꾸기가 오래 걸립니다.
+- `compose.podman.yaml`이 허브와 플랫폼에 `keep-id`를 줍니다. `vodrecorder`, `recordings` 폴더가 내 계정 소유가 아니면 쓰지 못합니다. SELinux 라벨도 그 파일의 안내대로 맞춥니다.
 - `watchq`는 두 컨테이너가 함께 쓰므로 `:z`입니다. `:Z`로 바꾸면 한쪽이 읽지 못합니다.
 - 설치 4번 점검은 `podman exec <작업기 컨테이너> python -m ssalmuk_worker.selfcheck`로 합니다. `compose run`으로 새 컨테이너를 띄우면 SELinux 호스트에서 `watch-data`의 라벨이 바뀌어 돌고 있던 작업기가 자료를 읽지 못합니다.
 - Podman의 내부 망에는 호스트 쪽 주소가 남습니다. Chrome은 정책으로 프록시만 쓰지만, 작업기 안의 다른 프로세스는 호스트에서 모든 주소로 연 포트에 닿을 수 있습니다. 호스트 방화벽으로 막아 두기를 권합니다.

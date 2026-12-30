@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
+from . import badges
 from .protocol import Channel, regular
 
 PUBLISH_LOCK = threading.Lock()
@@ -68,12 +69,15 @@ def record(channel, show, raw, recent, now):
     if fields is None:
         return None
     event, uid, nick, text, hidden, at = fields
-    return dict(schemaVersion=1, recordedAt=iso(now), messageAt=at,
+    row = dict(schemaVersion=1, recordedAt=iso(now), messageAt=at,
                 streamer=dict(channelId=channel.channel_id, name=channel.name),
                 broadcast=dict(sessionId=show.session, liveId=show.session, title=show.title,
                                openedAt=show.opened, kind=show.kind),
                 event=event, user=dict(id=uid, nickname=nick), message=text, hidden=hidden,
                 recent=recent, extras=obj(raw.get("extras")))
+    if found := badges.collect(obj(raw.get("profile")) or {}):
+        row["badges"] = found
+    return row
 
 
 def append(root, name, filename, data):
@@ -100,6 +104,23 @@ PRIME_TAIL = 8 * 1024 * 1024
 SEEN_LIMIT = 5000
 
 
+def first_row(directory, name):
+    """The first record of an original or its packed copy. None when it cannot be read as a record."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        regular(fd)
+        try:
+            if name.endswith(".gz"):
+                with gzip.GzipFile(fileobj=stream) as uncompressed:
+                    line = uncompressed.readline(PRIME_TAIL)
+            else:
+                line = stream.readline(PRIME_TAIL)
+            row = json.loads(line)
+        except (EOFError, zlib.error, gzip.BadGzipFile, ValueError, RecursionError):  # 깨진 압축본. 판단은 append가 한다
+            return None
+    return row if isinstance(row, dict) else None
+
+
 def file_session(folder, filename):
     try:
         directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -108,23 +129,36 @@ def file_session(folder, filename):
     try:
         for suffix in ("", ".gz"):
             try:
-                fd = os.open(filename + suffix, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                row = first_row(directory, filename + suffix)
             except FileNotFoundError:
                 continue
-            with os.fdopen(fd, "rb") as stream:
-                regular(fd)
-                if suffix:
-                    with gzip.GzipFile(fileobj=stream) as uncompressed:
-                        line = uncompressed.readline(PRIME_TAIL)
-                else:
-                    line = stream.readline(PRIME_TAIL)
             try:
-                broadcast = json.loads(line)["broadcast"]
-                return str(broadcast["sessionId"])
-            except (KeyError, TypeError, ValueError, RecursionError):
+                return str(row["broadcast"]["sessionId"])
+            except (KeyError, TypeError):
                 return None
-    except (EOFError, zlib.error):  # 깨진 압축본. 판단은 append가 한다
+    finally:
+        os.close(directory)
+    return None
+
+
+OWNER_FILES = 5
+
+
+def folder_owner(folder):
+    """Channel ID in the newest readable original of a folder. None when nothing there tells."""
+    try:
+        directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
         return None
+    try:
+        names = sorted((n for n in os.listdir(directory) if n.endswith((".jsonl", ".jsonl.gz"))), reverse=True)
+        for name in names[:OWNER_FILES]:
+            try:
+                return str(first_row(directory, name)["streamer"]["channelId"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    except OSError:
+        pass
     finally:
         os.close(directory)
     return None
@@ -163,17 +197,17 @@ def tail_lines(directory, name):
     return lines
 
 
-def line_key(line):
+def line_key(line, channel_id):
     try:
         row = json.loads(line)
-        if not (isinstance(row, dict) and isinstance(row["user"], dict)):
+        if not (isinstance(row, dict) and isinstance(row["user"], dict)) or row["streamer"]["channelId"] != channel_id:
             return None
         uid, nick = row["user"].get("id"), row["user"]["nickname"]
         if not (isinstance(uid, str | None) and isinstance(nick, str) and isinstance(row["messageAt"], str)
                 and isinstance(row["message"], str) and isinstance(row["event"], str)):
             return None
         return dedupe_key(row)
-    except (ValueError, KeyError, RecursionError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         return None
 
 
@@ -187,8 +221,20 @@ class Archive:
         self.output = None
         self.primed = 0
         clean = re.sub(r"[^\w.-]+", "_", unicodedata.normalize("NFKC", channel.name))
-        self.name = clean.strip("-_.")[:80] or "unknown"
+        self.base = clean.strip("-_.")[:80] or "unknown"
+        self.name = self.claim()
         self.prime()
+
+    def claim(self):
+        """Two channels can have the same display name. A folder that holds another channel's originals is
+        left alone and the channel ID is added to the name. Once a channel has its own folder it stays there."""
+        ident = self.channel.channel_id
+        names = (self.base, f"{self.base}_{ident[:8]}", f"{self.base}_{ident}")
+        owners = [folder_owner(self.root / name) for name in names]
+        for wanted in (ident, None):
+            if wanted in owners:
+                return names[owners.index(wanted)]
+        return names[-1]
 
     def prime(self):
         """Fill the duplicate list from the newest records on disk so a restart does not store them again."""
@@ -211,7 +257,7 @@ class Archive:
                     lines = tail_lines(directory, name)
                 except (OSError, ValueError):
                     continue
-                keys.extend(k for k in map(line_key, lines) if k is not None)
+                keys.extend(k for k in (line_key(line, self.channel.channel_id) for line in lines) if k is not None)
             for key in keys[-SEEN_LIMIT:]:
                 if key not in self.seen:
                     self.order.append(key)
@@ -242,6 +288,7 @@ class Archive:
             if self.output and self.output[0] == output_key:
                 filename = self.output[1]
             else:
+                self.name = self.claim()  # 같은 이름의 채널이 그사이 먼저 폴더를 만들었을 수 있다
                 filename = f"{stamp}_{self.name}_{show.kind}.jsonl"
                 existing = file_session(self.root / self.name, filename)
                 if existing is not None and existing != show.session:

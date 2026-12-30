@@ -18,11 +18,13 @@ import logging
 import math
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from ..core import link
 from .access import KEY_NONE, KEY_OPERATE
 from .auth import client_address, limit_key
 
@@ -61,6 +63,22 @@ class RateLimiter:
             return max(1.0, q[0] + self.window - now)
         q.append(now)
         return None
+
+    def wait(self, key_id: str, kind: str, pending: int = 0) -> float:
+        """세지 않고 본다: 지금 자리가 있으면 0, 없으면 기다릴 초. pending은 아직 끝나지 않은(셈에 들지 않은) 요청 수다."""
+        now = self.clock()
+        q = self._seen.setdefault((key_id, kind), deque())
+        while q and q[0] <= now - self.window:
+            q.popleft()
+        over = len(q) + max(0, pending) - self.limits[kind]
+        if over < 0:
+            return 0.0
+        # 자리가 나려면 가장 오래된 것부터 over+1개가 창을 벗어나야 한다. 진행 중인 것이 끼면 언제 날지 모른다(가장 짧게 본다)
+        return max(1.0, q[over] + self.window - now) if over < len(q) else 1.0
+
+    def charge(self, key_id: str, kind: str) -> None:
+        """끝난 요청 하나를 센다(자리를 보지 않는다. 볼 때는 wait)."""
+        self._seen.setdefault((key_id, kind), deque()).append(self.clock())
 
     def forget(self, key_id: str) -> None:
         for kind in self.limits:
@@ -142,8 +160,40 @@ def route_shape(app, scope) -> str:
     return NO_ROUTE
 
 
-async def handle(ctx: "WebContext", request: Request, call_next, value: str, access) -> Response:
-    """관문이 부른다. 키를 확인하고 권한·요청 제한을 본 뒤 경로로 넘긴다."""
+@dataclass(frozen=True)
+class Verdict:
+    """접근 키 요청 하나의 판정. 역할 없는 실행과 허브에 물린 플랫폼이 같은 판정을 쓴다."""
+
+    denied: Response | None  # 권한이 없다(403). 실행하지 않고 차감하지도 않는다
+    missing: bool            # 없는 경로다. 앱에 넘겨 404를 그대로 받는다(차감하지 않는다)
+    kind: str                # 실행하면 차감할 한도의 종류: read 또는 write
+    shape: str               # 경로의 꼴(값을 가린 것)
+
+
+def charge_kind(method: str, path: str) -> str:
+    """실행하면 차감할 한도의 종류. 채팅 MCP의 POST는 읽기로 센다(도구 호출이 모두 POST다)."""
+    return "write" if method not in SAFE_METHODS and path != "/api/chat/mcp" else "read"
+
+
+def judge(app, access, request: Request, key: dict[str, Any]) -> Verdict:
+    method, path = request.method, request.url.path
+    perm = access.key(method, path)
+    shape = route_shape(app, request.scope)
+    kind = charge_kind(method, path)
+    denied: Response | None = None
+    if perm == KEY_NONE and shape == NO_ROUTE:
+        return Verdict(None, True, kind, shape)
+    if perm == KEY_NONE:
+        denied = error(403, NOT_FOR_KEYS)
+    elif (extra := access.key_extra(method, path)) and extra not in key.get("extras", ()):
+        denied = error(403, "채팅 읽기 권한이 필요합니다" if extra == "chat_read" else "덧붙은 권한이 필요합니다")
+    elif perm == KEY_OPERATE and key["scope"] != "operate":
+        denied = error(403, NEED_OPERATE)
+    return Verdict(denied, False, kind, shape)
+
+
+async def verify(ctx, request: Request, value: str) -> dict[str, Any] | Response:
+    """키를 확인한다. 맞으면 키 줄, 아니면 거부 응답(401, 실패가 많으면 429). 틀린 키만 주소별로 센다."""
     settings = await ctx.current_settings()
     addr = client_address(request, settings.trusted_proxies)
     limited = settings.login_limit_enabled
@@ -166,20 +216,37 @@ async def handle(ctx: "WebContext", request: Request, call_next, value: str, acc
         response = error(401, UNAUTHORIZED)
         response.headers["WWW-Authenticate"] = "Bearer"
         return response
-    method, path = request.method, request.url.path
-    perm = access.key(method, path)
-    unsafe = method not in SAFE_METHODS
-    shape = route_shape(ctx.app, request.scope)
-    if perm == KEY_NONE and shape == NO_ROUTE:
-        response: Response = await normalize(await call_next(request))  # 없는 경로(꺼진 확장의 경로 포함)는 404 그대로
-    elif perm == KEY_NONE:
-        response = error(403, NOT_FOR_KEYS)
-    elif path.startswith("/api/chat/") and key.get("chat_read") is not True:
-        response = error(403, "채팅 읽기 권한이 필요합니다")
-    elif perm == KEY_OPERATE and key["scope"] != "operate":
-        response = error(403, NEED_OPERATE)
+    return key
+
+
+def sent_status(request: Request, status: int) -> int:
+    """요청자가 실제로 받은 상태 코드. 길이를 밝히지 않은 본문이 상한을 넘으면 본문 상한이 413을 먼저 내고 안쪽의 답은 버린다."""
+    return 413 if getattr(request.state, "body_too_large", False) else status
+
+
+def audit(key: dict[str, Any], method: str, shape: str, status: int) -> None:
+    """바꾸는 요청은 한 줄씩 남긴다(본문과 키 값은 남기지 않는다)."""
+    if method not in SAFE_METHODS:
+        log.info("접근 키 요청 %s %s → %s", method, shape, status,
+                 extra={"event": "api_key_request", "key_name": key["name"], "key_prefix": key["prefix"],
+                        "method": method, "route": shape, "status": status})
+
+
+async def handle(ctx: "WebContext", request: Request, call_next, value: str, access) -> Response:
+    """관문이 부른다. 키를 확인하고 권한·요청 제한을 본 뒤 경로로 넘긴다."""
+    key = await verify(ctx, request, value)
+    if isinstance(key, Response):
+        return key
+    method = request.method
+    verdict = judge(ctx.app, access, request, key)
+    shape = verdict.shape
+    response: Response
+    if verdict.missing:
+        response = await normalize(await call_next(request))  # 없는 경로(꺼진 확장의 경로 포함)는 404 그대로
+    elif verdict.denied is not None:
+        response = verdict.denied
     else:
-        wait = ctx.key_rates.take(key["id"], "write" if unsafe and path != "/api/chat/mcp" else "read")
+        wait = ctx.key_rates.take(key["id"], verdict.kind)
         if wait is not None:
             response = error(429, LIMITED)
             response.headers["Retry-After"] = str(int(math.ceil(wait)))
@@ -187,8 +254,37 @@ async def handle(ctx: "WebContext", request: Request, call_next, value: str, acc
             request.state.api_key = key
             response = await normalize(await call_next(request))
     await asyncio.to_thread(ctx.keys.touch, key["id"])
-    if unsafe:
-        log.info("접근 키 요청 %s %s → %s", method, shape, response.status_code,
-                 extra={"event": "api_key_request", "key_name": key["name"], "key_prefix": key["prefix"],
-                        "method": method, "route": shape, "status": response.status_code})
+    audit(key, method, shape, sent_status(request, response.status_code))
+    return response
+
+
+async def handle_forwarded(ctx: "WebContext", request: Request, call_next, identity: dict[str, Any], access) -> Response:
+    """허브가 넘긴 접근 키 요청. 키 확인·실패 제한·사용 기록은 허브가 했다. 여기서는 경로의 권한과 한도만 본다.
+
+    순서는 역할 없는 실행과 같다(같은 `judge`): 없는 경로 404·권한 없음 403 → 허브가 알려 준 남은 대기가 있으면 429 →
+    실행. 실행한 요청에만 차감할 종류를 답 머리글로 돌려준다(허브가 그 키의 한도에서 뺀다). 403·404·429는 차감하지 않는다.
+    """
+    key = {"id": identity["key_id"], "name": identity["key_name"], "prefix": identity["key_prefix"],
+           "scope": identity["key_scope"], "extras": identity.get("key_extras", []),
+           "chat_read": "chat_read" in identity.get("key_extras", ())}
+    verdict = judge(ctx.app, access, request, key)
+    charge = None
+    response: Response
+    if verdict.missing:
+        response = await normalize(await call_next(request))
+    elif verdict.denied is not None:
+        response = verdict.denied
+    else:
+        wait_ms = identity.get("wait_read_ms" if verdict.kind == "read" else "wait_write_ms", 0)
+        if wait_ms > 0:
+            response = error(429, LIMITED)
+            response.headers["Retry-After"] = str(max(1, int(math.ceil(wait_ms / 1000))))
+        else:
+            request.state.api_key = key
+            response = await normalize(await call_next(request))
+            charge = verdict.kind
+    if charge is not None:
+        response.headers[link.HEADER_CHARGE] = charge
+    if verdict.shape != NO_ROUTE:
+        response.headers[link.HEADER_ROUTE] = verdict.shape
     return response

@@ -103,16 +103,20 @@ def _as_dict(value: Any) -> dict:
     return {}
 
 
+def is_hls(value: Any) -> bool:
+    return isinstance(value, str) and value.upper() == "HLS"
+
+
 def pick_hls_path(media: Any) -> str | None:
-    """`mediaId`가 HLS인 항목, 없으면 `protocol`이 HLS인 첫 항목."""
+    """`mediaId`가 HLS인 항목, 없으면 `protocol`이 HLS인 첫 항목. 대소문자는 가리지 않는다."""
     if not isinstance(media, list):
         return None
     items = [m for m in media if isinstance(m, dict) and m.get("path")]
     for m in items:
-        if m.get("mediaId") == "HLS":
+        if is_hls(m.get("mediaId")):
             return str(m["path"])
     for m in items:
-        if m.get("protocol") == "HLS":
+        if is_hls(m.get("protocol")):
             return str(m["path"])
     return None
 
@@ -137,11 +141,11 @@ def parse_tracks(media: Any) -> list[Track]:
         return out
     chosen = None
     for m in media:
-        if isinstance(m, dict) and m.get("mediaId") == "HLS":
+        if isinstance(m, dict) and is_hls(m.get("mediaId")):
             chosen = m
             break
     if chosen is None:
-        chosen = next((m for m in media if isinstance(m, dict) and m.get("protocol") == "HLS"), None)
+        chosen = next((m for m in media if isinstance(m, dict) and is_hls(m.get("protocol"))), None)
     for t in (chosen or {}).get("encodingTrack") or []:
         if not isinstance(t, dict):
             continue
@@ -162,6 +166,8 @@ def parse_live_detail(status_code: int, payload: Any) -> CheckResult:
     """방송 상세 응답을 확인 결과로 바꾼다."""
     if status_code in (404, 410):
         return CheckResult(Verdict.OFFLINE, detail=f"http {status_code}")
+    if status_code == 429:
+        return CheckResult(Verdict.UNKNOWN, detail="http 429", throttled=True)
     if status_code != 200 or not isinstance(payload, dict):
         return CheckResult(Verdict.UNKNOWN, detail=f"http {status_code}")
     content = payload.get("content")
@@ -249,7 +255,8 @@ class ChzzkClient:
         self.allow_http = allow_http
         self.retry = retry or RetryPolicy()
         timeout = httpx.Timeout(self.retry.read_timeout, connect=self.retry.connect_timeout)
-        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                         cookies=httpread.stateless_cookies())
 
     async def lookup_channel(self, query: str, credentials: dict[str, str] | None) -> tuple[str, str]:
         """접점. 치지직 채널은 주소나 ID로만 받으므로 조회할 일이 없다."""
@@ -259,7 +266,7 @@ class ChzzkClient:
         await self._client.aclose()
 
     async def _get_json(self, url: str, cookie_values: dict[str, str] | None, *,
-                        params: dict[str, str] | None = None) -> tuple[int, Any]:
+                        params: dict[str, str] | None = None, retry_limited: bool = True) -> tuple[int, Any]:
         if not host_allowed(url, self.allowed_hosts, self.allow_http):
             raise ApiError("허용하지 않는 호스트")
         delay = self.retry.first_delay
@@ -282,7 +289,7 @@ class ChzzkClient:
                 body = None
             last = (resp.status_code, body)
             error = None
-            if resp.status_code not in RETRY_STATUS:
+            if resp.status_code not in RETRY_STATUS or (resp.status_code == 429 and not retry_limited):
                 break
         if last is None:
             raise ApiError(f"network: {type(error).__name__}")
@@ -296,7 +303,7 @@ class ChzzkClient:
         if not valid_channel_id(channel_id):
             return CheckResult(Verdict.UNKNOWN, detail="bad channel id")
         try:
-            status, body = await self._get_json(live_detail_url(self.api_base, channel_id), cookie_values)
+            status, body = await self._get_json(live_detail_url(self.api_base, channel_id), cookie_values, retry_limited=False)
         except ApiError as e:
             return CheckResult(Verdict.UNKNOWN, detail=str(e))
         return parse_live_detail(status, body)
@@ -342,6 +349,7 @@ class ChzzkClient:
             )
         return Playback(info.hls_url or "", "live", {
             "kind": "live", "url": live_detail_url(self.api_base, channel_id), "live_id": info.live_id,
+            "playback_live_id": info.playback_live_id,
         })
 
     async def time_machine(self, channel_id: str, cookie_values: dict[str, str] | None = None, *,

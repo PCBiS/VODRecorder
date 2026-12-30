@@ -48,12 +48,15 @@ function makeElement(tag, attrs) {
     removeAttribute(k) { delete attrs[k]; },
     querySelector: () => null,
     querySelectorAll: () => [],
+    closest: () => null,
     focus() { base.focused = true; },
     close() {}, showModal() {}, reset() {}, click() { base.dispatch("click"); },
   };
   for (const [k, v] of Object.entries(attrs)) if (k.startsWith("data-")) {
     base.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
   }
+  // 태그를 평평하게 읽는 이 가짜 DOM에서는 폼에 딸린 컨트롤 목록이 비어 있다.
+  if (tag === "form") base.elements = Object.assign([], { namedItem: () => null });
   // 폼의 이름 붙은 칸(form.quality 등)처럼 모르는 속성은 그때 만든 빈 요소로 돌려준다
   return new Proxy(base, {
     get(target, prop) {

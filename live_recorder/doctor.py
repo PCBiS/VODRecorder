@@ -2,18 +2,20 @@
 
 - 파이썬 판, ffmpeg·ffprobe(있는지, 판, 이 도구가 쓰는 구성요소), 플랫폼이 쓰는 외부 도구(플랫폼 모듈이 밝힌다),
   저장 위치의 쓰기 권한과 여유 공간, 포트
+- 역할을 밝히지 않아 실행기로 뜨는 설치본에서는 실행기가 보는 것과 허브·플랫폼마다의 폴더도 본다. 점검은 읽기만 한다
 - 서버를 시작할 때는 꼭 필요한 것(ffmpeg·ffprobe, 저장 위치의 쓰기 권한)만 보고 없으면 뜨지 않는다(`startup_problems`)
 - 플랫폼용 도구가 없어도 서버는 뜬다(그 플랫폼을 켤 때 그 점검이 알린다)
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import socket
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -152,7 +154,14 @@ def _writable(path: Path) -> tuple[bool, str]:
 
 def check_storage(cfg: Any) -> list[Check]:
     out = []
-    for label, path in (("자료 폴더", cfg.data_dir), ("로그 폴더", cfg.log_dir), ("녹화 폴더", cfg.record_root)):
+    places = [("자료 폴더", cfg.data_dir), ("로그 폴더", cfg.log_dir), ("녹화 폴더", cfg.record_root)]
+    if getattr(cfg, "split", False):
+        # 나뉜 방식의 프로세스는 자기 역할 폴더에만 쓴다(컨테이너는 자기 폴더만 붙이고 그 위는 쓸 수 없다).
+        # 허브는 P3-1에서 녹화 폴더에 쓰지 않는다
+        places = [("자료 폴더", cfg.instance_dir), ("로그 폴더", cfg.instance_log_dir)]
+        if cfg.platform:
+            places.append(("녹화 폴더", Path(cfg.record_root) / cfg.platform))
+    for label, path in places:
         ok, how = _writable(Path(path))
         detail = f"{path} — {how}"
         if ok:
@@ -172,15 +181,55 @@ def check_storage(cfg: Any) -> list[Check]:
     return out
 
 
-def check_port(host: str, port: int) -> Check:
+def check_port(host: str, port: int, *, hub_lock: Path | None = None) -> Check:
+    """`hub_lock`은 실행기 점검에서 준다. 실행기처럼 포트를 보고(못 쓰면 뜨지 않으므로 필수), 실행 중인 서버가 쓰는 것은 정상이다."""
+    from .core.locks import InstanceLock
+
+    required = hub_lock is not None
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as s:
         try:
+            if hub_lock:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((host, port))
-        except OSError as e:
-            return Check("포트", False, f"{host}:{port}을(를) 쓸 수 없습니다({e.strerror or e})",
-                         "다른 프로그램이 쓰고 있으면 --port나 LIVE_RECORDER_PORT로 다른 포트를 정해 주십시오", required=False)
-    return Check("포트", True, f"{host}:{port}을(를) 쓸 수 있습니다", required=False)
+        except (OSError, OverflowError) as e:
+            if hub_lock and getattr(e, "errno", None) == errno.EADDRINUSE and InstanceLock.held(hub_lock):
+                return Check("포트", True, f"{host}:{port}은(는) 실행 중인 서버가 쓰고 있습니다", required=required)
+            return Check("포트", False, f"{host}:{port}을(를) 쓸 수 없습니다({getattr(e, 'strerror', None) or e})",
+                         "다른 프로그램이 쓰고 있으면 --port나 LIVE_RECORDER_PORT로 다른 포트를 정해 주십시오", required=required)
+    return Check("포트", True, f"{host}:{port}을(를) 쓸 수 있습니다", required=required)
+
+
+def check_launcher(cfg: Any, host: str, port: int) -> list[Check]:
+    """실행기가 띄우기 전에 보는 것과 자식마다의 폴더. 실행기의 함수를 다시 쓴다."""
+    from . import supervisor
+    from .core import installed
+    from .core.config import ConfigError, check_socket
+
+    names = installed.platforms()
+    out = [Check("설치된 플랫폼", bool(names), ", ".join(names) or "없습니다", "이 프로그램을 다시 설치해 주십시오")]
+
+    def refused(label: str, fn: Any, *args: Any, **kwargs: Any) -> None:
+        try:
+            fn(*args, **kwargs)
+        except (ConfigError, OSError) as e:
+            out.append(Check(label, False, str(e)))
+
+    refused("옛 자료", supervisor.check_legacy, cfg.data_dir)
+    refused("환경변수", supervisor._environment, cfg, names, host, port)
+    parts = [("허브", replace(cfg, hub=True))] + [(n, replace(cfg, platform=n, attached=True)) for n in names]
+    for who, part in parts:
+        out += [replace(c, name=f"{c.name}({who})") for c in check_storage(part)]
+    for name in names:
+        folder = cfg.data_dir / name
+        refused(f"접점 경로({name})", check_socket, str(folder / "link.sock"), directory=False)
+        # 아래 두 함수는 없는 것을 만들므로 이미 있는 것에만 부른다
+        if os.path.lexists(folder / "secrets" / "link-secret"):
+            refused(f"접점 비밀({name})", supervisor._secret, folder)
+        elif os.path.lexists(folder):
+            refused(f"자료 폴더 권한({name})", supervisor._private, folder)
+    out.append(check_port(host, port, hub_lock=cfg.data_dir / "hub" / "instance.lock"))
+    return out
 
 
 def check_python() -> Check:
@@ -191,17 +240,17 @@ def check_python() -> Check:
     return Check("파이썬", True, text)
 
 
-def run(cfg: Any, host: str, port: int) -> tuple[list[Check], int]:
+def run(cfg: Any, host: str, port: int, *, launcher: bool = False) -> tuple[list[Check], int]:
     checks = [check_python()] + check_ffmpeg(cfg.ffmpeg, cfg.ffprobe) + check_platform_tools() + check_storage(cfg)
-    checks.append(check_port(host, port))
+    checks += check_launcher(cfg, host, port) if launcher else [check_port(host, port)]
     bad = [c for c in checks if not c.ok and c.required]
     return checks, (1 if bad else 0)
 
 
-def startup_problems(cfg: Any) -> list[str]:
-    """서버를 시작할 때 꼭 필요한 것. 없으면 그 까닭(경어체) 목록."""
+def startup_problems(cfg: Any, *, tools: bool = True) -> list[str]:
+    """서버를 시작할 때 꼭 필요한 것. 없으면 그 까닭(경어체) 목록. 허브는 녹화 도구 없이 뜬다(tools=False)."""
     problems = []
-    for c in check_ffmpeg(cfg.ffmpeg, cfg.ffprobe, features=False) + check_storage(cfg):
+    for c in (check_ffmpeg(cfg.ffmpeg, cfg.ffprobe, features=False) if tools else []) + check_storage(cfg):
         if not c.ok and c.required:
             problems.append(f"{c.name}: {c.detail}. {c.fix}".rstrip(". ") + ".")
     return problems

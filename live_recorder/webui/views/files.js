@@ -10,6 +10,9 @@ const FILE_FIELDS = {"list": ["root", "path"], "download": ["root", "path"], "do
 let fmInfo = null;
 let fmRoot = null;
 let fmPath = "";
+let fmShownRoot = null;
+let fmShownPath = "";
+let fmListSeq = 0;
 let fmEntries = [];
 let fmAnchor = null; // Shift로 범위를 고를 때의 시작
 const fmSel = new Set(); // 고른 항목의 path
@@ -37,28 +40,38 @@ function fmTry(fn, ...args) {
 
 function fmWritable() { return Boolean(fmInfo) && !fmInfo.readonly; }
 function fmRootInfo(key) { return fmInfo ? fmInfo.roots.find((r) => r.key === key) : null; }
-function fmContext() { return { root: fmRoot, path: fmPath, entries: fmEntries, info: fmInfo }; }
+function fmRootLabel(root) { return root.off ? `${root.label} (꺼짐)` : root.label; }
+function fmContext() { return { root: fmShownRoot ?? fmRoot, path: fmShownPath, entries: fmEntries, info: fmInfo }; }
 function fmSelected() { return fmEntries.filter((e) => fmSel.has(e.path)); }
 function fmGo(path) { fmPath = path; fmSel.clear(); listFiles(); }
 
 async function loadFiles() {
   for (const fn of FM_VIEW) fmTry(fn, fmContext()); // 파일 관리자가 꺼져 있어도 확장의 위쪽 요약은 그린다
-  if (!viewOnly) loadFragmentBundles(); else $("merge-fragments-panel").hidden = true;
+  if (!viewOnly && $("merge-fragments-panel")) {
+    import(lrUrl("/static/views/fragments.js"))
+      .then(({ showFragmentCleanup }) => showFragmentCleanup($("view-files")))
+      .catch((e) => toast(e.message, true));
+  }
   let info = null;
   let why = "";
-  try { info = await api("GET", "/api/files/roots"); } catch (e) { why = e.message; }
+  try {
+    const { settings } = await api("GET", "/api/settings");
+    if (settings.fm_enabled) info = await api("GET", "/api/files/roots");
+    else why = "파일 관리자가 꺼져 있습니다";
+  } catch (e) { why = e.message; }
   const usable = Boolean(info) && info.roots.length > 0;
   $("fm-panel").hidden = !info;
   $("fm-tablewrap").hidden = !usable;
   if (!info) {
-    fmInfo = null; fmEntries = []; fmSel.clear(); $("fm-body").replaceChildren();
+    ++fmListSeq;
+    fmInfo = null; fmShownRoot = null; fmShownPath = ""; fmEntries = []; fmSel.clear(); $("fm-body").replaceChildren();
     $("files-note").textContent = `파일 관리자를 쓸 수 없습니다(${why}). 설정에서 켜십시오`;
     return;
   }
   fmInfo = info;
   const select = $("fm-root");
-  select.replaceChildren(...info.roots.map((r) => el("option", { value: r.key, text: r.label })));
-  if (!usable) { $("files-note").textContent = "허용 루트가 없습니다"; $("fm-body").replaceChildren(); return; }
+  select.replaceChildren(...info.roots.map((r) => el("option", { value: r.key, text: fmRootLabel(r) })));
+  if (!usable) { ++fmListSeq; fmShownRoot = null; fmShownPath = ""; $("files-note").textContent = "허용 루트가 없습니다"; $("fm-body").replaceChildren(); return; }
   if (!info.roots.some((r) => r.key === fmRoot)) { fmRoot = info.roots[0].key; fmPath = ""; fmSel.clear(); }
   select.value = fmRoot;
   $("files-note").textContent = info.readonly ? "읽기 전용" : info.delete_mode === "trash" ? "삭제하면 휴지통(.trash)으로 옮깁니다" : "삭제하면 완전히 지웁니다";
@@ -69,16 +82,21 @@ async function loadFiles() {
 async function listFiles(keepSel) {
   closeFileMenu();
   if (!fmInfo) return;
-  const root = fmRootInfo(fmRoot);
+  const seq = ++fmListSeq;
+  const reqRoot = fmRoot;
+  const reqPath = fmPath;
+  const root = fmRootInfo(reqRoot);
   $("fm-usage").textContent = root && root.usage ? `여유 ${bytes(root.usage.free)} / 전체 ${bytes(root.usage.total)}` : "";
-  const q = new URLSearchParams(fileBody("list", { root: fmRoot, path: fmPath }));
+  const q = new URLSearchParams(fileBody("list", { root: reqRoot, path: reqPath }));
   const data = await act(() => api("GET", `/api/files/list?${q}`));
-  if (!data) return;
-  if (!keepSel || data.path !== fmPath) fmSel.clear();
+  if (!data || seq !== fmListSeq || reqRoot !== fmRoot || (data.root != null && data.root !== reqRoot)) return;
+  if (!keepSel || data.path !== fmShownPath || reqRoot !== fmShownRoot) fmSel.clear();
+  fmShownRoot = data.root != null ? data.root : reqRoot;
+  fmShownPath = data.path;
   fmPath = data.path;
   fmEntries = data.entries;
   for (const p of [...fmSel]) if (!fmEntries.some((e) => e.path === p)) fmSel.delete(p);
-  const crumbs = [el("button", { type: "button", text: root ? root.label : "/", onclick: () => fmGo("") })];
+  const crumbs = [el("button", { type: "button", text: root ? fmRootLabel(root) : "/", onclick: () => fmGo("") })];
   let acc = "";
   for (const part of fmPath ? fmPath.split("/") : []) {
     acc = acc ? `${acc}/${part}` : part;
@@ -196,15 +214,16 @@ function fmCoreActions() {
         }
         return `압축하지 않음 · 총 ${bytes(total)}`;
       },
-      run: (items) => {
+      run: (items, ctx) => {
+        const srcRoot = ctx.root;
         if (!isBatchZip(items)) {
-          const a = el("a", { href: `/api/files/download?${new URLSearchParams(fileBody("download", { root: fmRoot, path: items[0].path }))}`, download: "" });
+          const a = el("a", { href: lrUrl(`/api/files/download?${new URLSearchParams(fileBody("download", { root: srcRoot, path: items[0].path }))}`), download: "" });
           document.body.append(a); a.click(); a.remove();
           return;
         }
         // 숨은 폼 제출로 브라우저 기본 다운로드(진행률 표시, 메모리 버퍼링 없음)에 맡긴다
-        const body = fileBody("download_zip", { root: fmRoot, paths: items.map((x) => x.path) });
-        const form = el("form", { method: "POST", action: "/api/files/download-zip", hidden: true });
+        const body = fileBody("download_zip", { root: srcRoot, paths: items.map((x) => x.path) });
+        const form = el("form", { method: "POST", action: lrUrl("/api/files/download-zip"), hidden: true });
         form.append(el("input", { type: "hidden", name: "root", value: body.root }));
         for (const p of body.paths) form.append(el("input", { type: "hidden", name: "paths", value: p }));
         if (csrf) form.append(el("input", { type: "hidden", name: "csrf_token", value: csrf }));
@@ -289,6 +308,7 @@ async function fmPost(op, values) {
 }
 
 function fmRenameDialog(entry) {
+  const srcRoot = fmShownRoot ?? fmRoot;
   const dot = entry.type === "dir" ? -1 : entry.name.lastIndexOf(".");
   const ext = dot > 0 ? entry.name.slice(dot) : "";
   const input = el("input", { type: "text", spellcheck: "false", maxlength: "255", "aria-label": "새 이름" });
@@ -301,7 +321,7 @@ function fmRenameDialog(entry) {
       const name = input.value.trim() + ext;
       if (!input.value.trim()) return "이름을 적으십시오";
       if (name === entry.name) return true;
-      try { await fmPost("rename", { root: fmRoot, path: entry.path, new_name: name }); } catch (e) { return e.message; }
+      try { await fmPost("rename", { root: srcRoot, path: entry.path, new_name: name }); } catch (e) { return e.message; }
       toast("이름을 바꿨습니다");
       fmSel.clear(); fmSel.add(entry.path.split("/").slice(0, -1).concat(name).join("/"));
       listFiles(true);
@@ -311,41 +331,52 @@ function fmRenameDialog(entry) {
 }
 
 function fmMoveDialog(items) {
-  let destRoot = fmRoot;
-  let destPath = fmPath;
+  const srcRoot = fmShownRoot ?? fmRoot;
+  const srcPath = fmShownPath;
+  let destRoot = srcRoot;
+  let destPath = srcPath;
+  let moveSeq = 0;
   const moving = new Set(items.map((x) => x.path));
-  const rootSel = el("select", { "aria-label": "허용 루트" }, ...fmInfo.roots.map((r) => el("option", { value: r.key, text: r.label })));
+  const rootSel = el("select", { "aria-label": "허용 루트" }, ...fmInfo.roots.map((r) => el("option", { value: r.key, text: fmRootLabel(r) })));
   rootSel.value = destRoot;
   const crumbs = el("nav", { class: "crumbs", "aria-label": "옮길 폴더 경로" });
   const list = el("div", { class: "fm-tree", role: "list" });
   const where = el("p", { class: "muted small" });
   let dlg = null;
   async function show() {
-    const r = fmRootInfo(destRoot);
+    const seq = ++moveSeq;
+    const reqRoot = destRoot;
+    const reqPath = destPath;
+    const r = fmRootInfo(reqRoot);
     const c = [el("button", { type: "button", text: r ? r.label : "/", onclick: () => { destPath = ""; show(); } })];
     let acc = "";
-    for (const part of destPath ? destPath.split("/") : []) {
+    for (const part of reqPath ? reqPath.split("/") : []) {
       acc = acc ? `${acc}/${part}` : part;
       const t = acc;
       c.push(el("span", { text: "/" }), el("button", { type: "button", text: part, onclick: () => { destPath = t; show(); } }));
     }
     crumbs.replaceChildren(...c);
     list.replaceChildren(el("p", { class: "muted small", text: "불러오는 중…" }));
+    if (dlg) dlg.setOkEnabled(false);
     let data = null;
-    try { data = await api("GET", `/api/files/list?${new URLSearchParams(fileBody("list", { root: destRoot, path: destPath }))}`); } catch (e) {
+    try { data = await api("GET", `/api/files/list?${new URLSearchParams(fileBody("list", { root: reqRoot, path: reqPath }))}`); } catch (e) {
+      if (seq !== moveSeq || reqRoot !== destRoot || reqPath !== destPath) return;
       list.replaceChildren(el("p", { class: "form-error", text: e.message }));
     }
-    const same = destRoot === fmRoot && destPath === fmPath;
+    if (seq !== moveSeq || reqRoot !== destRoot || reqPath !== destPath || (data && data.root != null && data.root !== reqRoot)) return;
+    const shownDestPath = data ? data.path : reqPath;
+    const same = reqRoot === srcRoot && shownDestPath === srcPath;
     if (data) {
+      destPath = shownDestPath;
       const dirs = data.entries.filter((x) => x.type === "dir");
       list.replaceChildren(...(dirs.length ? dirs.map((d) => {
-        const self = destRoot === fmRoot && moving.has(d.path);
+        const self = reqRoot === srcRoot && moving.has(d.path);
         const b = el("button", { type: "button", class: "fm-tree-item", text: `${d.name}/${self ? " (옮기는 폴더)" : ""}`, onclick: () => { destPath = d.path; show(); } });
         b.disabled = self;
         return b;
       }) : [el("p", { class: "muted small", text: "하위 폴더가 없습니다." })]));
     }
-    where.textContent = same ? "지금 폴더입니다. 다른 폴더를 고르십시오." : `옮길 곳: ${r ? r.label : ""}/${destPath}`;
+    where.textContent = same ? "지금 폴더입니다. 다른 폴더를 고르십시오." : `옮길 곳: ${r ? r.label : ""}/${shownDestPath}`;
     if (dlg) dlg.setOkEnabled(Boolean(data) && !same);
   }
   rootSel.addEventListener("change", () => { destRoot = rootSel.value; destPath = ""; show(); });
@@ -355,7 +386,7 @@ function fmMoveDialog(items) {
       el("label", {}, "허용 루트", rootSel), crumbs, list, where],
     onOk: async () => {
       let res;
-      try { res = await fmPost("move", { root: fmRoot, paths: items.map((x) => x.path), dest_root: destRoot, dest_path: destPath }); } catch (e) { return e.message; }
+      try { res = await fmPost("move", { root: srcRoot, paths: items.map((x) => x.path), dest_root: destRoot, dest_path: destPath }); } catch (e) { return e.message; }
       toast(`${res.moved}개를 옮겼습니다`);
       fmSel.clear();
       listFiles();
@@ -368,6 +399,7 @@ function fmMoveDialog(items) {
 }
 
 function fmDeleteDialog(items) {
+  const srcRoot = fmShownRoot ?? fmRoot;
   const trash = fmInfo.delete_mode === "trash";
   const shown = items.slice(0, 20);
   const notes = FM_DELETE_NOTES.map((fn) => fmTry(fn, items)).filter(Boolean);
@@ -382,7 +414,7 @@ function fmDeleteDialog(items) {
     onOk: async () => {
       const mode = fmInfo.delete_mode; // 화면이 알려 준 방식을 그대로 서버에 보낸다
       let res;
-      try { res = await fmPost("delete", { root: fmRoot, paths: items.map((x) => x.path), mode }); } catch (e) { return e.message; }
+      try { res = await fmPost("delete", { root: srcRoot, paths: items.map((x) => x.path), mode }); } catch (e) { return e.message; }
       toast(`${res.deleted}개를 ${trash ? "휴지통으로 옮겼습니다" : "지웠습니다"}`);
       fmSel.clear();
       listFiles();
@@ -394,6 +426,8 @@ function fmDeleteDialog(items) {
 }
 
 function fmMkdirDialog() {
+  const srcRoot = fmShownRoot ?? fmRoot;
+  const srcPath = fmShownPath;
   const input = el("input", { type: "text", spellcheck: "false", maxlength: "255", "aria-label": "새 폴더 이름" });
   fmDialog({
     title: "새 폴더", ok: "만들기",
@@ -401,7 +435,7 @@ function fmMkdirDialog() {
     onOk: async () => {
       const name = input.value.trim();
       if (!name) return "이름을 적으십시오";
-      try { await fmPost("mkdir", { root: fmRoot, path: fmPath, name }); } catch (e) { return e.message; }
+      try { await fmPost("mkdir", { root: srcRoot, path: srcPath, name }); } catch (e) { return e.message; }
       toast("폴더를 만들었습니다");
       listFiles(true);
       return true;
@@ -409,92 +443,7 @@ function fmMkdirDialog() {
   });
 }
 
-// ---- 조각 정리 ----
-let fragBundles = [];
-const fragSel = new Set(); // key 문자열로 보관한다
-
-function currentFragScope() {
-  const sel = $("frag-scope");
-  return sel ? sel.value : "merged";
-}
-
-function syncFragSel() {
-  const selectable = fragBundles.filter((b) => !b.locked);
-  $("frag-all").checked = selectable.length > 0 && selectable.every((b) => fragSel.has(b.key));
-  $("frag-delete-sel").disabled = fragSel.size === 0;
-  $("frag-delete-all").disabled = selectable.length === 0;
-}
-
-async function loadFragmentBundles() {
-  const panel = $("merge-fragments-panel");
-  if (!panel || viewOnly) return;
-  const scope = currentFragScope();
-  let data;
-  try {
-    data = await api("GET", `/api/merges/fragments?scope=${encodeURIComponent(scope)}`);
-  } catch (e) { panel.hidden = true; return; }
-  panel.hidden = false;
-  fragBundles = data.bundles || [];
-  for (const k of [...fragSel]) if (!fragBundles.some((b) => b.key === k && !b.locked)) fragSel.delete(k);
-  $("frag-total").textContent = fragBundles.length ? `총 ${bytes(data.total_bytes || 0)}` : "정리할 조각이 없습니다";
-  const body = $("frag-body");
-  if (!fragBundles.length) {
-    body.replaceChildren(el("tr", {}, el("td", { colspan: "6", class: "muted", text: "정리할 조각이 없습니다." })));
-    syncFragSel();
-    return;
-  }
-  body.replaceChildren(...fragBundles.map((b) => {
-    const box = el("input", { type: "checkbox", "aria-label": `${b.bundle} 선택`, disabled: b.locked });
-    box.checked = fragSel.has(b.key);
-    box.addEventListener("change", () => { if (box.checked) fragSel.add(b.key); else fragSel.delete(b.key); syncFragSel(); });
-    const title = b.title ? `${b.channel_name} · ${b.title}` : b.channel_name;
-    const statusText = !b.recorded ? "기록 없음" : !b.output_exists ? "합본 없음" : (b.verified ? "검증 통과" : "검증 실패");
-    return el("tr", { class: b.recorded ? "" : "frag-unrec" },
-      el("td", { class: "check-col" }, box),
-      el("td", {}, el("div", {}, title, !b.recorded ? el("span", { class: "tag split", text: " 기록 없음" }) : null),
-        el("div", { class: "muted small", text: b.bundle }), b.locked ? el("span", { class: "lock", text: " 잠김" }) : null),
-      el("td", { class: "num", text: `${b.fragment_count}개` }),
-      el("td", { class: "num", text: bytes(b.bytes) }),
-      el("td", { class: "num fm-wide", text: b.merged_at ? formatWhen(b.merged_at) : "-" }),
-      el("td", { text: statusText }),
-    );
-  }));
-  syncFragSel();
-}
-
-async function deleteFragments(payload, msgText, triggerBtn) {
-  const btn = triggerBtn || $("frag-delete-sel");
-  const ok = await inlineConfirm(btn.closest(".section-head") || btn.closest(".row") || btn, msgText, "삭제", {
-    danger: true, trigger: btn,
-  });
-  if (!ok) return;
-  const res = await act(() => api("POST", "/api/merges/fragments/delete", payload), (r) => `${r.deleted}개 묶음(${bytes(r.freed_bytes)})을 삭제했습니다`);
-  if (res) { fragSel.clear(); loadFragmentBundles(); }
-}
-
 function bindFiles() {
-  $("frag-scope").addEventListener("change", () => { fragSel.clear(); loadFragmentBundles(); });
-  $("frag-refresh").addEventListener("click", loadFragmentBundles);
-  $("frag-all").addEventListener("change", (e) => {
-    fragSel.clear();
-    if (e.target.checked) for (const b of fragBundles) if (!b.locked) fragSel.add(b.key);
-    loadFragmentBundles();
-  });
-  $("frag-delete-sel").addEventListener("click", (ev) => {
-    if (!fragSel.size) return;
-    const picked = fragBundles.filter((b) => fragSel.has(b.key));
-    const ids = picked.filter((b) => b.recorded && b.id != null).map((b) => b.id);
-    const keys = picked.filter((b) => !b.recorded).map((b) => b.key);
-    const totalBytes = picked.reduce((acc, b) => acc + (b.bytes || 0), 0);
-    deleteFragments({ scope: currentFragScope(), ids, keys },
-      `고른 조각 묶음 ${picked.length}개(${bytes(totalBytes)})를 삭제할까요? 되돌릴 수 없습니다.`, ev.currentTarget);
-  });
-  $("frag-delete-all").addEventListener("click", (ev) => {
-    const selectable = fragBundles.filter((b) => !b.locked);
-    const totalBytes = selectable.reduce((acc, b) => acc + (b.bytes || 0), 0);
-    deleteFragments({ scope: currentFragScope(), all: true },
-      `정리할 수 있는 조각 묶음 ${selectable.length}개(${bytes(totalBytes)}) 전체를 삭제할까요? 되돌릴 수 없습니다.`, ev.currentTarget);
-  });
   $("fm-root").addEventListener("change", (e) => { fmRoot = e.target.value; fmPath = ""; fmSel.clear(); listFiles(); });
   $("fm-up").addEventListener("click", () => fmGo(fmPath.split("/").slice(0, -1).join("/")));
   $("fm-all").addEventListener("change", (e) => {

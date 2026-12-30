@@ -12,6 +12,7 @@ import json
 import re
 import zlib
 from dataclasses import dataclass
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
@@ -20,6 +21,11 @@ import httpx
 # 탭·줄바꿈(CR·LF) 밖의 제어문자(NUL 포함, C0·DEL). 재생목록에 있으면 도구마다 다르게 끊어 읽으므로 전체를 받지 않는다
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _URL_BAD = re.compile(r"[\x00-\x20\x7f]")
+
+
+def stateless_cookies() -> CookieJar:
+    """응답 쿠키를 저장하지 않는다. 요청에 명시한 Cookie 헤더는 그대로 보낸다."""
+    return CookieJar(DefaultCookiePolicy(allowed_domains=[]))
 
 
 def has_control(text: str) -> bool:
@@ -176,6 +182,7 @@ class Body:
     status_code: int
     content: bytes
     headers: httpx.Headers
+    url: str = ""  # 이 본문을 준 주소. 다른 주소로 넘겨졌으면 마지막 주소
 
     @property
     def text(self) -> str:
@@ -196,13 +203,17 @@ def _headers(kwargs: dict[str, Any]) -> dict[str, Any]:
     return headers
 
 
+def _final_url(resp: httpx.Response, url: str) -> str:
+    return str(resp.url) if resp.history else str(url)
+
+
 def get(client: httpx.Client, url: str, limit: int, method: str = "GET", **kwargs: Any) -> Body:
     headers = _headers(kwargs)
     with client.stream(method, url, headers=headers, **kwargs) as resp:
-        return Body(resp.status_code, b"".join(iter_body(resp, limit)), resp.headers)
+        return Body(resp.status_code, b"".join(iter_body(resp, limit)), resp.headers, _final_url(resp, url))
 
 
 async def aget(client: httpx.AsyncClient, url: str, limit: int, method: str = "GET", **kwargs: Any) -> Body:
     headers = _headers(kwargs)
     async with client.stream(method, url, headers=headers, **kwargs) as resp:
-        return Body(resp.status_code, b"".join([p async for p in aiter_body(resp, limit)]), resp.headers)
+        return Body(resp.status_code, b"".join([p async for p in aiter_body(resp, limit)]), resp.headers, _final_url(resp, url))

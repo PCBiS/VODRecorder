@@ -1,0 +1,45 @@
+# 후처리(재인코딩) 작업기. 자세한 것은 docs/INSTALL.md의 "후처리(재인코딩) 작업기"에 있습니다.
+#   mkdir -p reencode-queue recordings/.reencode-staging && sudo chown 10001:10001 reencode-queue recordings/.reencode-staging
+#   docker compose -f compose.yaml -f compose.reencode.yaml build reencode
+#   docker compose -f compose.yaml -f compose.reencode.yaml up -d
+services:
+  hub:
+    environment:
+      REENCODE_WORKER_QUEUE: /queue            # 허브가 작업기에 일을 넘기는 폴더
+      # REENCODE_ALLOW_CUSTOM: "1"             # 직접 적은 FFmpeg 인자(고급). 작업기에도 함께 켭니다
+    volumes:
+      - ./reencode-queue:/queue
+
+  reencode:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: vodrecorder-reencode:local
+    pull_policy: never
+    # userns_mode: "keep-id:uid=10001,gid=10001"   # rootless Podman에서는 이 줄을 켭니다
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none                         # 작업기는 네트워크가 필요 없습니다
+    cpu_shares: 128                            # 녹화에 CPU를 먼저 내어 줍니다
+    # environment:
+    #   REENCODE_WORKER_ALLOW_CUSTOM: "1"
+    volumes:
+      - ./recordings:/recordings:ro            # 원본은 읽기만
+      - ./recordings/.reencode-staging:/recordings/.reencode-staging   # 결과를 만드는 곳(녹화 폴더 안에 둡니다)
+      - ./reencode-queue:/queue
+    # GPU를 쓸 때(인텔·AMD): 쓸 render 노드 하나만 넘깁니다
+    # devices: ["/dev/dri/renderD128"]
+    # group_add: ["<render 그룹 번호>"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "reencode_worker.health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    stop_grace_period: 30s

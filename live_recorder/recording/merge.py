@@ -29,9 +29,25 @@ from .. import lowprio
 from ..core import childenv, naming
 from ..core import store as st
 from ..core.config import AppConfig, Settings
+from ..core.pathguard import Busy, Locked, Reservation, guard
+from ..instance import scope
 from . import finalize as fin
 
 log = logging.getLogger("live_recorder.merge")
+
+
+def _merge_path_problem(record_root: Path, row: dict[str, Any], channel_dir: str | Path | None = None) -> str | None:
+    """플랫폼 역할에서 합치기 행의 경로가 상한 밖이면 문제 문장을 돌려준다."""
+    if scope.platform() is None:
+        return None
+    paths: list[Any] = [row.get("output_path"), row.get("fragment_dir"), channel_dir]
+    for item in (row.get("moved_map") or ()):
+        if isinstance(item, dict):
+            paths.extend((item.get("src"), item.get("dst")))
+    for raw in paths:
+        if raw and (problem := st.output_dir_problem(record_root, str(raw))) is not None:
+            return problem
+    return None
 
 MERGE_TEMP_SUFFIX = ".merging.mp4"
 MERGE_LIST_SUFFIX = ".merging.txt"
@@ -46,6 +62,9 @@ AUTO_CHECK_INTERVAL = 60.0  # 자동 합치기 검사 주기(초)
 POLL_INTERVAL = 2.0
 PROBE_TIMEOUT = 120.0
 AUTO_DELETE_CHECK_INTERVAL = 300.0
+# 지난 부분을 받는 중이거나 받은 것의 마무리가 끝나지 않은 방송은 합치지 않는다(자동·수동, merge_pause_mode와 무관)
+PAST_HOLD_REASON = "이 방송의 지난 부분을 받는 중이라 끝난 뒤에 합칠 수 있습니다"
+PAST_HOLD_WAIT = "이 방송의 지난 부분을 받는 중이라 기다립니다"
 
 
 class MergeError(Exception):
@@ -53,6 +72,10 @@ class MergeError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+class _PathConflict(MergeError):
+    """다음 자동 검사에서 다시 확인할 일시적인 충돌."""
 
 
 @dataclass(frozen=True)
@@ -434,6 +457,8 @@ def compute_overlap_trim(
     timeout: float = PROBE_TIMEOUT,
 ) -> FragmentTrim:
     """앞/다음 조각 PDT가 겹칠 때 다음 조각 inpoint T와 잘라 낸 패킷 수를 계산한다."""
+    if _seq_joined(prev_frag.session, curr_frag.session):
+        return FragmentTrim()
     t_prev_end = _effective_end_time(prev_frag)
     t_curr_start = _parse_iso(curr_frag.session.get("first_media_time"))
     if t_prev_end is None or t_curr_start is None:
@@ -572,6 +597,14 @@ def _effective_end_time(frag: FragmentProbe) -> datetime | None:
     return t_db_last
 
 
+def _seq_joined(prev: dict[str, Any], curr: dict[str, Any]) -> bool:
+    """조각 번호로 이어진 자리: 한쪽이 지난 부분이고, 앞이 깨끗이 끝났고, 앞의 마지막 번호 바로 다음이 뒤의 첫 번호다.
+    지난 부분의 시각은 근사값이라(구간의 첫 조각이 짧을 수 있다) 이 자리는 시각을 보지 않고 틈·겹침 0으로 잇는다."""
+    last, first = prev.get("last_seq"), curr.get("first_seq")
+    return (st.SOURCE_PAST in (prev.get("source"), curr.get("source")) and last is not None and first is not None
+            and bool(prev.get("clean_exit")) and int(last) + 1 == int(first))
+
+
 def _session_file(session: dict[str, Any]) -> Path | None:
     raw = session.get("output_path") or session.get("final_path")
     return Path(raw) if raw else None
@@ -603,6 +636,8 @@ def _seam_break_between(prev: FragmentProbe, curr: FragmentProbe) -> tuple[SeamI
         return None, BreakInfo(kind="hard", reason=mismatch)
     if not (prev.audio_duration_str or prev.video_duration_str):
         return None, BreakInfo(kind="hard", reason=f"조각 길이를 읽을 수 없습니다: {prev.path.name}")
+    if _seq_joined(prev.session, curr.session):
+        return SeamInfo(kind="ok", gap_seconds=0.0, overlap_seconds=0.0), None
 
     t_prev_end = _effective_end_time(prev)
     t_curr_start = _parse_iso(curr.session.get("first_media_time"))
@@ -948,6 +983,9 @@ def check_group(
             ignored_session_ids=ignored_ids,
         )
 
+    if store.past_hold(platform, channel_id, live_id):
+        return _fail(PAST_HOLD_REASON)
+
     # 1) 특정 session_ids가 주어진 경우: 단일 구간 또는 빈틈으로만 나뉜 인접 구간 합치기 검증
     if session_ids is not None:
         all_sessions = store.sessions_of_live(channel_id, live_id, platform)
@@ -1113,6 +1151,16 @@ def _same_file(a: Path, b: Path) -> bool:
 
 def rollback_fragments(moved_map: list[dict[str, Any]], fragment_dir: Path | None = None) -> tuple[bool, str]:
     """이미 옮긴 조각을 원래 자리로 되돌린다. 같은 크기로 이미 있거나 이름이 겹치면 덮어쓰지 않고 failed."""
+    with guard.reserve() as reservation:
+        paths = [Path(item[key]) for item in moved_map for key in ("src", "dst")]
+        if fragment_dir is not None:
+            paths.append(fragment_dir)
+        if paths:
+            reservation.hold(*paths)
+        return _rollback(moved_map, fragment_dir)
+
+
+def _rollback(moved_map: list[dict[str, Any]], fragment_dir: Path | None) -> tuple[bool, str]:
     for item in moved_map:
         src = Path(item["src"])
         dst = Path(item["dst"])
@@ -1211,6 +1259,25 @@ def delete_fragment_bundle(
     if not bundle_name or bundle_name in (".", "..") or bundle_name.startswith("."):
         raise MergeError("잘못된 조각 폴더 이름입니다", 400)
 
+    bundle = channel_dir / FRAGMENT_DIR_NAME / bundle_name
+    locked_ids: set[tuple[int, int]] = set()
+
+    def claim(busy: Busy) -> tuple[Path]:
+        if locked_paths is not None:
+            try:
+                locked_ids.update(Locked(locked_paths()).ids)
+            except Exception:
+                raise MergeError("잠금 목록을 확인할 수 없어 삭제할 수 없습니다", 423) from None
+        if busy(bundle):
+            raise MergeError("진행 중인 작업이 있어 삭제할 수 없습니다", 423)
+        return (bundle,)
+
+    with guard.reserve() as reservation:
+        reservation.choose(claim, active=False)
+        return _delete_bundle(channel_dir, bundle_name, locked_ids)
+
+
+def _delete_bundle(channel_dir: Path, bundle_name: str, locked_ids: set[tuple[int, int]]) -> int:
     # 심볼릭 링크를 따라가지 않고 channel_dir -> fragment -> bundle 순서로 연다
     try:
         chan_fd = _open_dir_nofollow(str(channel_dir))
@@ -1239,12 +1306,8 @@ def delete_fragment_bundle(
             raise MergeError("fragment 하위 폴더만 삭제할 수 있습니다", 403)
 
         # 잠금 검사
-        if locked_paths is not None:
-            from .. import files
-
-            locked_ids = files.identity_set(locked_paths())
-            if (st_bundle.st_dev, st_bundle.st_ino) in locked_ids:
-                raise MergeError("진행 중인 작업이 있어 삭제할 수 없습니다", 423)
+        if (st_bundle.st_dev, st_bundle.st_ino) in locked_ids:
+            raise MergeError("진행 중인 작업이 있어 삭제할 수 없습니다", 423)
 
         # 크기 계산 및 잠긴 내부 파일 검사 (심볼릭 링크는 크기 합산만 건너뛰고 따라가지 않는다)
         bundle_fd = _open_dir_nofollow(bundle_name, frag_fd)
@@ -1253,7 +1316,7 @@ def delete_fragment_bundle(
             with os.scandir(bundle_fd) as it:
                 for entry in it:
                     est = entry.stat(follow_symlinks=False)
-                    if locked_paths is not None and (est.st_dev, est.st_ino) in locked_ids:
+                    if (est.st_dev, est.st_ino) in locked_ids:
                         raise MergeError("잠긴 파일이 있어 삭제할 수 없습니다", 423)
                     if stat.S_ISREG(est.st_mode):
                         total_size += est.st_size
@@ -1306,10 +1369,12 @@ class Merger:
         auto_lookback_seconds: float = AUTO_LOOKBACK_SECONDS,
         auto_check_interval: float = AUTO_CHECK_INTERVAL,
         remux_timeout: float = fin.REMUX_TIMEOUT,
+        others_recording: Callable[[], bool] | None = None,
     ):
         self.cfg = cfg
         self.store = store
         self.notifier = notifier
+        self.others_recording = others_recording or (lambda: False)
         self.disk_free = disk_free or (lambda p: shutil.disk_usage(p).free)
         self._locked_paths = locked_paths or (lambda: [])
         self.ext_lock_targets = ext_lock_targets or (lambda: [])
@@ -1326,6 +1391,7 @@ class Merger:
         self._last_auto_check = -1e9
         self._last_auto_delete_check = 0.0
         self._auto_rejected: set[tuple[tuple[str, str, str], int, int]] = set()
+        self._oob_logged: set[int] = set()
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -1379,7 +1445,7 @@ class Merger:
                     out.append(str(item["src"]))
                 if item.get("dst"):
                     out.append(str(item["dst"]))
-            if frag_dir.is_dir() and not frag_dir.is_symlink():
+            if not guard.checking and frag_dir.is_dir() and not frag_dir.is_symlink():
                 try:
                     for entry in frag_dir.iterdir():
                         out.append(str(entry))
@@ -1392,6 +1458,11 @@ class Merger:
         for row in self.store.active_merges():
             mid = int(row["id"])
             out_path = Path(row["output_path"])
+            if (problem := _merge_path_problem(self.cfg.record_root, row)) is not None:
+                self._oob_logged.add(mid)
+                log.warning("합본 경로가 허용 범위 밖이라 복구에서 건너뛴다 merge=%s (%s)", mid, problem,
+                            extra={"event": "output_dir_outside", "merge_id": mid, "platform": row["platform"]})
+                continue
             tmp_path, list_path = merge_temp_paths(out_path)
             frag_dir = Path(row["fragment_dir"])
             moved_map = row.get("moved_map") or []
@@ -1478,6 +1549,8 @@ class Merger:
             return ""
         if open_sess or unfin_sess:
             return "녹화 중이라 일시정지"
+        if self.others_recording():
+            return "다른 플랫폼이 녹화 중이라 일시정지"
         return ""
 
     def _reencode_locked_fragments(self, session_ids: list[int]) -> bool:
@@ -1523,6 +1596,17 @@ class Merger:
         auto: bool = False,
     ) -> dict[str, Any]:
         """조건 검사 후 합치기 대기열에 추가한다."""
+        if self.store.past_hold(platform, channel_id, live_id):
+            raise _PathConflict(PAST_HOLD_REASON, 409)
+        if scope.platform() is not None:
+            ch = self.store.get_channel(channel_id, platform)
+            if ch is not None and (problem := st.output_dir_problem(self.cfg.record_root, ch.output_dir)) is not None:
+                raise MergeError(problem, 400)
+            for s in self.store.sessions_of_live(channel_id, live_id, platform):
+                if session_ids is not None and int(s["id"]) not in {int(x) for x in session_ids}:
+                    continue
+                if (problem := fin.session_output_problem(self.cfg.record_root, s)) is not None:
+                    raise MergeError(problem, 400)
         existing = self.store.merges_for_live(platform, channel_id, live_id)
         if session_ids is not None:
             req_set = {int(x) for x in session_ids}
@@ -1534,42 +1618,62 @@ class Merger:
                     if m["status"] == "done":
                         raise MergeError("이미 합치기를 마친 세션이 포함되어 있습니다", 409)
 
-        elig = check_group(
-            self.store, self.cfg, self.cfg.ffprobe, self.disk_free,
-            platform, channel_id, live_id, session_ids=session_ids, allow_gaps=allow_gaps, auto=auto,
-        )
-        if not elig.eligible:
-            status = 409 if "이미 합치기" in elig.reason else 400
-            raise MergeError(elig.reason, status)
-        assert elig.output_path is not None and elig.fragment_dir is not None
+        def inputs(busy: Busy) -> list[Path]:
+            rows = self.store.sessions_of_live(channel_id, live_id, platform)
+            paths = [p for s in rows if (session_ids is None or int(s["id"]) in req_set)
+                     and (p := _session_file(s)) is not None]
+            # 검사에 오래 걸리는 도구를 부르기 전에 기존 조각부터 잡는다.
+            if any(busy(p) for p in paths):
+                raise _PathConflict("이미 합치기 작업이 진행 중인 세션이 있습니다", 409)
+            return paths
 
-        sids = [int(s["id"]) for s in elig.sessions]
-        sid_set = set(sids)
-        for m in existing:
-            m_set = {int(x) for x in (m.get("session_ids") or [])}
-            if m_set & sid_set:
-                if m["status"] in st.Store.MERGE_ACTIVE_STATUSES:
-                    raise MergeError("이미 합치기 작업이 진행 중인 세션이 있습니다", 409)
-                if m["status"] == "done":
-                    raise MergeError("이미 합치기를 마친 세션이 포함되어 있습니다", 409)
+        with guard.reserve() as reservation:
+            reservation.choose(inputs, active=False)
+            elig = check_group(
+                self.store, self.cfg, self.cfg.ffprobe, self.disk_free,
+                platform, channel_id, live_id, session_ids=session_ids, allow_gaps=allow_gaps, auto=auto,
+            )
+            if elig.reason == PAST_HOLD_REASON:  # 검사하는 사이에 지난 부분 받기가 시작됐다
+                raise _PathConflict(PAST_HOLD_REASON, 409)
+            if not elig.eligible:
+                status = 409 if "이미 합치기" in elig.reason else 400
+                raise MergeError(elig.reason, status)
+            assert elig.output_path is not None and elig.fragment_dir is not None
 
-        frag_dir = elig.fragment_dir
-        if frag_dir.exists():
-            frag_dir = fin.free_name(frag_dir)
+            sids = [int(s["id"]) for s in elig.sessions]
+            sid_set = set(sids)
+            for m in existing:
+                m_set = {int(x) for x in (m.get("session_ids") or [])}
+                if m_set & sid_set:
+                    if m["status"] in st.Store.MERGE_ACTIVE_STATUSES:
+                        raise MergeError("이미 합치기 작업이 진행 중인 세션이 있습니다", 409)
+                    if m["status"] == "done":
+                        raise MergeError("이미 합치기를 마친 세션이 포함되어 있습니다", 409)
 
-        mid = self.store.create_merge(
-            platform=platform,
-            channel_id=channel_id,
-            live_id=live_id,
-            session_ids=sids,
-            output_path=str(elig.output_path),
-            fragment_dir=str(frag_dir),
-            status="queued",
-            detail=elig.warning,
-            auto=1 if auto else 0,
-            source_bytes=elig.total_bytes,
-            progress=0.0,
-        )
+
+            def outputs(busy: Busy) -> tuple[Path, ...]:
+                assert elig.output_path and elig.fragment_dir
+                for frag in elig.fragments:
+                    if not frag.path.is_file() or frag.path.stat().st_size != frag.size:
+                        raise _PathConflict("조각 파일이 바뀌었습니다", 409)
+                folder = fin.free_name(elig.fragment_dir, busy)
+                return folder, elig.output_path, *merge_temp_paths(elig.output_path), *(f.path for f in elig.fragments)
+
+            frag_dir = reservation.choose(outputs)
+            mid = self.store.create_merge(
+                platform=platform,
+                channel_id=channel_id,
+                live_id=live_id,
+                session_ids=sids,
+                output_path=str(elig.output_path),
+                fragment_dir=str(frag_dir),
+                status="queued",
+                detail=elig.warning,
+                auto=1 if auto else 0,
+                allow_gaps=int(allow_gaps),
+                source_bytes=elig.total_bytes,
+                progress=0.0,
+            )
         self.wake()
         row = self.store.get_merge(mid)
         assert row is not None
@@ -1599,7 +1703,24 @@ class Merger:
         active = self.store.active_merges()
         if not active:
             return None
-        row = active[0]
+        row = None
+        for cand in active:
+            mid = int(cand["id"])
+            if (problem := _merge_path_problem(self.cfg.record_root, cand)) is not None:
+                if mid not in self._oob_logged:
+                    self._oob_logged.add(mid)
+                    log.warning("합본 경로가 허용 범위 밖이라 실행에서 건너뛴다 merge=%s (%s)", mid, problem,
+                                extra={"event": "output_dir_outside", "merge_id": mid, "platform": cand["platform"]})
+                continue
+            if self.store.past_hold(cand["platform"], cand["channel_id"], cand["live_id"]):
+                # 이 방송만 미룬다. 다른 방송의 합치기는 이어서 고른다
+                if cand["status"] != "waiting" or cand.get("detail") != PAST_HOLD_WAIT:
+                    self.store.update_merge(mid, status="waiting", detail=PAST_HOLD_WAIT)
+                continue
+            row = cand
+            break
+        if row is None:
+            return None
         mid = int(row["id"])
         busy_reason = self._recording_busy_reason(row)
         if busy_reason:
@@ -1635,6 +1756,12 @@ class Merger:
         now_dt = now or datetime.now(timezone.utc)
         since_iso = (now_dt - timedelta(seconds=self.auto_lookback_seconds + 3600.0)).isoformat(timespec="milliseconds")
         for platform, channel_id, live_id in self.store.list_all_ended_live_groups(since_iso=since_iso):
+            if scope.platform() is not None:
+                ch = self.store.get_channel(channel_id, platform)
+                if ch is not None and st.output_dir_problem(self.cfg.record_root, ch.output_dir) is not None:
+                    continue
+            if self.store.past_hold(platform, channel_id, live_id):
+                continue  # 거절로 기억하지 않고 다음 검사에서 다시 본다
             existing = self.store.merges_for_live(platform, channel_id, live_id)
             attempted_sids = {int(sid) for m in existing for sid in (m.get("session_ids") or [])}
 
@@ -1669,6 +1796,7 @@ class Merger:
 
             analysis = analyze_group(self.store, self.cfg.ffprobe, self.disk_free, platform, channel_id, live_id)
             queued_any = False
+            retry = False
             for run in analysis.runs:
                 if not run.mergeable or not run.auto_eligible:
                     continue
@@ -1679,9 +1807,11 @@ class Merger:
                     queued_any = True
                     log.info("자동 합치기를 대기열에 넣었다: %s %s (%s)", channel_id, live_id, run.session_ids,
                              extra={"event": "merge_auto_enqueued", "channel_id": channel_id, "platform": platform})
+                except _PathConflict:
+                    retry = True
                 except MergeError:
                     pass
-            if not queued_any:
+            if not queued_any and not retry:
                 if len(self._auto_rejected) > 5000:
                     self._auto_rejected.clear()
                 self._auto_rejected.add(cache_key)
@@ -1709,11 +1839,15 @@ class Merger:
             ended = _parse_iso(row.get("ended_at"))
             if ended is None or (now_dt - ended).total_seconds() < cutoff_sec:
                 continue
+            if self.store.past_hold(row["platform"], row["channel_id"], row["live_id"]):
+                continue
             out_path = Path(row["output_path"])
+            ch = self.store.get_channel(row["channel_id"], row["platform"])
+            if _merge_path_problem(self.cfg.record_root, row, ch.output_dir if ch else None) is not None:
+                continue
             verify_res = row.get("verify_result") or {}
             if not out_path.is_file() or not verify_res.get("passed"):
                 continue
-            ch = self.store.get_channel(row["channel_id"], row["platform"])
             channel_dir = Path(ch.output_dir) if ch else out_path.parent
             frag_dir = Path(row["fragment_dir"])
             if not frag_dir.exists() and not frag_dir.is_symlink():
@@ -1742,13 +1876,17 @@ class Merger:
             pass
 
     async def _run_one(self, row: dict[str, Any]) -> None:
+        async with guard.reserve() as reservation:
+            await self._execute(row, reservation)
+
+    async def _execute(self, row: dict[str, Any], reservation: Reservation) -> None:
         mid = int(row["id"])
         platform = row["platform"]
         channel_id = row["channel_id"]
         live_id = row["live_id"]
-        detail_str = str(row.get("detail") or "")
-        allow_gaps = "빈틈" in detail_str
-        warning_note = detail_str if (allow_gaps or "겹침" in detail_str) else ""
+        # 동의는 따로 저장한다. detail은 기다리는 동안 대기 문구로 덮인다. 열이 없던 때의 줄만 글로 본다
+        agreed = row.get("allow_gaps")
+        allow_gaps = bool(agreed) if agreed is not None else "빈틈" in str(row.get("detail") or "")
 
         elig = await asyncio.to_thread(
             check_group,
@@ -1756,6 +1894,10 @@ class Merger:
             platform, channel_id, live_id, session_ids=row["session_ids"], allow_gaps=allow_gaps, auto=False,
             ignore_merge_id=mid,
         )
+        if elig.reason == PAST_HOLD_REASON:  # 대기열에 든 뒤 지난 부분 받기가 시작됐다. 실패가 아니라 다시 기다린다
+            await asyncio.to_thread(self.store.update_merge, mid, status="waiting", detail=PAST_HOLD_WAIT)
+            return
+        warning_note = elig.warning or ""
         if not elig.eligible:
             await asyncio.to_thread(
                 self.store.update_merge, mid, status="failed", detail=elig.reason, ended_at=st.now_iso(),
@@ -1765,10 +1907,16 @@ class Merger:
 
         assert elig.output_path is not None
         out_path = elig.output_path
-        frag_dir = Path(row["fragment_dir"])
-        if frag_dir.exists():
-            frag_dir = fin.free_name(frag_dir)
-            await asyncio.to_thread(self.store.update_merge, mid, fragment_dir=str(frag_dir))
+
+        def outputs(busy: Busy) -> tuple[Path, ...]:
+            others = {Path(r["fragment_dir"]) for r in self.store.active_merges() if r["id"] != mid}
+            folder = fin.free_name(Path(row["fragment_dir"]), lambda p: p in others or busy(p))
+            return (folder, out_path, *merge_temp_paths(out_path), *(f.path for f in elig.fragments),
+                    *(folder / f.path.name for f in elig.fragments))
+
+        frag_dir = await asyncio.to_thread(reservation.choose, outputs, active=False)
+        if str(frag_dir) != row["fragment_dir"] or str(out_path) != row["output_path"]:
+            await asyncio.to_thread(self.store.update_merge, mid, fragment_dir=str(frag_dir), output_path=str(out_path))
 
         # 1. 여유 공간 확인
         if not elig.enough_space:
@@ -2055,7 +2203,10 @@ class Merger:
 
     def _channel_dirs_indexed(self) -> list[tuple[int, Any, Path]]:
         out = []
+        own = scope.platform()
         for idx, ch in enumerate(self.store.list_channels(), 1):
+            if own and st.output_dir_problem(self.cfg.record_root, ch.output_dir) is not None:
+                continue
             out.append((idx, ch, Path(ch.output_dir)))
         return out
 
@@ -2211,7 +2362,14 @@ class Merger:
         freed = 0
         if delete_all:
             bundles = self.list_fragment_bundles(scope=scope)
-            ids = [int(b["id"]) for b in bundles if b["recorded"] and not b["locked"]]
+            ids = []
+            for b in bundles:
+                if b["recorded"] and not b["locked"]:
+                    row = self.store.get_merge(int(b["id"]))
+                    ch = self.store.get_channel(row["channel_id"], row["platform"]) if row else None
+                    if row is not None and _merge_path_problem(self.cfg.record_root, row, ch.output_dir if ch else None) is not None:
+                        continue
+                    ids.append(int(b["id"]))
             keys = [str(b["key"]) for b in bundles if not b["recorded"] and not b["locked"]] if scope == "all" else None
 
         if ids is not None:
@@ -2219,11 +2377,13 @@ class Merger:
                 row = self.store.get_merge(int(mid))
                 if row is None or row.get("status") != "done":
                     raise MergeError("없는 조각 묶음입니다", 404)
+                ch = self.store.get_channel(row["channel_id"], row["platform"])
+                if (problem := _merge_path_problem(self.cfg.record_root, row, ch.output_dir if ch else None)) is not None:
+                    raise MergeError(problem, 400)
                 if row.get("fragments_deleted_at"):
                     continue
                 if scope == "merged" and not self._recorded_bundle_eligible(row):
                     raise MergeError("검증된 합본 파일이 있는 합치기 기록만 삭제할 수 있습니다", 400)
-                ch = self.store.get_channel(row["channel_id"], row["platform"])
                 out_path = Path(row["output_path"])
                 channel_dir = Path(ch.output_dir) if ch else out_path.parent
                 frag_dir = Path(row["fragment_dir"])

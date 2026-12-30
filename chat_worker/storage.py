@@ -6,6 +6,7 @@ from contextlib import closing
 
 from . import catalog, compress, emoji
 from .protocol import publish
+from .worklog import LOG
 
 GIB = 1024**3
 
@@ -40,22 +41,35 @@ async def maintain(queue, root, stop):
     status = {}
     try:
         while not stop.is_set():
+            stage = "image"
             try:
                 if image and image.done():
                     finished, image = image, None
                     finished.result()
+                    LOG.end("image_failed")
+                stage = "index"
                 if time.monotonic() >= next_scan:
                     free = shutil.disk_usage(root).free
                     paused = free < (12 if paused else 10) * GIB
                     status = {"state": "low_space"} if paused else await asyncio.to_thread(update, root)
+                    if status.get("scanErrors"):
+                        LOG.begin("index_errors", files=status["scanErrors"])
+                    elif not paused:
+                        LOG.end("index_errors")
+                    stage = "publish"
                     publish(queue, "storage.json", **status, freeBytes=free, at=int(time.time()))
+                    LOG.end("storage_failed")
                     next_scan = time.monotonic() + (30 if paused else 3)
                 if not image and status.get("pendingImages", 0) > status.get("failedImages", 0):
                     image = asyncio.create_task(asyncio.to_thread(pull_image, root))
                 elif not image and status.get("failedImages") and time.time() >= next_retry:
                     next_retry = time.time() + 60
                     image = asyncio.create_task(asyncio.to_thread(pull_image, root))
-            except Exception:
+            except Exception as exc:
+                if stage == "image":
+                    LOG.begin("image_failed", error=type(exc).__name__)
+                else:
+                    LOG.begin("storage_failed", stage=stage, error=type(exc).__name__)
                 # A damaged index, bad image or full queue must never take down recording.
                 # Exception text may contain archived data or URLs.
                 try:

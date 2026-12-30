@@ -32,7 +32,7 @@
     <false/>
   </dict>
   <key>ExitTimeOut</key>
-  <integer>60</integer>
+  <integer>120</integer>
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>

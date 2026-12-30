@@ -1,6 +1,6 @@
 """파일 관리자.
 
-모든 경로 입력은 `FileManager.resolve()` 하나를 거친다. 이 함수는
+웹의 경로 입력은 `FileManager.resolve()` 하나를 거친다. 이 함수는
 1. 경로 문자열을 검사하고(절대 경로, `..`, 역슬래시, NUL 거부),
 2. 심볼릭 링크를 풀어 정규화한 위치가 허용 루트 안인지 보고,
 3. 그 위치를 루트 디렉터리부터 한 단계씩 `O_NOFOLLOW`로 다시 연다.
@@ -17,6 +17,8 @@ import ctypes
 import sys
 import errno
 import hashlib
+import logging
+import secrets
 import os
 import shutil
 import stat
@@ -29,6 +31,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from .core.pathguard import Locked, guard, identity
+
+log = logging.getLogger("live_recorder.web")
+PENDING_DIR = ".recorder-trash-pending"
 TRASH_DIR = ".trash"
 QUARANTINE_DIR = ".recorder-quarantine"
 PART_SUFFIXES = (".part",)
@@ -76,7 +82,7 @@ class Root:
     path: str  # 정규화한 실제 경로
     dev: int
     ino: int
-    source: str  # channel | replay | setting
+    source: str  # channel | platform | replay | setting
 
 
 @dataclass
@@ -112,12 +118,13 @@ def _renameat2(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
         raise OSError(err, os.strerror(err))
 
 
-def check_name(name: object) -> str:
+def check_name(name: object, *, dots: bool = False) -> str:
     """새 이름에 `/`, `\\`, `..`이 있거나 비었으면 거부한다. 숨김 이름(점으로 시작)과 `.part`로 끝나는 이름도
-    받지 않는다. 기동 복구가 완성된 파일을 남은 임시 파일로 잘못 보지 않게 하기 위해서다."""
+    받지 않는다. 기동 복구가 완성된 파일을 남은 임시 파일로 잘못 보지 않게 하기 위해서다. `dots`는 앱이 지은 한 마디 이름에만 쓴다: 방송 제목의
+    `...`이 그대로 들어간다."""
     if not isinstance(name, str):
         raise FileError(400, "이름이 올바르지 않습니다")
-    if (not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name
+    if (not name or name in (".", "..") or "/" in name or "\\" in name or (not dots and ".." in name) or "\x00" in name
             or any(ord(c) < 32 or ord(c) == 127 for c in name) or name != name.strip()
             or len(name.encode("utf-8", "surrogateescape")) > MAX_NAME_BYTES):
         raise FileError(400, "이름에 쓸 수 없는 문자가 있거나 너무 깁니다")
@@ -173,12 +180,14 @@ def is_hidden(name: str) -> bool:
 class FileManager:
     def __init__(self, data_dir: Path, roots: Callable[[], list[tuple[str, str, str]]],
                  locked_paths: Callable[[], list[str]], *, after_check: Callable[[Root, list[str]], None] | None = None,
+                 protected: Callable[[], Iterable[Path]] = tuple,
                  log_dir: Path | None = None, on_change: Callable[[str, str, str | None], None] | None = None):
         """roots: (실제 경로, 표시 이름, 출처) 목록을 돌려주는 함수. locked_paths: 진행 중인 파일 경로 목록."""
         self.data_dir = Path(os.path.realpath(data_dir))
         self.log_dir = Path(os.path.realpath(log_dir)) if log_dir else None
         self._roots_source = roots
         self._locked_source = locked_paths
+        self._protected = protected
         self.after_check = after_check  # 시험용. 검사와 사용 사이에 끼어들 자리
         self.on_change = on_change
 
@@ -188,6 +197,8 @@ class FileManager:
         if not os.path.isabs(path):
             return "절대 경로가 아닙니다"
         real = os.path.realpath(path)
+        if PENDING_DIR in Path(real).parts:
+            return "삭제 대기 폴더입니다"
         if not os.path.isdir(real):
             return "폴더가 없습니다"
         if real == "/" or any(real == f or real.startswith(f + os.sep) for f in FORBIDDEN_ROOTS if f != "/"):
@@ -240,6 +251,8 @@ class FileManager:
         if owner is None:
             raise FileError(403, "허용 루트 밖입니다")
         rel_parts = [p for p in os.path.relpath(real, owner.path).split(os.sep) if p not in ("", ".")]
+        if PENDING_DIR in Path(real).parts or PENDING_DIR in parts:
+            raise FileError(404, "경로가 없습니다")
         if self.after_check:
             self.after_check(owner, rel_parts)
         fd = self._walk(owner, rel_parts[:-1])
@@ -268,12 +281,34 @@ class FileManager:
 
     # ---- 잠금 ----
     def locked_ids(self) -> set[tuple[int, int]]:
-        return identity_set(self._locked_source())
+        return identity_set([*self._locked_source(), *guard.paths()])
 
-    def _check_unlocked(self, t: Target, locked: set[tuple[int, int]]) -> None:
-        st = self._lstat(t)
-        if (st.st_dev, st.st_ino) in locked:
+    def _locks(self, held: list[Path]) -> Locked:
+        try:
+            locked = Locked([*self._locked_source(), *held])
+            # 설정 루트가 같은 경로를 먼저 내놓더라도 구조 폴더는 보호한다.
+            folders = [Path(path) for path, _, source in self._roots_source() if source != "setting"]
+            folders.extend(self._protected())
+            locked.storage.update(identity_set(p.resolve() for p in folders if p.is_dir()))
+            return locked
+        except Exception as exc:
+            log.warning("파일 잠금 목록을 확인하지 못했습니다 (%s)", type(exc).__name__)
+            raise FileError(423, "잠금 목록을 확인할 수 없어 변경할 수 없습니다") from None
+
+    def _check_name(self, fd: int, name: str, locked: Locked) -> None:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st and identity(st) in locked.storage:
+            raise FileError(423, "저장 폴더 자체나 그 상위 폴더는 변경할 수 없습니다")
+        if ((st and identity(st) in locked.ids) or (identity(os.fstat(fd)), name) in locked.names
+                or any(self._inside(fd, tree) for tree in locked.trees)):
             raise FileError(423, "녹화·마무리·다운로드 중인 파일이나 그 파일이 든 폴더입니다")
+
+    def _check_unlocked(self, t: Target, locked: Locked) -> None:
+        self._lstat(t)
+        self._check_name(t.parent_fd, t.name, locked)
 
     @staticmethod
     def _lstat(t: Target) -> os.stat_result:
@@ -308,7 +343,7 @@ class FileManager:
                 entries = []
                 with os.scandir(fd) as it:
                     for entry in it:
-                        if not show_hidden and is_hidden(entry.name):
+                        if entry.name == PENDING_DIR or (not show_hidden and is_hidden(entry.name)):
                             continue
                         try:
                             st = entry.stat(follow_symlinks=False)
@@ -399,45 +434,52 @@ class FileManager:
             locked = self.locked_ids()
             entries: list[ZipEntry] = []
             missing: list[tuple[str, str]] = []
+            seen_rel: set[tuple[str, tuple[str, ...]]] = set()
             seen_arcnames: set[str] = set()
             total_data_bytes = 0
             kept_fds = 0
 
+            def claim_arc(raw_arc: str) -> str:
+                safe_arc = _unique_arcname(_zip_text(raw_arc), seen_arcnames)
+                seen_arcnames.add(safe_arc)
+                return safe_arc
+
+            def add_missing(key: tuple[str, tuple[str, ...]], raw_arc: str, reason: str) -> None:
+                if key not in seen_rel:
+                    seen_rel.add(key)
+                    missing.append((claim_arc(raw_arc), reason))
+
             def add_regular_file(parent_fd: int, name: str, rel_parts: tuple[str, ...], arcname: str,
                                  root: Root, top_level: bool) -> None:
                 nonlocal total_data_bytes, kept_fds
-                if arcname in seen_arcnames:
+                key = (root.key, rel_parts)
+                if key in seen_rel:
                     return
                 try:
                     st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                 except FileNotFoundError:
-                    seen_arcnames.add(arcname)
-                    missing.append((arcname, "항목이 없습니다" if top_level else "열 수 없는 파일"))
+                    add_missing(key, arcname, "항목이 없습니다" if top_level else "열 수 없는 파일")
                     return
                 except OSError:
-                    seen_arcnames.add(arcname)
-                    missing.append((arcname, "열 수 없는 파일"))
+                    add_missing(key, arcname, "열 수 없는 파일")
                     return
                 if stat.S_ISLNK(st.st_mode):
                     return
                 if (st.st_dev, st.st_ino) in locked:
-                    seen_arcnames.add(arcname)
-                    missing.append((arcname, "잠긴 파일"))
+                    add_missing(key, arcname, "잠긴 파일")
                     return
                 try:
                     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent_fd)
                 except OSError as e:
                     if top_level and e.errno == errno.ELOOP:
                         raise FileError(409, "경로가 바뀌었습니다(심볼릭 링크)") from None
-                    seen_arcnames.add(arcname)
-                    missing.append((arcname, "열 수 없는 파일"))
+                    add_missing(key, arcname, "열 수 없는 파일")
                     return
                 try:
                     fst = os.fstat(fd)
                     if not stat.S_ISREG(fst.st_mode):
                         os.close(fd)
-                        seen_arcnames.add(arcname)
-                        missing.append((arcname, "일반 파일이 아닙니다"))
+                        add_missing(key, arcname, "일반 파일이 아닙니다")
                         return
                     os.set_blocking(fd, True)
                     size = fst.st_size
@@ -460,10 +502,11 @@ class FileManager:
                     except OSError:
                         pass
                     raise
-                seen_arcnames.add(arcname)
-                name_bytes = arcname.encode("utf-8")
+                seen_rel.add(key)
+                safe_arc = claim_arc(arcname)
+                name_bytes = safe_arc.encode("utf-8")
                 entries.append(ZipEntry(
-                    arcname=arcname,
+                    arcname=safe_arc,
                     name_bytes=name_bytes,
                     size=size,
                     dostime=dostime,
@@ -481,28 +524,23 @@ class FileManager:
                     return
                 children.sort(key=lambda e: (unicodedata.normalize("NFC", e.name).casefold(), e.name))
                 for child in children:
-                    if not show_hidden and is_hidden(child.name):
-                        continue
-                    try:
-                        cst = child.stat(follow_symlinks=False)
-                    except OSError:
-                        arc = "/".join((*arc_prefix, child.name))
-                        if arc not in seen_arcnames:
-                            seen_arcnames.add(arc)
-                            missing.append((arc, "열 수 없는 파일"))
-                        continue
-                    if stat.S_ISLNK(cst.st_mode):
+                    if child.name == PENDING_DIR or (not show_hidden and is_hidden(child.name)):
                         continue
                     child_rel = (*rel_prefix, child.name)
                     child_arc = (*arc_prefix, child.name)
+                    key = (root.key, child_rel)
+                    try:
+                        cst = child.stat(follow_symlinks=False)
+                    except OSError:
+                        add_missing(key, "/".join(child_arc), "열 수 없는 파일")
+                        continue
+                    if stat.S_ISLNK(cst.st_mode):
+                        continue
                     if stat.S_ISDIR(cst.st_mode):
                         try:
                             sub_fd = _open_dir(child.name, dir_fd)
                         except OSError:
-                            arc = "/".join(child_arc)
-                            if arc not in seen_arcnames:
-                                seen_arcnames.add(arc)
-                                missing.append((arc, "열 수 없는 폴더"))
+                            add_missing(key, "/".join(child_arc), "열 수 없는 폴더")
                             continue
                         try:
                             walk_dir(sub_fd, child_rel, child_arc, root)
@@ -519,17 +557,14 @@ class FileManager:
                     else:
                         arc_parts = rel_parts
                     arcname = "/".join(arc_parts)
+                    key = (t.root.key, rel_parts)
                     try:
                         st = os.stat(t.name, dir_fd=t.parent_fd, follow_symlinks=False)
                     except FileNotFoundError:
-                        if arcname not in seen_arcnames:
-                            seen_arcnames.add(arcname)
-                            missing.append((arcname, "항목이 없습니다"))
+                        add_missing(key, arcname, "항목이 없습니다")
                         continue
                     except OSError:
-                        if arcname not in seen_arcnames:
-                            seen_arcnames.add(arcname)
-                            missing.append((arcname, "열 수 없는 파일"))
+                        add_missing(key, arcname, "열 수 없는 파일")
                         continue
                     if stat.S_ISDIR(st.st_mode):
                         try:
@@ -537,9 +572,7 @@ class FileManager:
                         except OSError as e:
                             if e.errno == errno.ELOOP:
                                 raise FileError(409, "경로가 바뀌었습니다(심볼릭 링크)") from None
-                            if arcname not in seen_arcnames:
-                                seen_arcnames.add(arcname)
-                                missing.append((arcname, "열 수 없는 폴더"))
+                            add_missing(key, arcname, "열 수 없는 폴더")
                             continue
                         try:
                             walk_dir(dir_fd, rel_parts, arc_parts, t.root)
@@ -623,12 +656,28 @@ class FileManager:
             return None
 
     # ---- 변경 ----
+    def mkdir_at(self, fd: int, name: str, locked: Locked) -> None:
+        self._check_name(fd, name, locked)
+        os.mkdir(name, 0o755, dir_fd=fd)
+
+    def rename_at(self, t: Target, fd: int, name: str, locked: Locked, *, replace: bool = False) -> None:
+        """호출자가 연 두 자리의 잠금과 폴더 포함 관계를 검사한다."""
+        self._check_unlocked(t, locked)
+        self._check_name(fd, name, locked)
+        src = self._lstat(t)
+        if stat.S_ISDIR(src.st_mode) and self._inside(fd, identity(src)):
+            raise FileError(400, "폴더를 자기 안으로 옮길 수 없습니다")
+        if replace:
+            os.replace(t.name, name, src_dir_fd=t.parent_fd, dst_dir_fd=fd)
+        else:
+            _renameat2(t.parent_fd, t.name, fd, name)
+
     def mkdir(self, root_key: object, rel: object, name: object) -> None:
         name = check_name(name)
-        with self.resolve(root_key, rel) as t:
+        with guard.change() as held, self.resolve(root_key, rel) as t:
             fd = _open_dir(t.name, t.parent_fd) if t.name else os.dup(t.parent_fd)
             try:
-                os.mkdir(name, 0o755, dir_fd=fd)
+                self.mkdir_at(fd, name, self._locks(held))
             except FileExistsError:
                 raise FileError(409, "같은 이름이 이미 있습니다") from None
             finally:
@@ -636,14 +685,13 @@ class FileManager:
 
     def rename(self, root_key: object, rel: object, new_name: object) -> str:
         new_name = check_name(new_name)
-        locked = self.locked_ids()
-        with self.resolve(root_key, rel, follow_last=False) as t:
+        with guard.change() as held, self.resolve(root_key, rel, follow_last=False) as t:
             if not t.name:
                 raise FileError(400, "허용 루트 자체는 바꿀 수 없습니다")
-            self._check_unlocked(t, locked)
+            locked = self._locks(held)
             old_real = os.path.join(t.root.path, t.rel)
             try:
-                _renameat2(t.parent_fd, t.name, t.parent_fd, new_name)
+                self.rename_at(t, t.parent_fd, new_name, locked)
             except OSError as e:
                 raise self._os_error(e) from None
             new_rel = "/".join(p for p in (t.rel.rsplit("/", 1)[0] if "/" in t.rel else "", new_name) if p)
@@ -653,30 +701,26 @@ class FileManager:
 
     def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object) -> int:
         items = self._items(rels)
-        locked = self.locked_ids()
         moved = 0
-        with self.resolve(dest_root, dest_rel) as d:
-            dest_fd = _open_dir(d.name, d.parent_fd) if d.name else os.dup(d.parent_fd)
-            dest_real = os.path.join(d.root.path, d.rel) if d.rel else d.root.path
-            try:
-                for rel in items:
+        for rel in items:
+            with guard.change() as held, self.resolve(dest_root, dest_rel) as d:
+                dest_fd = _open_dir(d.name, d.parent_fd) if d.name else os.dup(d.parent_fd)
+                dest_real = os.path.join(d.root.path, d.rel) if d.rel else d.root.path
+                try:
                     with self.resolve(root_key, rel, follow_last=False) as t:
                         if not t.name:
                             raise FileError(400, "허용 루트 자체는 옮길 수 없습니다")
-                        self._check_unlocked(t, locked)
-                        src = self._lstat(t)
-                        if stat.S_ISDIR(src.st_mode) and self._inside(dest_fd, (src.st_dev, src.st_ino)):
-                            raise FileError(400, "폴더를 자기 안으로 옮길 수 없습니다")
+                        locked = self._locks(held)
                         old_real = os.path.join(t.root.path, t.rel)
                         try:
-                            _renameat2(t.parent_fd, t.name, dest_fd, t.name)
+                            self.rename_at(t, dest_fd, t.name, locked)
                         except OSError as e:
                             raise self._os_error(e) from None
                         if self.on_change:
                             self.on_change("move", old_real, os.path.join(dest_real, t.name))
                         moved += 1
-            finally:
-                os.close(dest_fd)
+                finally:
+                    os.close(dest_fd)
         return moved
 
     @staticmethod
@@ -704,29 +748,114 @@ class FileManager:
         if mode != expected:
             raise FileError(409, "삭제 방식이 바뀌었습니다. 화면을 새로 고친 뒤 다시 확인하십시오")
         items = self._items(rels)
-        locked = self.locked_ids()
         done = 0
         for rel in items:
-            with self.resolve(root_key, rel, follow_last=False) as t:
+            pending = None
+            with guard.change() as held, self.resolve(root_key, rel, follow_last=False) as t:
                 if not t.name:
                     raise FileError(400, "허용 루트 자체는 지울 수 없습니다")
-                if t.rel.split("/")[0] == TRASH_DIR and trash_enabled:
-                    raise FileError(400, "휴지통 안의 항목은 휴지통으로 옮길 수 없습니다")
-                self._check_unlocked(t, locked)
-                st = self._lstat(t)
                 old_real = os.path.join(t.root.path, t.rel)
-                if trash_enabled:
-                    self._to_trash(t)
-                elif stat.S_ISDIR(st.st_mode):
-                    shutil.rmtree(t.name, dir_fd=t.parent_fd)  # 심볼릭 링크를 따라가지 않는 구현(Linux)
-                else:
-                    os.unlink(t.name, dir_fd=t.parent_fd)
+                pending = self.delete_at(t, self._locks(held), trash_enabled)
                 if self.on_change:
                     self.on_change("delete", old_real, None)
                 done += 1
+            if pending:
+                self._purge(t.root, pending)
         return done
 
-    def _to_trash(self, t: Target) -> None:
+    def delete_at(self, t: Target, locked: Locked, trash: bool,
+                  before: Callable[[str], None] | None = None) -> str | None:
+        if t.rel.split("/")[0] == TRASH_DIR and trash:
+            raise FileError(400, "휴지통 안의 항목은 휴지통으로 옮길 수 없습니다")
+        self._check_unlocked(t, locked)
+        st = self._lstat(t)
+        if trash:
+            self._to_trash(t, locked, before)
+        elif stat.S_ISDIR(st.st_mode):
+            return self._stage_delete(t, st, before)
+        elif stat.S_ISREG(st.st_mode) and st.st_dev == t.root.dev:
+            # 파일은 placed 전 중단을 종전처럼 판정 불가로 둔다. 대기 이름은 복구 근거로 쓰지 않는다.
+            return self._stage_delete(t, st)
+        else:
+            os.unlink(t.name, dir_fd=t.parent_fd)
+        return None
+
+    def _stage_delete(self, t: Target, st: os.stat_result,
+                      before: Callable[[str], None] | None = None) -> str | None:
+        """같은 장치 번호라도 마운트가 다르면 이름을 옮길 수 없다."""
+        if st.st_dev != t.root.dev:
+            raise FileError(400, "다른 파일 시스템의 폴더는 지울 수 없습니다")
+        name = f"{secrets.randbits(128):039d}"
+        root_fd = self._walk(t.root, [])
+        try:
+            try:
+                os.mkdir(PENDING_DIR, 0o700, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            fd = _open_dir(PENDING_DIR, root_fd)
+            try:
+                if os.fstat(fd).st_dev != st.st_dev:
+                    raise FileError(400, "삭제 대기 폴더의 장치가 다릅니다")
+                if before:
+                    before(f"{PENDING_DIR}/{name}")
+                _renameat2(t.parent_fd, t.name, fd, name)
+                return name
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV and stat.S_ISREG(st.st_mode):
+                os.unlink(t.name, dir_fd=t.parent_fd)
+                return None
+            if exc.errno == errno.EBUSY:
+                raise FileError(409, "마운트 지점이거나 사용 중인 폴더는 지울 수 없습니다") from None
+            raise self._os_error(exc) from None
+        finally:
+            os.close(root_fd)
+
+    def _purge(self, root: Root, name: str | None = None, *, stop: threading.Event | None = None) -> None:
+        """잠금 밖에서만 호출한다. 기동 때는 직접 만든 번호 형식만 처리한다."""
+        try:
+            fd = self._walk(root, [PENDING_DIR])
+        except FileError as exc:
+            if exc.status != 404 or name:
+                log.warning("삭제 대기 폴더를 열 수 없습니다")
+            return
+        try:
+            if os.fstat(fd).st_dev != root.dev:
+                log.warning("삭제 대기 폴더의 장치가 다릅니다")
+                return
+            for item in [name] if name else os.listdir(fd):
+                if stop is not None and stop.is_set():
+                    return
+                if len(item) != 39 or not item.isascii() or not item.isdigit():
+                    continue
+                try:
+                    st = os.stat(item, dir_fd=fd, follow_symlinks=False)
+                    if st.st_dev != root.dev:
+                        log.warning("삭제 대기 항목의 장치가 다릅니다")
+                    elif stat.S_ISREG(st.st_mode):
+                        os.unlink(item, dir_fd=fd)
+                    elif stat.S_ISDIR(st.st_mode):
+                        shutil.rmtree(item, dir_fd=fd)
+                    else:
+                        log.warning("삭제 대기 항목의 형식이 다릅니다")
+                except OSError:
+                    log.warning("삭제 대기 항목이 남았습니다. 다음 기동 때 다시 지웁니다")
+        except OSError:
+            log.warning("삭제 대기 목록을 읽을 수 없습니다")
+        finally:
+            os.close(fd)
+
+    def cleanup_pending(self, stop: threading.Event | None = None) -> None:
+        try:
+            for root in self.roots():
+                if stop is not None and stop.is_set():
+                    return
+                self._purge(root, stop=stop)
+        except Exception:
+            log.warning("삭제 대기 폴더를 확인하지 못했습니다")
+
+    def _to_trash(self, t: Target, locked: Locked, before: Callable[[str], None] | None = None) -> None:
         """휴지통은 그 항목이 든 허용 루트 아래 `.trash`다. 같은 이름이 있으면 시각을 붙인다."""
         root_fd = self._walk(t.root, [])
         try:
@@ -739,6 +868,9 @@ class FileManager:
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 for n in range(1000):
                     candidate = t.name if n == 0 else f"{t.name}.{stamp}" + (f"-{n}" if n > 1 else "")
+                    self._check_name(trash_fd, candidate, locked)
+                    if before:
+                        before(f"{TRASH_DIR}/{candidate}")
                     try:
                         _renameat2(t.parent_fd, t.name, trash_fd, candidate)
                         return
@@ -775,8 +907,8 @@ class FileManager:
         return FileError(500, "파일 작업에 실패했습니다")
 
 
-def iter_fd(fd: int, chunk: int = 1 << 20) -> Iterator[bytes]:
-    """내려받기 응답용. 연 fd에서 읽고 끝나면 닫는다."""
+def iter_fd(fd: int, chunk: int = 1 << 20, close: Callable[[], None] | None = None) -> Iterator[bytes]:
+    """내려받기 응답용. 연 fd에서 읽고 끝나면 닫는다. 다른 곳도 닫는 fd는 한 번만 닫는 `close`를 준다."""
     try:
         while True:
             data = os.read(fd, chunk)
@@ -784,7 +916,10 @@ def iter_fd(fd: int, chunk: int = 1 << 20) -> Iterator[bytes]:
                 return
             yield data
     finally:
-        os.close(fd)
+        if close is None:
+            os.close(fd)
+        else:
+            close()
 
 
 def _dos_datetime(mtime: float) -> tuple[int, int]:
@@ -798,7 +933,31 @@ def _dos_datetime(mtime: float) -> tuple[int, int]:
     return dostime, dosdate
 
 
+def _zip_text(text: str) -> str:
+    """디스크 이름의 surrogateescape 바이트를 UTF-8 대체 문자(U+FFFD)로 바꾼다. 정상 문자열은 그대로다."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return os.fsencode(text).decode("utf-8", "replace")
+
+
+def _unique_arcname(arcname: str, seen: set[str]) -> str:
+    """대체 뒤 겹치는 ZIP 안 이름은 확장자 앞에 ` (2)`처럼 번호를 붙인다."""
+    if arcname not in seen:
+        return arcname
+    parent, sep, base = arcname.rpartition("/")
+    stem, ext = os.path.splitext(base)
+    n = 2
+    while True:
+        candidate = f"{parent}{sep}{stem} ({n}){ext}"
+        if candidate not in seen:
+            return candidate
+        n += 1
+
+
 def _safe_zip_label(name: str) -> str:
+    name = _zip_text(name)
     cleaned = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32 or ord(c) == 127) else c for c in name).strip(" .")
     return cleaned or "files"
 

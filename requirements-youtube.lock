@@ -1,0 +1,21 @@
+# 유튜브 선택 의존 묶음(yt-dlp, yt-dlp-ejs, deno와 그 하위 의존성)의 판과 SHA-256. 손으로 고치지 않는다.
+# 최상위 판은 requirements-youtube.txt가 정본이고, 이 파일은 그 판에 맞춰 만든다(tests/common/test_install.py가 견준다).
+# 해시는 모든 배포 파일(x86_64·aarch64 휠 포함)을 담는다.
+# 다시 만들기(requirements-youtube.txt를 바꾼 뒤):
+#   uv pip compile requirements-youtube.txt --universal --python-version 3.15 --generate-hashes --no-header --no-annotate -o requirements-youtube.lock
+#   이어서 이 머리말을 다시 붙인다.
+# 2026-12-02: 그때 쓰던 이미지에 깔린 판 그대로 만들었다(uv 0.13.12). 2026-12-25에 requirements.lock에서 줄을 그대로 옮겼다.
+# 그 뒤에 판을 올린 묶음은 위 명령으로 그 묶음만 바꿔 다시 만들었다.
+deno==2.9.8 \
+    --hash=sha256:338245af268724ae55ebebdb81270a0553b665affde8bdd80b01b8f1c07c7163 \
+    --hash=sha256:3e286918a36f436134336c5c6ef37dfe3a27f16ea22cd6af452ab7daa4ef1da4 \
+    --hash=sha256:60dd97e612b8bab67c8080712646a821071e3809909489f853763cea19617700 \
+    --hash=sha256:b1d1318e7deda8efd593aefa8b565a827fe71cf83aeff09d3a5ceb047444ca18 \
+    --hash=sha256:b82eac91d3e3f6fe37d94a12f833550e05029274cb9020b1e3f0f61e1678dc24 \
+    --hash=sha256:f050f14d259f1e6f39a86aa8dd85f787df2311fc8ceb0be57485a127567ae137
+yt-dlp==2026.12.12 \
+    --hash=sha256:76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974 \
+    --hash=sha256:972667be758bdcecc53a45bd8cadd16b90f36acc8d8e3678bda3edbb7fe44b0a
+yt-dlp-ejs==0.9.0 \
+    --hash=sha256:26645e3c6ef8cf9fe1ecd99fbbc56c4e2571ee00d0e405bf042b8ceeed55659b \
+    --hash=sha256:2a2c83c142f2db31bb088bbd40eb29ea3cd4740d501d7d4d895a7d29f3582561

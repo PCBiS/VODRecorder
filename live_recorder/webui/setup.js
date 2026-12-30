@@ -22,12 +22,12 @@ async function submitSetup(event) {
   if (rule && (body.password.length < rule.min || body.password.length > rule.max)) { showError(rule.text); return; }
   if (body.password !== body.password_confirm) { showError("비밀번호가 서로 다릅니다"); return; }
   try {
-    const resp = await fetch("/api/setup", {
+    const resp = await fetch(lrHub("/api/setup"), {
       method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify(body),
     });
-    if (resp.ok) { location.replace("/"); return; }
+    if (resp.ok) { location.replace(lrHub("/")); return; }
     const data = await resp.json().catch(() => ({}));
-    if (resp.status === 409 || resp.status === 401) { location.replace("/login"); return; } // 이미 계정이 있다
+    if (resp.status === 409 || resp.status === 401) { location.replace(lrHub("/login")); return; } // 이미 계정이 있다
     showError(data.error || "계정을 만들지 못했습니다");
   } catch (e) {
     showError("서버에 연결하지 못했습니다");
@@ -41,8 +41,9 @@ async function start() {
   errorBox = document.getElementById("setup-error");
   form.addEventListener("submit", submitSetup);
   // 규칙을 받지 못하면 규칙 문구를 보일 수 없으므로 시작 실패로 본다
-  const resp = await fetch("/api/mode", { credentials: "same-origin" });
-  if (!resp.ok) throw new Error(`/api/mode ${resp.status}`);
+  const modeUrl = lrHub("/api/mode");
+  const resp = await fetch(modeUrl, { credentials: "same-origin" });
+  if (!resp.ok) throw new Error(`${modeUrl} ${resp.status}`);
   const mode = await resp.json();
   rule = mode.password;
   if (mode.setup_code === false) {

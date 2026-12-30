@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, HTTPException
 
 from ...core.store import is_existing_file, session_check_path
+from ...instance import scope
 from ...platforms import registry
 
 if TYPE_CHECKING:
@@ -20,7 +21,7 @@ log = logging.getLogger("live_recorder.web")
 SESSION_KEYS = ("id", "channel_id", "live_id", "title", "source", "note", "started_at", "ended_at", "end_reason",
                 "end_detail", "exit_code", "bytes", "media_seconds", "finalize_status", "finalize_detail",
                 "first_media_time", "last_media_time", "quality_label", "url_refreshes", "platform", "video_codec",
-                "file_missing_at", "deleted_in_app_at")
+                "file_missing_at", "deleted_in_app_at", "archived_at")
 VIEW_SESSION_KEYS = ("id", "ch", "channel_name", "title", "source", "started_at", "ended_at", "end_reason",
                      "exit_code", "bytes", "media_seconds", "finalize_status", "first_media_time", "last_media_time",
                      "url_refreshes", "file", "file_exists", "timemachine", "video_codec")  # 화면이 수신 방식 표시를 감출지
@@ -61,21 +62,28 @@ def build(ctx: "WebContext") -> APIRouter:
         }
         if include_meta:
             item["file_missing_at"] = row.get("file_missing_at")
+            item["archived_at"] = row.get("archived_at")
             item["deleted_in_app_at"] = row.get("deleted_in_app_at")
         return item
 
     def _merge_map(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-        wanted = {(it.get("platform") or registry.DEFAULT, it["channel_id"], it["live_id"])
-                  for it in items if it.get("live_id")}
+        own = scope.platform()
+        wanted = {(pid, it["channel_id"], it["live_id"])
+                  for it in items
+                  if it.get("live_id") and (pid := scope.legacy_platform(it, registry.DEFAULT)) is not None
+                  and (own is None or pid == own)}
         if not wanted:
             return {}
         active_or_done = ("done", "queued", "waiting", "running", "paused", "verifying", "moving")
         by_group_sids: dict[tuple[str, tuple[int, ...]], dict[str, Any]] = {}
         for m in engine.store.list_merges(limit=500):
-            key = (m["platform"], m["channel_id"], m["live_id"])
+            m_pid = m["platform"] if own is None else scope.legacy_platform(m, registry.DEFAULT)
+            if m_pid is None or (own is not None and m_pid != own):
+                continue
+            key = (m_pid, m["channel_id"], m["live_id"])
             if key not in wanted:
                 continue
-            prefix = "" if m["platform"] == registry.DEFAULT else f"{m['platform']}:"
+            prefix = "" if m_pid == registry.DEFAULT else f"{m_pid}:"
             gk = f"{prefix}{m['channel_id']}:{m['live_id']}"
             sids_key = tuple(sorted(int(x) for x in (m.get("session_ids") or [])))
             cur = by_group_sids.get((gk, sids_key))
@@ -96,12 +104,15 @@ def build(ctx: "WebContext") -> APIRouter:
         order = {(ch.platform, ch.channel_id): (i, ch.name) for i, ch in enumerate(engine.store.list_channels(), 1)}
         stat_cache: dict[str, bool] = {}
         out = []
+        own = scope.platform()
         for row in rows:
+            pid = scope.legacy_platform(row, registry.DEFAULT)
+            if pid is None or (own is not None and pid != own):
+                continue
             item = {k: row.get(k) for k in SESSION_KEYS}
             path = row["output_path"] or row["final_path"]
             item["file"] = Path(path).name if path else None
             item["file_exists"] = _session_file_exists(row, stat_cache)
-            pid = row.get("platform") or registry.DEFAULT
             index, name = order.get((pid, row["channel_id"]), (0, None))
             item["ch"], item["channel_name"] = index, name
             found = registry.find(pid)

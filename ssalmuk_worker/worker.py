@@ -635,11 +635,18 @@ class Worker:
             pass
 
     async def _run_cmd(self, cid: str, cmd: dict) -> None:
-        ok, code, msg = await bridge.run_cmd(self.watcher, cmd["name"], cmd["args"], self.data)
-        if ok and cmd["name"] == "shot":
-            msg = self.copy_shot()
-        self.write_done(cid, cmd["name"], ok, code, msg)
-        self.cmd_running = None
+        try:
+            try:
+                ok, code, msg = await bridge.run_cmd(self.watcher, cmd["name"], cmd["args"], self.data)
+                if ok and cmd["name"] == "shot":
+                    msg = self.copy_shot()
+                    if msg:
+                        ok, code = False, "error"
+            except Exception as exc:  # 예외 문구에 들어 있을 수 있는 원문은 보내지 않는다.
+                ok, code, msg = False, "error", type(exc).__name__
+            self.write_done(cid, cmd["name"], ok, code, msg)
+        finally:
+            self.cmd_running = None
 
     def copy_shot(self) -> str:
         try:

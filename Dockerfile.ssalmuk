@@ -4,7 +4,7 @@
 # 판은 /opt/ssalmuk/chrome-version.txt와 hello의 chrome 값으로 남긴다).
 #   docker build --pull --build-arg REFRESH=$(date +%Y%m%d) -f Dockerfile.ssalmuk -t vodrecorder-watch:local .
 # 이미지에 Google Chrome이 들어간다. 재배포가 허락되지 않으므로 저장소에 올리지 말고 쓰는 곳에서 빌드한다.
-ARG PYTHON_IMAGE=python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+ARG PYTHON_IMAGE=python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 ARG SSALMUK_CORE_VERSION=0.6.1
 ARG SSALMUK_CORE_SHA256=e9ef9b764086564b10d9afdb5180a799b2c925b57d3b7bbf872063d35bf40f41
 
@@ -40,20 +40,39 @@ RUN cd /opt/ssalmuk/core && find . -name '__pycache__' -prune -exec rm -rf {} + 
  && { [ "$got" = "${SSALMUK_CORE_SHA256}" ] || { echo "시청 핵심 소스의 해시가 다르다: $got" >&2; exit 1; }; } \
  && grep -qx "__version__ = \"${SSALMUK_CORE_VERSION}\"" chzzk_log_ssalmuk/__init__.py
 
+# ---- Playwright 드라이버에 쓸 Node.js (linux/amd64) ----
+FROM ${PYTHON_IMAGE} AS watch-node
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 xz-utils \
+ && archive="node-v${NODE_VERSION}-linux-x64" \
+ && curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/${archive}.tar.xz" \
+ && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+ && tar -xJf /tmp/node.tar.xz -C /tmp "${archive}/bin/node" "${archive}/LICENSE" \
+ && install -m 0755 "/tmp/${archive}/bin/node" /node \
+ && install -m 0644 "/tmp/${archive}/LICENSE" /node.LICENSE \
+ && test "$(/node --version)" = "v${NODE_VERSION}"
+
 # ---- 실행 이미지 ----
 FROM ${PYTHON_IMAGE}
 ARG REFRESH=
 ARG SSALMUK_CORE_VERSION
 ARG SSALMUK_CORE_SHA256
 ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1
-# 웹 서버와 VNC는 넣지 않는다(tini → python -m ssalmuk_worker)
+# 웹 서버와 VNC는 넣지 않는다(tini → python -m ssalmuk_worker). libatomic1은 Node.js가 쓴다
 RUN echo "REFRESH=${REFRESH}" && apt-get update && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends ca-certificates tini xvfb pulseaudio pulseaudio-utils fonts-noto-cjk \
+ && apt-get install -y --no-install-recommends ca-certificates libatomic1 tini xvfb pulseaudio pulseaudio-utils fonts-noto-cjk \
  && rm -rf /var/lib/apt/lists/*
 # 핵심 의존은 playwright(와 greenlet) 휠뿐이다. 해시가 맞는 휠만 깔고 빠진 의존이 없는지 pip check로 본다
 COPY --from=core /opt/ssalmuk/core/requirements-core.lock /opt/ssalmuk/requirements-core.lock
+COPY --from=watch-node /node /usr/local/bin/node
+COPY --from=watch-node /node.LICENSE /usr/share/licenses/nodejs/LICENSE
+ENV PLAYWRIGHT_NODEJS_PATH=/usr/local/bin/node
 RUN pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: -r /opt/ssalmuk/requirements-core.lock \
- && pip check
+ && pip check \
+ && python -c 'from pathlib import Path; import playwright; (Path(playwright.__file__).with_name("driver") / "node").unlink()' \
+ && node --version \
+ && python -c 'from playwright.sync_api import sync_playwright; driver = sync_playwright().start(); driver.stop()'
 # Chrome은 Google apt 저장소에서 받는다. 위에서 지문을 확인한 키로만 저장소 서명을 검사하고,
 # 설치 뒤 출처 파일과 키링을 지운다. 실행은 uid 1000이라 apt를 쓰지 않는다
 COPY --from=chrome-key /google-chrome.gpg /etc/apt/keyrings/google-chrome.gpg

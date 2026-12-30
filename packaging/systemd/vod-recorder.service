@@ -18,9 +18,12 @@ ExecStart=%h/.local/bin/vod-recorder web --quiet
 #Environment=LIVE_RECORDER_LOG_DIR=%h/.local/state/vod-recorder/logs
 #Environment=LIVE_RECORDER_HOST=127.0.0.1
 #Environment=LIVE_RECORDER_PORT=8080
-# 녹화를 닫고 마무리할 시간(녹화 프로세스 종료와 파일 정리)을 넉넉히 준다
+# 멈출 때는 실행기(주 프로세스)에만 종료 신호를 보내고 끝날 때까지 기다립니다. 실행기가 플랫폼, 허브 순서로 끝냅니다.
+# 주 프로세스가 이미 끝났으면 $MAINPID가 비어 있어 바로 넘어갑니다
+ExecStop=/bin/sh -c 'test -z "$$MAINPID" || { kill -TERM "$$MAINPID"; while kill -0 "$$MAINPID" 2>/dev/null; do sleep 0.2; done; }'
+# 녹화를 닫고 마무리할 시간을 넉넉히 줍니다
 KillSignal=SIGTERM
-TimeoutStopSec=60
+TimeoutStopSec=120
 Restart=on-failure
 RestartSec=10
 

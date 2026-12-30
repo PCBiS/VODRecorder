@@ -26,12 +26,14 @@ import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import PROGRAM_NAME, __version__
-from .core import store as st
+from .about import _tool_version
 from .core.config import AppConfig, Settings
-from .platforms import credentials
+
+if TYPE_CHECKING:
+    from .core import store as st
 
 MAX_BYTES = 4 * 1024 * 1024
 KEEP = 3
@@ -105,14 +107,6 @@ def _platform_tool_status(cfg: AppConfig, enabled: list[str], disabled: list[str
     return out
 
 
-def _tool_version(exe: str) -> str:
-    try:
-        out = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=15).stdout
-        return out.splitlines()[0][:120] if out else "알 수 없음"
-    except (OSError, subprocess.TimeoutExpired):
-        return "없음"
-
-
 def _disk(path: Path) -> dict[str, int] | None:
     try:
         du = shutil.disk_usage(path)
@@ -121,7 +115,15 @@ def _disk(path: Path) -> dict[str, int] | None:
     return {"total": du.total, "used": du.used, "free": du.free}
 
 
+def disks(cfg: AppConfig) -> dict[str, dict[str, int] | None]:
+    """이 프로세스가 쓰는 폴더의 디스크. 나뉜 방식의 플랫폼 컨테이너는 자기 폴더만 붙이므로 그 위를 재면 다른 디스크가 나온다."""
+    recordings = Path(cfg.record_root) / cfg.platform if cfg.platform else Path(cfg.record_root)
+    return {"data": _disk(cfg.instance_dir), "recordings": _disk(recordings), "logs": _disk(cfg.instance_log_dir)}
+
+
 def _settings(cfg: AppConfig, store: st.Store) -> dict[str, Any]:
+    from .platforms import credentials
+
     s = store.get_settings()
     out: dict[str, Any] = {}
     for key in Settings.keys():
@@ -141,13 +143,22 @@ def _settings(cfg: AppConfig, store: st.Store) -> dict[str, Any]:
     channels = store.list_channels()
     out["channels"] = [{"index": i, "quality": c.quality, "extension": c.extension, "auto_record": c.auto_record, "video_codec": c.video_codec}
                        for i, c in enumerate(channels, 1)]
-    out["secrets"] = {"cookies": credentials.exists(cfg), "telegram": cfg.telegram_path.exists(),
-                      "account": cfg.account_path.exists(), "setup_code": cfg.setup_code_path.exists()}  # 있는지만
+    if cfg.attached:
+        out["secrets"] = {"cookies": credentials.exists(cfg), "telegram": False,
+                          "account": False, "setup_code": False}
+    else:
+        out["secrets"] = {"cookies": credentials.exists(cfg), "telegram": cfg.telegram_path.exists(),
+                          "account": cfg.account_path.exists(), "setup_code": cfg.setup_code_path.exists()}  # 있는지만
     return out
 
 
-def _log_lines(log_dir: Path) -> list[dict]:
-    files = sorted(log_dir.glob("live-recorder.log*"), key=lambda p: p.stat().st_mtime)
+def _log_lines(log_dir: Path, name: str = "live-recorder.log") -> list[dict]:
+    files = []
+    for p in log_dir.glob(f"{name}*"):
+        suffix = p.name[len(name):]
+        if suffix == "" or (suffix.startswith(".") and suffix[1:].isdigit()):
+            files.append(p)
+    files.sort(key=lambda p: p.stat().st_mtime)
     lines: list[str] = []
     for f in files:
         try:
@@ -204,10 +215,11 @@ def _sessions(store: st.Store, records: list[dict], limit: int) -> list[dict]:
 def build(cfg: AppConfig, symptom: str = "other", *, session_limit: int = 200) -> bytes:
     if symptom not in SYMPTOMS:
         raise ValueError(f"증상은 {', '.join(SYMPTOMS)} 가운데 하나입니다")
-    records = _log_lines(cfg.log_dir)
+    records = _log_lines(cfg.instance_log_dir, cfg.log_filename)
+    from .core import store as st
     from .core.secretstore import read_setup_code
 
-    code = read_setup_code(cfg.setup_code_path)
+    code = None if cfg.attached else read_setup_code(cfg.setup_code_path)  # 허브 몫 파일은 읽지 않는다
     store = st.Store(cfg.db_path, cfg.record_root) if cfg.db_path.exists() else None
     enabled = store.enabled_platforms() if store else []
     disabled = store.disabled_platforms() if store else []
@@ -221,7 +233,7 @@ def build(cfg: AppConfig, symptom: str = "other", *, session_limit: int = 200) -
                          **_platform_tools(enabled, disabled)},
             "tools": _platform_tool_status(cfg, enabled, disabled),
             "gates": _gates(store, enabled, disabled),  # 요청 창구. 외부 도구의 판·출처·받아 둔 판·마지막 갱신
-            "disk": {"data": _disk(cfg.data_dir), "recordings": _disk(cfg.record_root), "logs": _disk(cfg.log_dir)},
+            "disk": disks(cfg),
         }
         parts = {"summary.json": summary, "log_summary.json": _log_summary(records)}
         if store:
@@ -251,7 +263,7 @@ def build(cfg: AppConfig, symptom: str = "other", *, session_limit: int = 200) -
 
 def create(cfg: AppConfig, symptom: str = "other") -> Path:
     data = build(cfg, symptom)
-    folder = cfg.log_dir / "diagnostics"
+    folder = cfg.instance_log_dir / "diagnostics"
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
     name = time.strftime("diagnostic-%Y%m%d-%H%M%S", time.gmtime()) + f"-{os.getpid()}.zip"

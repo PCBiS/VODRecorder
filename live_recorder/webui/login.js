@@ -30,10 +30,10 @@ async function submitLogin(event) {
   errorBox.hidden = true;
   const body = { username: form.username.value, password: form.password.value };
   try {
-    const resp = await fetch("/api/login", {
+    const resp = await fetch(lrHub("/api/login"), {
       method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify(body),
     });
-    if (resp.ok) { writeFailures(0); location.replace("/"); return; }
+    if (resp.ok) { writeFailures(0); location.replace(lrHub("/")); return; }
     if (resp.status === 401) writeFailures(readFailures() + 1); // 틀린 사용자 이름·비밀번호만 센다(잠금·연결 오류는 세지 않는다)
     const data = await resp.json().catch(() => ({}));
     errorBox.textContent = data.error || "로그인하지 못했습니다";

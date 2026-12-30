@@ -27,7 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..instance import scope
 from .config import ConfigError
+from .pathguard import guard
 
 if TYPE_CHECKING:  # 형식 표시만. 실제로 불러오지 않는다
     from .events import Event, EventBus
@@ -51,6 +53,7 @@ class AccessRule:
     level: str  # PUBLIC | VIEW | LOGIN
     # 접근 키로 열 수 있는지와 필요한 권한: KEY_VIEW | KEY_OPERATE | KEY_NONE(키로는 열리지 않는다, 기본)
     key: str = "none"
+    key_extra: str = ""
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ class SettingSpec:
     label: str = ""
     list_value: bool = False  # 값이 목록이다(설정 API가 목록을 받는다)
     path: bool = False  # 경로다. 진단 요약에는 설정 여부만 적는다
+    read_only: bool = False  # 화면 설정 API에서 바꿀 수 없다(읽기 전용 안내)
 
 
 @dataclass
@@ -98,6 +102,7 @@ class ExtensionContext:
     disk_free: Callable[[Path], int] | None = None  # 여유 공간(시험이 바꿔 넣는다)
     gate_provider: Callable[[str], Any] | None = None  # 플랫폼 요청 창구(중심부가 넣는다)
     notifier: Any = None  # 중심부 알림(bind가 넣고 stop이 뺀다)
+    peers: Any = None  # 함께 도는 다른 플랫폼의 녹화·디스크(instance.peers)
     live_states_provider: Callable[[str], dict[str, tuple[bool, int]]] | None = None
     live_states_with_ids_provider: Callable[[str], dict[str, tuple[bool, int, str | None]]] | None = None
 
@@ -122,11 +127,11 @@ class ExtensionContext:
         return self.store.get_settings()
 
     def notify(self, title: str, body: str = "", *, key: str = "", dedupe_seconds: int = 0,
-               button: tuple[str, str] | None = None, on_result: Callable[[bool], None] | None = None) -> str:
+               button: tuple[str, str] | None = None, on_result: Callable[[str], None] | None = None) -> str:
         """텔레그램 알림. 어느 스레드에서 불러도 되고 기다리거나 예외를 내지 않는다.
         사건별 켜고 끄기는 확장이 정한다. key가 같은 알림은 dedupe_seconds 안에 다시 보내지 않는다(0이면 억제하지 않음).
         button=(글, 값)이면 단추를 붙인다(이 확장이 buttons()로 누름을 받고 있을 때만. 아니면 글만 보낸다).
-        queued를 돌려준 알림의 최종 결과는 작업 스레드에서 on_result(성공 여부)로 넘긴다.
+        queued를 돌려준 알림의 최종 결과는 작업 스레드에서 on_result(까닭 글자: sent·failed·expired·off·repeat·limited·full)로 넘긴다.
         돌려주는 값: queued, off, repeat, full, limited, error."""
         notifier, store = self.notifier, self.store
         if notifier is None or store is None:
@@ -141,12 +146,12 @@ class ExtensionContext:
 
     def buttons(self, handler: Callable[[str], str | None] | None) -> bool:
         """알림 단추 누름을 받기 시작한다(처리 함수: 값 → 답할 글, 작업 스레드에서 불린다). None이면 그만둔다.
-        같은 봇으로 갱신을 받는 곳은 하나여야 한다(텔레그램 제약). 알림이 없으면 False."""
+        같은 봇으로 갱신을 받는 곳은 하나여야 한다(텔레그램 제약). 알림이 없거나 단추를 꺼 둔 알림기이면 False."""
         notifier = self.notifier
         if notifier is None:
             return False
         notifier.set_button_handler(self.name, handler)
-        return True
+        return handler is None or not getattr(notifier, "buttons_off", False)
 
 
 class Extension:
@@ -155,6 +160,8 @@ class Extension:
     description: str = ""  # 설정 > 일반의 공통·플랫폼 탭 확장 목록에 보이는 설명
     version: str = "0"
     requires: tuple[str, ...] = ()
+    # 애드온이면 딸린 확장의 이름(`requires`에도 있어야 한다). 설정에서는 그 확장의 칸 안에 체크 칸과 이름만 보인다
+    addon_of: str = ""
     # 켜져 있어야 하는 플랫폼(켜야 쓰는 플랫폼). 꺼져 있으면 이 확장을 켤 수 없다
     requires_platforms: tuple[str, ...] = ()
     # 이전 빌드에서 올라올 때 한 번 읽는 것: 켜고 끄기 키와 그 키가 없을 때의 값, Settings에 있던 설정 키
@@ -214,6 +221,10 @@ class Extension:
         """설정 저장 뒤(이 확장의 키가 바뀌었을 때)."""
         return None
 
+    def archive_downloads(self, ctx: ExtensionContext) -> dict[Path, tuple[str, str]]:
+        """받은 파일의 절대 경로와 채널의 (ID, 이름). 모르는 ID는 빈 글자다."""
+        return {}
+
     def file_roots(self, ctx: ExtensionContext) -> list[tuple[str, str, str]]:
         """파일 관리자의 허용 폴더(실제 경로, 표시 이름, 출처)."""
         return []
@@ -243,18 +254,39 @@ class Extension:
 
 
 # ---- 등록 ----
-# 제품에 들어 있는 확장(이름 → 모듈, 이 순서로 켠다). 중심부는 이 표로만 안다(이름으로 불러 쓰지 않는다)
-BUILTIN: dict[str, str] = {
-    "downloads": "live_recorder.ext.downloads.extension",
-    "replay": "live_recorder.ext.replay.extension",
-    "clips": "live_recorder.ext.clips.extension",
-    "youtube_video": "live_recorder.ext.youtube_video.extension",
-    "cime_media": "live_recorder.ext.cime_media.extension",
-    "chzzk_chat": "live_recorder.ext.chzzk_chat.extension",
-    "reencode": "live_recorder.ext.reencode.extension",
-    "chzzk_log_ssalmuk": "live_recorder.ext.chzzk_log_ssalmuk.extension",
+# 공용 확장: 이름 → (켜는 순서, 모듈). 플랫폼에 딸린 확장은 플랫폼 등록부(platforms.registry.EXTENSIONS)가 내놓는다
+COMMON: dict[str, tuple[int, str]] = {
+    "downloads": (10, "live_recorder.downloads.extension"),
+    "reencode": (70, "live_recorder.ext.reencode.extension"),
 }
+# 공용 확장 가운데 허브 몫(자료 폴더가 `<자료>/hub/ext/<확장>/`). 나머지는 자기 플랫폼 폴더에 둔다.
+HUB_EXTENSIONS: frozenset[str] = frozenset({"reencode"})
+
+
+def _builtin() -> dict[str, str]:
+    from ..platforms import registry
+
+    merged = {**COMMON, **{name: (order, module) for name, (order, module, _) in registry.EXTENSIONS.items()}}
+    if len(merged) != len(COMMON) + len(registry.EXTENSIONS) or len({order for order, _ in merged.values()}) != len(merged):
+        raise ExtensionError("확장 표의 이름이나 순서 번호가 겹칩니다")
+    return {name: module for name, (_, module) in sorted(merged.items(), key=lambda item: item[1][0])}
+
+
+# 제품에 들어 있는 확장(이름 → 모듈, 이 순서로 켠다). 중심부는 이 표로만 안다(이름으로 불러 쓰지 않는다)
+BUILTIN: dict[str, str] = _builtin()
 _known: dict[str, Extension] = {}
+_missing: set[str] = set()  # 이 설치본에 모듈이 없는 BUILTIN 확장 이름
+
+
+def builtin_modules() -> dict[str, str]:
+    """현재 프로세스에서 발견할 공용·자기 플랫폼 확장."""
+    own = scope.platform()
+    if own is None:
+        return BUILTIN
+    from ..platforms import registry
+
+    return {name: module for name, module in BUILTIN.items()
+            if name in COMMON or (name in registry.EXTENSIONS and registry.EXTENSIONS[name][2] == own)}
 
 
 def register(ext: Extension) -> None:
@@ -271,11 +303,29 @@ def known() -> list[Extension]:
     """들어 있는 확장(BUILTIN 순서) 다음에 시험 등이 등록한 확장."""
     import importlib
 
-    for name, module in BUILTIN.items():
-        if name not in _known:
-            register(importlib.import_module(module).EXTENSION)
-    builtin = [_known[n] for n in BUILTIN if n in _known]
+    modules = builtin_modules()
+    for name, module in modules.items():
+        if name in _known or name in _missing:
+            continue
+        try:
+            loaded = importlib.import_module(module)
+        except ModuleNotFoundError as e:
+            # 확장 모듈이나 그 부모 꾸러미가 없을 때만 건너뛴다. 확장 안의 import 실패는 그대로 낸다
+            if not e.name or not (module == e.name or module.startswith(e.name + ".")):
+                raise
+            _missing.add(name)  # 여기서는 로그를 남기지 않는다(로그 설정 전에도 불린다). ExtensionHost.load가 남긴다
+            continue
+        register(loaded.EXTENSION)
+    builtin = [_known[n] for n in modules if n in _known]
+    if scope.platform() is not None:
+        return builtin
     return builtin + [e for n, e in _known.items() if n not in BUILTIN]
+
+
+def missing_names() -> set[str]:
+    """BUILTIN에는 있지만 이 설치본에 모듈이 없는 확장 이름."""
+    known()
+    return _missing.intersection(builtin_modules()) if scope.platform() is not None else set(_missing)
 
 
 def find(name: str) -> Extension | None:
@@ -295,6 +345,10 @@ def known_dot_dirs() -> tuple[str, ...]:
 
 
 def is_available(ext: Extension, cfg) -> bool:
+    # 허브 몫 확장은 허브에 물린 플랫폼에서 쓸 수 없는 확장으로 숨긴다(여러 프로세스가 같은 자료를 함께 돌리지 않게).
+    # 저장해 둔 켜짐은 건드리지 않는다
+    if ext.name in HUB_EXTENSIONS and getattr(cfg, "attached", False):
+        return False
     try:
         return bool(ext.available(cfg))
     except Exception:  # noqa: BLE001 - 판단 오류면 쓸 수 없는 것으로 본다
@@ -460,11 +514,12 @@ def get_setting(store, ext_name: str, key: str) -> Any:
     spec = ext.settings.get(key) if ext else None
     if spec is None:
         raise KeyError(key)
-    value = store.get_extra(setting_key(ext_name, key), spec.default)
+    default = spec.default() if callable(spec.default) else spec.default
+    value = store.get_extra(setting_key(ext_name, key), default)
     try:
         return spec.validate(value)
     except ConfigError:
-        return spec.default
+        return default
 
 
 @dataclass
@@ -480,7 +535,12 @@ class ExtensionHost:
     def load(cls, cfg, wanted: list[str], events, disk_free=None) -> "ExtensionHost":
         """켠 확장 가운데 알려진 것을 고른다. 필요한 확장이 꺼졌거나 없는 확장은 켜지 않는다."""
         host = cls(cfg, events)
-        for ext in known():
+        found = known()
+        for name in builtin_modules():  # 서버 시작마다 한 줄
+            if name in _missing:
+                log.info("이 설치본에 없는 확장이라 건너뛰었다: %s", name,
+                         extra={"event": "extension_missing", "extension": name})
+        for ext in found:
             if ext.name not in wanted:
                 continue
             if not is_available(ext, cfg):
@@ -493,11 +553,13 @@ class ExtensionHost:
                             extra={"event": "extension_skipped", "extension": ext.name})
                 continue
             host.active.append(ext)
-            host.contexts[ext.name] = ExtensionContext(ext.name, cfg, None, events, cfg.data_dir / "ext" / ext.name,
+            ext_root = cfg.hub_extensions_dir if ext.name in HUB_EXTENSIONS else cfg.extensions_dir
+            host.contexts[ext.name] = ExtensionContext(ext.name, cfg, None, events, ext_root / ext.name,
                                                        logging.getLogger(f"live_recorder.ext.{ext.name}"), disk_free)
         return host
 
-    def bind(self, store, gate_provider=None, notifier=None, live_states_provider=None, live_states_with_ids_provider=None) -> None:
+    def bind(self, store, gate_provider=None, notifier=None, live_states_provider=None, live_states_with_ids_provider=None,
+             peers=None) -> None:
         """엔진이 저장소를 연 뒤 부른다. gate_provider는 플랫폼 ID → 요청 창구, notifier는 중심부 알림."""
         for ctx in self.contexts.values():
             ctx.store = store
@@ -505,6 +567,7 @@ class ExtensionHost:
             ctx.notifier = notifier
             ctx.live_states_provider = live_states_provider
             ctx.live_states_with_ids_provider = live_states_with_ids_provider
+            ctx.peers = peers
 
     def ctx(self, ext: Extension) -> ExtensionContext:
         return self.contexts[ext.name]
@@ -594,6 +657,9 @@ class ExtensionHost:
             out.update(self.ctx(ext).settings())
         return out
 
+    def key_extras(self) -> set[str]:
+        return {rule.key_extra for ext in self.active for rule in ext.access_rules if rule.key_extra}
+
     def list_keys(self) -> set[str]:
         return {k for e in self.active for k, spec in e.settings.items() if spec.list_value}
 
@@ -613,6 +679,8 @@ class ExtensionHost:
                 out += [Path(p) for p in ext.lock_targets(self.ctx(ext))]
             except Exception:  # noqa: BLE001
                 log.exception("확장 잠금 대상 조회 오류", extra={"event": "extension_failed", "extension": ext.name})
+                if guard.checking:
+                    raise
         return out
 
     def allowed_dot_dirs(self) -> tuple[str, ...]:

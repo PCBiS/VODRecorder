@@ -80,7 +80,8 @@ def validate(cfg):
             or type(cfg.get("limit")) is not int or not 1 <= cfg["limit"] <= 100
             or not isinstance(cfg.get("channels"), list) or len(cfg["channels"]) > 1000
             or type(cfg.get("delete")) is not bool
-            or ("gap" in cfg and (type(cfg["gap"]) is not int or not GAP_MIN <= cfg["gap"] <= 600))):
+            or ("gap" in cfg and (type(cfg["gap"]) is not int or not GAP_MIN <= cfg["gap"] <= 600))
+            or ("hints_at" in cfg and type(cfg["hints_at"]) is not int)):
         raise ValueError("channel config")
     seen = set()
     for row in cfg["channels"]:

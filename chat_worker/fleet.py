@@ -2,16 +2,17 @@
 import asyncio
 import heapq
 import itertools
-import json
 import os
 import time
 from collections import deque
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import chzzk, protocol as p
 from .archive import iso
+from .worklog import LOG, say
 
 LOOKUP_GAP = 15  # seconds between lookup starts
 TOKEN_GAP = 1  # seconds between chat token requests across the fleet
@@ -22,6 +23,10 @@ PROBE_EVERY = 60  # at most one live check a minute for a channel without socket
 DETECT_TARGET = 120  # off air or unknown: how soon a broadcast start is seen (operator target 1~2 minutes)
 LIVE_TARGET = 300  # connected to a live broadcast: only title, end and room changes wait for this check
 LIVE_RECHECK = 600  # 방송 중이라는 힌트가 같아도 채팅방이 바뀌었는지 다시 묻는 간격
+DOWN_RECHECK = 60  # 접속이 모두 끊긴 채널의 채팅방을 다시 묻는 간격
+DETAIL_RETRY = 60  # 방송 ID 불일치 상세 조회 재시도 간격
+DETAIL_TRIES = 4  # 즉시 1회 + 60초 간격 3회 뒤에는 10분 간격
+HINTS_FRESH = 300  # seconds; the recorder refreshes hints_at every minute, older hints are dropped
 
 
 def kept(row):
@@ -69,6 +74,9 @@ class Fleet:
         self.publish_failed = set()
         self.events = deque(maxlen=60)
         self.boot = os.urandom(12).hex()
+        self.last_status = None
+        self.stages = {}  # channel id -> logged stage of a broadcast id mismatch
+        self.titles = {}  # channel id -> (broadcast id, title) last seen, only to log that it changed
 
     def spawn(self, channel):
         """Make a channel task (first start and restart alike)."""
@@ -152,16 +160,18 @@ class Fleet:
         hint_mismatch = False
         live_recheck = bool(previous and hint is True and previous.kind == "live")
         id_mismatch = live_recheck and live_id is not None and live_id != previous.session
-        asked, since = self.checked_live_ids.get(cid, (None, 0))
+        asked, count, since = self.checked_live_ids.get(cid, (None, 0, 0))
         new_id = id_mismatch and asked != live_id
-        if id_mismatch and not new_id and time.monotonic() - since >= LIVE_RECHECK:
-            # 녹화기 쪽 방송 ID가 옛 값으로 남은 경우다. 확인마다 묻지 않고 10분 간격으로 돌아간다.
-            id_mismatch = False
+        now = time.monotonic()
+        job = self.jobs.get(cid)
+        down = bool(job and hasattr(job[0], "live") and not job[0].live)
+        force_detail = id_mismatch and (new_id or now - since >= (DETAIL_RETRY if count < DETAIL_TRIES else LIVE_RECHECK))
         if previous and hint is not None:
             if hint == (previous.kind == "live"):
+                recheck = DOWN_RECHECK if down else LIVE_RECHECK
                 success = self.succeeded.get(cid, float("-inf"))
-                if not live_recheck or (not id_mismatch and self.checked.get(cid, success) <= success
-                                        and time.monotonic() - success < LIVE_RECHECK):
+                if not live_recheck or (not force_detail and self.checked.get(cid, success) <= success
+                                        and now - success < recheck):
                     return previous
             else:
                 hint_mismatch = self.checked_hints.get(cid) != hint
@@ -171,11 +181,11 @@ class Fleet:
             # 요청에 실패해도 같은 힌트로 정기 조회의 순서를 계속 앞지르지 않는다.
             if hint_mismatch and self.hints.get(cid) == hint:
                 self.checked_hints[cid] = hint
-            if new_id and self.live_ids.get(cid) == live_id:
-                self.checked_live_ids[cid] = (live_id, time.monotonic())
+            if force_detail and self.live_ids.get(cid) == live_id:
+                self.checked_live_ids[cid] = (live_id, 1 if new_id else count + 1, time.monotonic())
             self.checked[cid] = time.monotonic()
             self.next = time.monotonic() + self.spacing
-            options = {"force_detail": True} if id_mismatch else {}
+            options = {"force_detail": True} if force_detail else {}
             try:
                 try:
                     result = await chzzk.lookup(channel, previous, **options)
@@ -190,15 +200,38 @@ class Fleet:
                 self.block()
                 raise
             self.strikes = 0
+            LOG.end("lookup_blocked")
             self.succeeded[cid] = time.monotonic()
             self.known[cid] = result.kind == "live"
             self.shows[cid] = result
-            if live_recheck and self.hints.get(cid) is True and (result.kind == "off"
-                    or (result.room, result.session) == (previous.room, previous.session)):
-                return previous
+            with suppress(Exception):  # log lines only: they must not fail a check that succeeded
+                self.log_result(cid, previous, result, down, id_mismatch and (1 if new_id else count + 1))
+            if live_recheck and self.hints.get(cid) is True:
+                if result.kind == "off":
+                    return previous
+                if (result.room, result.session) == (previous.room, previous.session):
+                    if result.title == previous.title:
+                        return previous
+                    return replace(previous, title=result.title)
             return result
         finally:
             self.release()
+
+    def log_result(self, cid, previous, result, down, tries):
+        """tries: which detail check this was while the recorder names another broadcast, or False."""
+        stage = tries and ("first" if tries == 1 else "retry" if tries <= DETAIL_TRIES else "slow")
+        if stage != self.stages.get(cid, False):
+            self.stages[cid] = stage
+            LOG.note("broadcast_id_mismatch", cid, live_id=result.session, stage=stage or "clear")
+        if down and previous and previous.kind == "live":
+            if result.room != previous.room:
+                LOG.note("room_changed", cid, live_id=result.session)
+            else:
+                LOG.begin("room_recheck", cid, live_id=result.session)
+        session, title = self.titles.get(cid, (None, None))
+        self.titles[cid] = (result.session, result.title)
+        if result.kind == "live" and session == result.session and title != result.title:
+            LOG.note("title_changed", cid, live_id=result.session)
 
     @property
     def spacing(self):
@@ -208,6 +241,7 @@ class Fleet:
         if self.next - time.monotonic() <= self.spacing:
             self.next = time.monotonic() + (300, 600, 1200)[self.strikes]
             self.blocked = self.next
+            LOG.begin("lookup_blocked", wait=round(self.next - time.monotonic()))
             self.strikes = min(2, self.strikes + 1)
 
     async def admit(self):
@@ -271,7 +305,8 @@ class Fleet:
             self.rejected_generation = generation
             with suppress(OSError):
                 path.unlink(missing_ok=True)
-            print(json.dumps(dict(event="cookie_rejected", error=type(exc).__name__)), flush=True)
+            say(event="cookie_rejected", error=type(exc).__name__)
+            LOG.note("cookie_rejected", error=type(exc).__name__)
             return
         self.cookies, self.generation = values, generation
 
@@ -281,20 +316,31 @@ class Fleet:
         except OSError as exc:
             if filename not in self.publish_failed:
                 self.publish_failed.add(filename)
-                print(json.dumps(dict(event="publish_failed", file=filename, error=type(exc).__name__)), flush=True)
+                say(event="publish_failed", file=filename, error=type(exc).__name__)
+                LOG.begin("publish_failed", error=type(exc).__name__)
         else:
             if filename in self.publish_failed:
                 self.publish_failed.remove(filename)
-                print(json.dumps(dict(event="publish_recovered", file=filename)), flush=True)
+                say(event="publish_recovered", file=filename)
+                LOG.end("publish_failed")
 
     async def reconcile(self, cfg, state):
+        raw_cfg = cfg
         if isinstance(cfg, p.Channel):
             cfg = dict(limit=1, channels=[dict(id=cfg.channel_id, name=cfg.name, source="manual", enabled=True)])
         cfg = cfg or dict(limit=1, channels=[])
         before = self.generation
-        self.take_credentials(cfg.get("generation"))
+        if state != "invalid_config" or raw_cfg is None:
+            self.take_credentials(None if raw_cfg is None else cfg.get("generation"))
         self.gap = cfg.get("gap")
-        ordered = ranked(cfg["channels"], self.known)
+        hints_at = cfg.get("hints_at")
+        rows = cfg["channels"]
+        if type(hints_at) is int and not -60 <= time.time() - hints_at <= HINTS_FRESH:
+            rows = [{k: v for k, v in r.items() if k not in ("open", "live_id")} for r in rows]
+            LOG.begin("hints_expired")
+        else:
+            LOG.end("hints_expired")
+        ordered = ranked(rows, self.known)
         self.hints = {r["id"]: r["open"] for r in ordered if r["source"] == "recording" and r.get("open") is not None}
         self.checked_hints = {cid: hint for cid, hint in self.checked_hints.items() if self.hints.get(cid) == hint}
         self.live_ids = {r["id"]: live_id for r in ordered if self.hints.get(r["id"]) is True
@@ -331,6 +377,8 @@ class Fleet:
                 await asyncio.gather(task, return_exceptions=True)
                 self.close_diag(worker)
                 self.event(worker.archive.channel, "stopped")
+                LOG.note("channel_state", cid, state="stopped")
+                LOG.forget(cid)
                 del self.jobs[cid]
                 self.restarts.pop(cid, None)
         for cid, row in selected.items():
@@ -369,15 +417,17 @@ class Fleet:
             kind = getattr(self.jobs[cid][0], "kind", None) if cid in self.jobs else None
             kinds[kind() if callable(kind) else self.probe_kind(r)].append(now - self.checked[cid])
         oldest = {f"oldest{k.title()}": round(max(v)) if v else 0 for k, v in kinds.items()}
-        self.publish_status("status.json", state="running" if rows else state, at=int(wall),
+        status_fields = dict(state=state if state == "invalid_config" else ("running" if rows else state), at=int(wall),
                   boot=self.boot, generation=self.generation, channels=rows,
                   waiting=[r["id"] for r in eligible[len(selected):]], idle=[r["id"] for r in idle],
                   lookup=dict(gap=self.spacing, queued=queued, blocked=max(0, round(self.blocked - now)),
-                              oldest=round(max(ages)) if ages else 0, **oldest))
+                              oldest=round(max(ages)) if ages else 0, **oldest), log=LOG.counters())
+        self.last_status = status_fields
+        self.publish_status("status.json", **status_fields)
         self.publish_status("events.json", events=list(self.events))
         if (self.queue / "delete.json").exists():
             try:
-                self.delete(cfg.get("delete") is True)
+                self.delete(state != "invalid_config" and cfg.get("delete") is True)
             except (OSError, ValueError, RecursionError):
                 with suppress(OSError):
                     (self.queue / "delete.json").unlink(missing_ok=True)
@@ -403,13 +453,15 @@ class Fleet:
                 self.close_diag(worker)
                 due = now + min(RESTART_LIMIT, 30 * 2 ** count)
                 self.restarts[cid] = (count, due)
-                print(json.dumps(dict(event="channel_crash", channel=cid, error=type(task.exception()).__name__,
-                                      retry=round(due - now), at=iso(datetime.now(UTC)))), flush=True)
+                error = type(task.exception()).__name__
+                say(event="channel_crash", channel=cid, error=error, retry=round(due - now), at=iso(datetime.now(UTC)))
+                LOG.note("channel_crash", cid, error=error, wait=round(due - now))
             elif now >= due:
                 fresh = self.spawn(worker.archive.channel)
                 self.jobs[cid] = (fresh, asyncio.create_task(fresh.run()))
                 self.restarts[cid] = (count + 1, None)
                 self.event(worker.archive.channel, "restarted")
+                LOG.note("channel_restarted", cid)
 
     def delete(self, allowed):
         from .catalog import ARCHIVE_NAME

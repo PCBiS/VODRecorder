@@ -13,6 +13,8 @@ import asyncio
 import json
 import os
 import re
+import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -74,37 +76,66 @@ def parse_channel(text: str) -> str:
     raise ChannelParseError(PLATFORM.channel_rule["error"])
 
 
+def _handle(value: str) -> str:
+    slug = value.lstrip("@")
+    return slug if HANDLE_RE.fullmatch("@" + slug) else ""
+
+
 class Handles:
     """채널 ID → 핸들 표. 데이터 폴더의 0600 파일(비밀이 아니다)."""
 
+    _lock = threading.Lock()  # 녹화 감시와 다시보기 목록의 객체가 같은 파일을 쓴다
+
     def __init__(self, data_dir: Path | None):
         self.path = Path(data_dir) / "cime-channels.json" if data_dir else None
+
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any]:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid handles")
+        return data
 
     def read(self) -> dict[str, str]:
         if self.path is None:
             return {}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = self._read(self.path)
+        except (OSError, ValueError, RecursionError):
             return {}
-        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        return {cid: slug for cid, value in data.items()
+                if CHANNEL_ID_RE.fullmatch(cid) and isinstance(value, str) and (slug := _handle(value))}
 
     def get(self, channel_id: str) -> str | None:
         return self.read().get(str(channel_id))
 
     def set(self, channel_id: str, handle: str) -> None:
-        if self.path is None or not handle:
+        cid, slug = str(channel_id), _handle(handle)
+        if self.path is None or not slug or not CHANNEL_ID_RE.fullmatch(cid):
             return
-        data = self.read()
-        if data.get(str(channel_id)) == handle:
-            return
-        data[str(channel_id)] = handle
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        with self._lock:
+            try:
+                data = self._read(self.path)
+            except FileNotFoundError:
+                data = {}
+            except (OSError, ValueError, RecursionError):
+                return  # 읽지 못한 기존 표를 빈 표로 덮지 않는다
+            if data.get(cid) == slug:
+                return
+            data[cid] = slug
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                                 prefix=f".{self.path.name}.", suffix=".tmp", delete=False) as f:
+                    tmp = Path(f.name)
+                    json.dump(data, f, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
 
 
 # ---- 자격 ----
@@ -156,6 +187,15 @@ def _parse_time(value: Any) -> datetime | None:
         return None
 
 
+def broadcast_id(obj: dict[str, Any]) -> str:
+    """방송마다 다른 번호. 방송 객체의 `id`는 채널에 고정이라 이것만으로는 방송을 가리지 못한다."""
+    stream = (obj.get("playback") or {}).get("liveStreamId")
+    if isinstance(stream, (str, int)) and stream:
+        return str(stream)
+    started = _parse_time(obj.get("openedAt"))
+    return f"{obj.get('id') or ''}-{int(started.timestamp())}" if started else str(obj.get("id") or "")
+
+
 def parse_master(text: str) -> list[Track]:
     """마스터 재생목록의 화질(높이·대역폭·프레임 수). 본문은 로그에 남기지 않는다(USER-IP)."""
     tracks = []
@@ -186,10 +226,11 @@ class CimeClient:
     """코어용 비동기 클라이언트."""
 
     def __init__(self, cfg: Any):
-        self.handles = Handles(getattr(cfg, "data_dir", None))
+        self.handles = Handles(getattr(cfg, "instance_dir", None) or getattr(cfg, "data_dir", None))
         self.allow_http = bool(getattr(cfg, "allow_http", False))
         self.hosts = PLATFORM.allowed_hosts(cfg)
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False)
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False,
+                                         cookies=httpread.stateless_cookies())
 
     async def _get(self, url: str, headers: dict[str, str], limit: int, *, stream: bool = False) -> tuple[int, bytes]:
         ok = (await asyncio.to_thread(stream_allowed, url, self.hosts, self.allow_http) if stream  # 쿠키 없는 재생목록
@@ -255,7 +296,7 @@ class CimeClient:
         except (httpx.HTTPError, ApiError):
             tracks = []
         started = _parse_time(obj.get("openedAt")) or _parse_time(content.get("openedAt")) or datetime.now(timezone.utc)
-        live_id = str(obj.get("id") or "")
+        live_id = broadcast_id(obj)
         info = LiveInfo(live_id=live_id, title=str(obj.get("title") or content.get("title") or ""), category="",
                         adult=bool(obj.get("isAdult")), open_date=started.isoformat(), image_url=str(obj.get("imageUrl") or ""),
                         started_at=started, tracks=tracks or [Track("best", 1080, None, None)], hls_url=url,
@@ -281,7 +322,8 @@ class CimeClient:
         if ch is None or not CHANNEL_ID_RE.match(str(ch.get("id"))):
             raise ChannelParseError(f"@{handle} 씨미 채널을 찾지 못했습니다")
         cid = str(ch["id"])
-        await asyncio.to_thread(self.handles.set, cid, str(ch.get("slug") or handle))
+        slug = ch.get("slug")
+        await asyncio.to_thread(self.handles.set, cid, (_handle(slug) if isinstance(slug, str) else "") or handle)
         return cid, str(ch.get("name") or handle)
 
     async def aclose(self) -> None:
@@ -396,7 +438,7 @@ class CimePlatform:
     # ---- 수신기 프로세스 쪽 ----
     def refresh_stream(self, http: httpx.Client, spec: dict[str, Any], credentials: dict[str, str] | None) -> str:
         """방송 화면을 다시 읽어 새 주소를 받는다. 방송 ID가 바뀌었으면 BroadcastChanged."""
-        handle = str(spec.get("handle") or "")
+        handle = _handle(str(spec.get("handle") or ""))
         if not handle:
             raise ApiError("씨미: 핸들을 모릅니다")
         resp = httpread.get(http, base() + PAGE_PATH.format(handle), page.MAX_PAGE, headers=page_headers(credentials))
@@ -405,7 +447,7 @@ class CimePlatform:
         obj = page.find_live(resp.text, str(spec.get("channel_id")))
         if obj is None or obj.get("state") != "ACTIVE":
             raise ApiError("씨미: 방송 중이 아닙니다")
-        if spec.get("live_id") and str(obj.get("id")) != str(spec["live_id"]):
+        if spec.get("live_id") and broadcast_id(obj) != str(spec["live_id"]):
             raise BroadcastChanged("씨미: 방송 ID가 바뀌었습니다")
         url = (obj.get("playback") or {}).get("url")
         if not url:

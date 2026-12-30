@@ -11,10 +11,18 @@ import html
 import re
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+PREFIX_RE = re.compile(r"/p/[a-z][a-z0-9_]{0,31}\Z")  # core/link.py의 접두 형식과 같다
 _INLINE = re.compile(r"`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)")
 
 
-def _inline(text: str) -> str:
+def check_prefix(prefix: str = "") -> str:
+    """접두 경로 형식을 검사한다. 빈 문자열이거나 `/p/<플랫폼>` 꼴만 받는다."""
+    if not isinstance(prefix, str) or (prefix != "" and not PREFIX_RE.match(prefix)):
+        raise ValueError("접두 경로의 형식이 맞지 않습니다")
+    return prefix
+
+
+def _inline(text: str, prefix: str = "") -> str:
     """줄 안의 코드·굵게·링크. 나머지 글자는 그대로 HTML 글자로 바꾼다."""
     out, pos = [], 0
     for m in _INLINE.finditer(text):
@@ -26,6 +34,8 @@ def _inline(text: str) -> str:
         else:
             href = m.group(4)
             safe = href if href.startswith(("/", "https://", "http://", "#")) else "#"
+            if prefix and safe.startswith("/") and not safe.startswith("//"):
+                safe = prefix + safe
             out.append(f'<a href="{html.escape(safe, quote=True)}">{html.escape(m.group(3))}</a>')
         pos = m.end()
     out.append(html.escape(text[pos:]))
@@ -80,8 +90,10 @@ def _slug(index: int) -> str:
     return f"s{index}"
 
 
-def render(markdown: str, program_name: str) -> str:
-    """안내 글(마크다운)을 문서 화면 HTML로."""
+def render(markdown: str, program_name: str, prefix: str = "") -> str:
+    """안내 글(마크다운)을 문서 화면 HTML로. 접두가 있으면 머리 자산·위쪽 링크·본문 뿌리 절대 링크에 붙인다."""
+    check_prefix(prefix)
+    p = html.escape(prefix, quote=True)
     lines = markdown.splitlines()
     body: list[str] = []
     toc: list[tuple[int, str, str]] = []  # (단계, 닻, 제목)
@@ -112,7 +124,7 @@ def render(markdown: str, program_name: str) -> str:
             else:
                 anchor = _slug(len(toc) + 1)
                 toc.append((level, anchor, text))
-                body.append(f'<h{level} id="{anchor}">{_inline(text)}</h{level}>')
+                body.append(f'<h{level} id="{anchor}">{_inline(text, prefix)}</h{level}>')
             i += 1
             continue
         if line.startswith("|") and i + 1 < n and re.match(r"\|[\s:|-]+\|\s*$", lines[i + 1]):
@@ -139,7 +151,7 @@ def render(markdown: str, program_name: str) -> str:
                     break
                 i += 1
             tag = "ol" if ordered else "ul"
-            body.append(f"<{tag}>" + "".join(f"<li>{'<br>'.join(_inline(p) for p in it.split(chr(10)))}</li>" for it in items) + f"</{tag}>")
+            body.append(f"<{tag}>" + "".join(f"<li>{'<br>'.join(_inline(p, prefix) for p in it.split(chr(10)))}</li>" for it in items) + f"</{tag}>")
             continue
         para = [line]
         i += 1
@@ -148,11 +160,11 @@ def render(markdown: str, program_name: str) -> str:
             i += 1
         cls = "" if lead_done else ' class="wiki-lead"'
         lead_done = True
-        body.append(f"<p{cls}>{_inline(' '.join(s.strip() for s in para))}</p>")
+        body.append(f"<p{cls}>{_inline(' '.join(s.strip() for s in para), prefix)}</p>")
 
     nav = []
     for level, anchor, text in toc:
-        nav.append(f'<a class="wiki-nav-{level}" href="#{anchor}">{_inline(text)}</a>')
+        nav.append(f'<a class="wiki-nav-{level}" href="#{anchor}">{_inline(text, prefix)}</a>')
     name = html.escape(program_name)
     return f"""<!doctype html>
 <html lang="ko">
@@ -160,19 +172,19 @@ def render(markdown: str, program_name: str) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
-<link rel="stylesheet" href="/static/style.css">
-<script src="/static/theme.js"></script>
+<link rel="stylesheet" href="{p}/static/style.css">
+<script src="{p}/static/theme.js"></script>
 </head>
 <body class="wiki-body">
 <header class="topbar wiki-top">
-  <a class="brand" href="/"><span class="brand-dot"></span><span class="brand-name">{name}</span></a>
+  <a class="brand" href="{p}/"><span class="brand-dot"></span><span class="brand-name">{name}</span></a>
   <span class="wiki-crumb">문서 · API 안내</span>
-  <span class="wiki-links"><a class="btn small" href="/api/guide?format=md">원문(마크다운)</a>
-    <a class="btn small" href="/api/openapi.json">OpenAPI</a><a class="btn small" href="/">화면으로</a></span>
+  <span class="wiki-links"><a class="btn small" href="{p}/api/guide?format=md">원문(마크다운)</a>
+    <a class="btn small" href="{p}/api/openapi.json">OpenAPI</a><a class="btn small" href="{p}/">화면으로</a></span>
 </header>
 <div class="wiki">
   <nav class="wiki-nav" aria-label="목차"><p class="wiki-nav-title">목차</p>{''.join(nav)}</nav>
-  <main class="wiki-main"><article class="wiki-article"><h1>{_inline(title)}</h1>{''.join(body)}</article></main>
+  <main class="wiki-main"><article class="wiki-article"><h1>{_inline(title, prefix)}</h1>{''.join(body)}</article></main>
 </div>
 </body>
 </html>

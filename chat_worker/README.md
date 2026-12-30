@@ -6,7 +6,7 @@
 
 ## Docker Compose
 
-채팅은 선택 기능이다. 저장소 루트에서 녹화기와 같은 판의 작업기 이미지를 사용한다.
+채팅은 선택 기능이다. 저장소 루트에서 치지직 컨테이너와 같은 판의 작업기 이미지를 사용한다.
 두 전용 폴더를 새로 만들고 UID 10001만 접근하도록 준비한다. 기존 폴더의 권한은 변경하지 않는다.
 
 ```sh
@@ -14,7 +14,7 @@ mkdir -m 700 chatq chat && sudo chown 10001:10001 chatq chat
 docker compose -f compose.yaml -f compose.chat.yaml up -d
 ```
 
-이후 설정에서 채팅 확장을 켠다. 처음 추가할 때 녹화기가 다시 만들어질 수 있으므로
+이후 설정에서 채팅 확장을 켠다. 처음 추가할 때 치지직 컨테이너가 다시 만들어지므로
 녹화가 없는 시간에 적용한다. 이미지가 공개되기 전에는 소스에서 직접 빌드하고 두 서비스의
 이미지 이름을 빌드한 태그로 바꾼다. 채팅 원본과 색인의 용량을 함께 모니터링한다.
 
@@ -30,7 +30,8 @@ podman run --rm --userns=keep-id:uid=10001,gid=10001 --read-only --cap-drop=all 
   -v "$QUEUE:/chatq:z" -v "$ARCHIVE:/chat:z" localhost/chat-worker:dev
 ```
 
-녹화기에도 같은 두 폴더를 같은 위치로 연결하고 환경변수 `CHAT_WORKER_QUEUE=/chatq`,
+Compose로 띄웠다면 `compose.podman.yaml`을 함께 적고 `compose.chat.yaml`의 `userns_mode` 줄을 켜면 된다.
+직접 띄웠다면 치지직 녹화기에도 같은 두 폴더를 같은 위치로 연결하고 환경변수 `CHAT_WORKER_QUEUE=/chatq`,
 `CHAT_DATA=/chat`을 지정한다. 확장 목록에서 채팅을 켠다. 자료 폴더에는 작업기 하나만
 쓰고 녹화기는 검색 DB와 원본을 읽는다. 녹화기를 잠시 꺼도 작업기는 마지막 설정으로
 계속 수집한다. 수집을 멈추려면 채널별로 중지하거나 작업기도 함께 중지한다.
@@ -67,7 +68,7 @@ podman run --rm --userns=keep-id:uid=10001,gid=10001 --read-only --cap-drop=all 
   요청 제한 시 조회를 늦춘다. 디스크 여유가 10 GiB 미만이면 쓰기를 멈추고 12 GiB 이상에서
   재개한다. 긴급 압축은 아직 지원하지 않는다.
 - 시험은 전용 Python 환경에서 chat_worker/requirements.lock의 순수 Python 휠을
-  설치한 뒤 tests/test_chat_worker.py를 실행한다. 웹소켓 의존성이 없으면
+  설치한 뒤 tests/chzzk/test_chat_worker.py를 실행한다. 웹소켓 의존성이 없으면
   모의 서버 시험은 건너뛴다.
 
 ## 검색과 보관
@@ -88,6 +89,8 @@ gzip 9로 압축하고 해제한 내용과 원본을 다시 읽어 SHA-256과 �
 이모티콘은 두 허용 호스트의 HTTPS 이미지만 별도로 받아 `.chzzk-emoji/files`에 저장한다.
 리다이렉트를 따르지 않으며 최대 2 MiB까지 PNG, GIF, JPEG, WebP 헤더를 확인한다.
 실패하면 한 시간 뒤부터 다시 시도한다. 새 색인을 만들면 보관된 이미지 사본을 우선 사용한다.
+
+닉네임 앞뒤에 보이는 배지는 원본 기록의 `badges`에 이미지 주소와 이름만 남긴다. 배지 이미지는 받지 않는다.
 
 공유 폴더의 `storage.json`에서 색인 오류 파일 수, 압축본 수, 이미지 대기·실패 건수와
 디스크 여유를 확인할 수 있다. `degraded`는 일부 파일 처리 보류, `error`는 보관 작업 오류,
@@ -193,6 +196,10 @@ python -m chat_worker.lossmap --side ref=/ref/채널폴더 --side single=/s/채�
 작업기는 표준 출력에 JSON 한 줄을 남긴다. `slow_cycle`은 설정 반영과 1초 대기를 합친 한 바퀴가 10초 이상 걸렸을 때(`seconds`, `reconcile`), `loop_stall`은 감시 작업의 1초 대기가 예정보다 5초 이상 늦었을 때(`seconds`는 초과분)다. 진단 설정과 무관하게 항상 나온다.
 녹화기 로그에는 채팅 작업기 응답 없음을 판정한 순간 `chat_worker_offline`(경고. `status_age`, `status_problem`, `worker_state`, `notify_result`)과 풀린 순간 `chat_worker_online`(정보. `offline_seconds`, `status_age`)이 한 줄씩 남는다.
 `status_problem`(화면 API의 `problem`과 같은 값)은 `missing`, `os:<예외 이름>`, `invalid`, `schema`(상태 파일 읽기 실패), `no_at`, `stale`, `future`(읽었으나 시각이 어긋남) 중 하나다. 이 로그와 출력으로 이벤트 루프 정지와 상태 파일 읽기 실패를 가른다.
+
+## 사건 기록
+
+작업기는 문제를 좇을 때 쓸 사건을 채팅 자료 폴더의 `.chat-log/worker-YYYYMMDD.jsonl`에 남긴다. 7일 두고, 하루 2 MiB를 넘으면 그날은 더 쓰지 않는다. 채팅 본문·닉네임·제목·토큰·주소·예외 문장은 쓰지 않는다. 폴더에 쓰지 못하면 줄만 버리고 수신은 계속하며, 버린 수는 `status.json`의 `log`(`dropped`, `failed`)에 싣는다. 녹화기의 "로그 내려받기"가 최근 줄을 함께 묶는다. 사건 이름과 필드는 [LOG-EXPORT.md](../docs/LOG-EXPORT.md)에 있다.
 
 ## 이전 시험
 

@@ -61,10 +61,16 @@ def parse_channel(text: str) -> str:
     return cid.lower()
 
 
+class PlaybackIdMismatch(ApiError):
+    refresh_error = "playback_id_mismatch"
+
+
 class ChzzkPlatform:
     id = "chzzk"
     name = "치지직"
-    features = Features(timemachine=True, rewind=True)
+    # 타임머신을 못 쓰면 일반 재생목록에 남은 앞부분(방송마다 6~30초, 실측: )부터 받는다.
+    # 두 목록은 조각의 번호와 시각이 같아 이어받을 때도 겹치지 않는다
+    features = Features(timemachine=True, rewind=True, live_rewind=True)
     credential_spec = CredentialSpec(
         names=api.COOKIE_NAMES, title="치지직 쿠키",
         help="성인 방송처럼 로그인이 필요한 방송에 씁니다.\n저장한 값은 화면에 다시 나오지 않습니다.", checkable=True)
@@ -180,6 +186,9 @@ class ChzzkPlatform:
         expected = spec.get("live_id")
         if expected and result.info.live_id and result.info.live_id != expected:
             raise BroadcastChanged("치지직: 방송 ID가 바뀌었습니다")
+        playback = spec.get("playback_live_id")
+        if playback and result.info.playback_live_id and playback != result.info.playback_live_id:
+            raise PlaybackIdMismatch("live-detail: 재생 정보의 방송 ID가 다릅니다")
         return result.info.hls_url
 
     def segment_token(self, master_url: str) -> tuple[str, str] | None:

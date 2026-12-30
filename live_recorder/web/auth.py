@@ -324,6 +324,20 @@ def set_session_cookie(response, request: Request, token: str, trusted: tuple[st
                         secure=secure, path="/")
 
 
+def build_attached(render_index) -> APIRouter:
+    """허브에 물린 플랫폼의 화면 문서(/) 하나. 로그인·첫 설정·세션·계정 경로는 허브에 있다.
+
+    넘김(3xx)을 내지 않는다: 계정이 없을 때 첫 설정으로 보내는 일도 허브가 한다.
+    """
+    r = APIRouter()
+
+    @r.get("/")
+    async def index(request: Request):
+        return render_index(request.state.hub_identity["prefix"])
+
+    return r
+
+
 def build(ctx: "WebContext", render_index) -> APIRouter:
     """로그인·첫 설정·비밀번호 경로와 화면 문서(/, /login, /setup)."""
     r = APIRouter()

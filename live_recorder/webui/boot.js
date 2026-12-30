@@ -53,6 +53,29 @@
   // 화면 스크립트를 받지 못했거나(404 등) 시작 코드를 넘기지 않은 채 문서를 다 읽었다
   window.addEventListener("load", () => { if (!started) fail(new Error("화면 스크립트가 시작하지 않았습니다")); });
 
+  // 허브 뿌리 경로 목록(한 곳에서만 정의한다). 그 밖의 /api/…·/static/…·/status·/ 는 이 인스턴스의 주소다
+  const HUB_ROOT_PATHS = ["/login", "/setup", "/api/login", "/api/logout", "/api/session", "/api/mode", "/api/setup", "/api/account/password", "/api/keys"];
+
+  function lrPrefix() {
+    const node = document.getElementById("lr-prefix");
+    return String((node && node.getAttribute("content")) || "");
+  }
+
+  function lrUrl(path) {
+    const text = String(path == null ? "" : path);
+    if (!text.startsWith("/") || text.startsWith("//")) return text;
+    const prefix = lrPrefix();
+    return prefix ? prefix + text : text;
+  }
+
+  function lrHub(path) {
+    return String(path == null ? "" : path);
+  }
+
+  window.lrHubPaths = HUB_ROOT_PATHS;
+  window.lrUrl = lrUrl;
+  window.lrHub = lrHub;
+
   window.lrBoot = {
     run(start) {
       started = true;

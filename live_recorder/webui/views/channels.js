@@ -1,7 +1,7 @@
 "use strict";
 // 채널 화면. 카드, 채널 추가·수정 창, 주소 인식. 뼈대(app.js)의 공통 함수를 쓰고 registerView로 자기 화면을 등록한다.
 
-const QUALITIES = ["best", "1080p", "720p", "480p", "360p", "144p", "worst"];
+const QUALITIES = ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "144p", "worst"];
 let channels = [];
 let editing = null; // 고치는 채널 { channel_id, platform }
 let editParts = []; // 수정 창의 확장 칸이 돌려준 것 [{ save }]
@@ -136,6 +136,23 @@ function cardSubline(ch) {
   return `${prefix}녹화 기록 없음`;
 }
 
+// 받고 있는 지난 부분: "지난 부분 받는 중 3.2/5.0시간"
+function pastText(past) {
+  if (!past) return "";
+  const what = { running: "받는 중", assembling: "정리 중" }[past.status] || "잠시 멈춤";
+  const hours = (sec) => (Math.max(0, sec) / 3600).toFixed(1);
+  return `지난 부분 ${what} ${hours(past.done_seconds)}/${hours(past.total_seconds)}시간`;
+}
+
+function pastLine(ch) {
+  const text = pastText(ch.past);
+  if (!text) return null;
+  return el("div", { class: "card-past" }, el("span", { class: "ell", title: text, text }),
+    ch.past.status === "assembling" ? null : el("button", { class: "btn small", type: "button", text: "그만 받기",
+      title: "지난 부분을 그만 받고 받은 데까지 남깁니다. 실시간 녹화는 계속합니다", dataset: { action: "past-stop" },
+      onclick: () => act(() => api("POST", channelPath(ch, "/past/stop")), (r) => r.result).then(loadChannels) }));
+}
+
 function channelCard(ch, index) {
   const recording = ch.state === "recording";
   const health = channelHealth(ch);
@@ -157,6 +174,8 @@ function channelCard(ch, index) {
     el("div", { class: "card-sub", title: cardSubline(ch), text: cardSubline(ch) }),
   );
   if (ch.file) body.append(el("div", { class: "card-file", title: ch.file, text: ch.file }));
+  const past = viewOnly ? null : pastLine(ch);
+  if (past) body.append(past);
   const dataset = { state: ch.state, health };
   if (viewOnly) return el("article", { class: "card", dataset }, thumb, body);
 
@@ -220,14 +239,16 @@ function showPlatformFilter() {
   box.hidden = false;
 }
 
-// 채널이 많아 한 바퀴가 늘어났거나 플랫폼 창구가 멈췄으면 알린다
-function showGateNote(gates) {
+// 채널이 많아 한 바퀴가 늘어났거나 플랫폼 창구가 멈췄으면 알린다. 저장 폴더가 플랫폼 폴더 밖인 것도 함께 알린다
+function showGateNote(gates, outside) {
   const box = $("gate-note");
   const lines = Object.entries(gates || {}).map(([pid, g]) => {
     const name = (platformOf(pid) || { name: pid }).name;
     if (g.paused) return `${name}: 플랫폼이 확인을 막아 확인을 멈췄습니다(약 ${Math.ceil(g.pause_left / 60)}분 남음)`;
     return `${name}: ${g.note}`;
   });
+  if (outside?.channels) lines.push(`저장 폴더가 플랫폼 폴더 밖이라 녹화하지 않는 채널 ${outside.channels}개`);
+  if (outside?.sessions) lines.push(`파일이 플랫폼 폴더 밖에 있어 닫지 못한 녹화 기록 ${outside.sessions}개`);
   box.textContent = lines.join(" / ");
   box.hidden = !lines.length;
 }
@@ -251,7 +272,7 @@ async function fetchChannels() {
   const data = await api("GET", viewOnly ? "/api/view/channels" : "/api/channels");
   channels = data.channels;
   showDisk(data.disk);
-  showGateNote(data.gates);
+  showGateNote(data.gates, data.outside);
   return data;
 }
 
@@ -726,7 +747,8 @@ async function submitChannel(event) {
       if (off) throw new Error((off.notice && off.notice.need_enable) || "이 플랫폼을 먼저 켜 주십시오");
       if (!parsed) {
         showChannelIdNote();
-        throw new Error(platform === defaultPlatform ? "채널 주소나 32자리 채널 ID를 넣으십시오" : "채널 주소나 채널 ID를 넣으십시오");
+        const legacyDefault = platform === defaultPlatform && channelRule(platform)?.id_pattern === "^[0-9a-f]{32}$";
+        throw new Error(legacyDefault ? "채널 주소나 32자리 채널 ID를 넣으십시오" : "채널 주소나 채널 ID를 넣으십시오");
       }
       let channelId = parsed.id;
       if (parsed.lookup) {
@@ -736,10 +758,11 @@ async function submitChannel(event) {
         if (!fields.name.trim() && found.name) { form.name.value = fields.name = found.name; showFolderHint(); }
       }
       if (!fields.name.trim()) throw new Error("표시 이름을 넣으십시오");
-      form.channel_id.value = channelId; // 주소를 넣었으면 뽑은 ID로 바꿔 보여 준다
       // 조회로만 추가하는 플랫폼은 `@이름`을 그대로 보낸다(서버가 조회하며 핸들을 함께 기록한다)
       const rule = channelRule(platform) || {};
-      const body = { channel_id: parsed.lookup && rule.lookup_only ? parsed.lookup : channelId, ...fields };
+      const displayId = parsed.lookup && rule.lookup_only ? parsed.lookup : channelId;
+      form.channel_id.value = displayId; // 주소를 넣었으면 뽑은 ID(조회 전용은 @핸들)로 바꿔 보여 준다
+      const body = { channel_id: displayId, ...fields };
       if (platform !== defaultPlatform) body.platform = platform; // 기본 플랫폼이면 플랫폼을 적지 않는다
       await api("POST", "/api/channels", body);
     }

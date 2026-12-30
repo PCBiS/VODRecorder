@@ -1,6 +1,5 @@
 """Chat worker process. Each subscription has its own receive task."""
 import asyncio
-import json
 import os
 import random
 import shutil
@@ -15,13 +14,17 @@ from . import __version__, chzzk, diag
 from .archive import Archive, iso
 from .protocol import publish, read_config
 from .storage import maintain
+from .worklog import LOG, say
 
 
-def configured(queue):
+CONFIG_GRACE = 300  # seconds to keep the last valid config on read or reconcile errors
+
+
+def read_state(queue):
     try:
         return read_config(queue), "idle"
     except FileNotFoundError:
-        return None, "idle"
+        return None, "missing"
     except (ValueError, OSError, RecursionError):
         return None, "invalid_config"
 
@@ -55,6 +58,7 @@ class Worker:
         self.next_check = 0
         self.poll_interval = 30
         self.stale = None
+        self.unsaved = False
         self.delay = 2
         self.fleet = None
         self.last = None
@@ -95,18 +99,26 @@ class Worker:
                 **({"reason": self.restriction_reason} if self.restriction_reason else {}))
 
     def transition(self, state, reason=None):
-        if self.fleet and (self.state != state or self.restriction_reason != reason):
+        changed = self.state != state or self.restriction_reason != reason
+        if self.fleet and changed:
             self.fleet.event(self.archive.channel, state, reason)
         self.restriction_reason = reason
         if self.diag and state != "connected" and state != self.state:
             self.diag.event("state", state=state)
         if state == "connected" and self.gap:
-            print(json.dumps(dict(event="gap_end", since=self.gap, at=iso(datetime.now(UTC)))), flush=True)
+            say(event="gap_end", since=self.gap, at=iso(datetime.now(UTC)))
             self.gap = None
+            self.log(LOG.end, "chat_gap")
         elif self.state == "connected" and state != "connected":
             self.gap = iso(datetime.now(UTC))
-            print(json.dumps(dict(event="gap_start", at=self.gap)), flush=True)
+            say(event="gap_start", at=self.gap)
+            self.log(LOG.begin, "chat_gap", state=state, reason=reason)
+        elif changed:
+            self.log(LOG.note, "channel_state", state=state, reason=reason)
         self.report(state)
+
+    def log(self, write, event, **fields):
+        write(event, self.archive.channel.channel_id, live_id=self.show.session if self.show else None, **fields)
 
     def space(self):
         if time.monotonic() >= self.next_check:
@@ -126,7 +138,12 @@ class Worker:
         except Exception as exc:
             if self.diag:
                 self.diag.saved(fp, "sealed" if str(exc) == "sealed archive" else "append_error", link)
+            self.unsaved = True
+            self.log(LOG.begin, "save_failed", error=type(exc).__name__)
             raise
+        if self.unsaved:
+            self.unsaved = False
+            self.log(LOG.end, "save_failed")
         if self.diag:
             self.diag.saved(fp, self.archive.result, link)
         if wrote:
@@ -157,6 +174,8 @@ class Worker:
 
     def ready(self, link):
         self.failures = 0
+        self.log(LOG.end, "session_failed")
+        self.log(LOG.end, "room_recheck")
         self.live.add(link)
         self.since[link] = time.monotonic()
         if self.state != "connected":
@@ -201,6 +220,7 @@ class Worker:
                 if self.links == 1 or str(exc) == "credentials changed":
                     raise
                 self.note(exc, n)
+                LOG.tally("link_dropped")
                 if time.monotonic() - self.since.pop(n, float("inf")) >= self.poll_interval:
                     delay = self.backoff
                 if not self.live:
@@ -248,10 +268,9 @@ class Worker:
                         raise
                     self.note(exc)
                     self.stale = self.stale or time.monotonic()
-                    print(json.dumps(dict(event="lookup_failed", channel=self.archive.channel.channel_id,
-                                          error=type(exc).__name__, reason=chzzk.reason(exc),
-                                          seconds=round(time.monotonic() - self.stale),
-                                          at=iso(datetime.now(UTC)))), flush=True)
+                    say(event="lookup_failed", channel=self.archive.channel.channel_id, error=type(exc).__name__,
+                        reason=chzzk.reason(exc), seconds=round(time.monotonic() - self.stale), at=iso(datetime.now(UTC)))
+                    self.log(LOG.begin, "lookup_failed", error=type(exc).__name__, reason=chzzk.reason(exc))
                     if not self.live:
                         if self.dropped is None and isinstance(exc, chzzk.Restricted):
                             raise
@@ -259,6 +278,7 @@ class Worker:
                             raise
                     continue
                 self.stale = None
+                self.log(LOG.end, "lookup_failed")
                 if new.room != self.show.room:
                     self.show = new
                     self.transition("switching")
@@ -301,6 +321,7 @@ class Worker:
             except (OSError, HTTPException, ValueError, WebSocketException, RecursionError) as exc:
                 self.failures += 1
                 self.note(exc)
+                self.log(LOG.begin, "session_failed", error=type(exc).__name__, reason=chzzk.reason(exc))
                 self.transition("low_space" if self.paused else "retry")
                 await asyncio.sleep(jitter(self.delay))
                 self.delay = min(120, self.delay * 2)
@@ -313,11 +334,18 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     publish(queue, "hello.json", worker="chat", release=__version__, at=iso(datetime.now(UTC)))
+    LOG.note("worker_start", release=__version__, links=link_count())
     async with asyncio.TaskGroup() as group:
+        group.create_task(LOG.run(root, stop))
         group.create_task(maintain(queue, root, stop))
         group.create_task(watchdog(stop))
         await collect(queue, root, stop)
     publish(queue, "storage.json", state="stopped")
+    LOG.note("worker_stop")
+    try:
+        await asyncio.wait_for(LOG.flush(root), 3)
+    except TimeoutError:
+        pass
 
 
 async def watchdog(stop, clock=time.monotonic):
@@ -330,20 +358,54 @@ async def watchdog(stop, clock=time.monotonic):
             pass
         late = clock() - begin - 1
         if late >= 5 and not stop.is_set():
-            print(json.dumps(dict(event="loop_stall", seconds=round(late, 1), at=iso(datetime.now(UTC)))), flush=True)
+            say(event="loop_stall", seconds=round(late, 1), at=iso(datetime.now(UTC)))
+            LOG.note("loop_stall", seconds=round(late, 1))
 
 
 async def collect(queue, root, stop, clock=time.monotonic):
     from .fleet import Fleet
     fleet = Fleet(queue, root, Worker)
+    last_cfg, invalid_since, error_since = None, None, None
     try:
         while not stop.is_set():
             begin = clock()
+            raw, state = read_state(queue)
+            if state != "invalid_config":
+                LOG.end("config_invalid")
+            if state == "missing" or (state == "idle" and raw is None):
+                last_cfg, invalid_since = None, None
+                cfg, state = None, "idle"
+            elif state == "idle":
+                last_cfg, invalid_since = raw, None
+                cfg = raw
+            else:
+                if invalid_since is None:
+                    invalid_since = begin
+                LOG.begin("config_invalid", held=last_cfg is not None)
+                if last_cfg is not None and begin - invalid_since < CONFIG_GRACE:
+                    cfg = last_cfg
+                else:
+                    if last_cfg is not None:
+                        LOG.note("hold_expired", reason="config", count=len(fleet.jobs))
+                    last_cfg, cfg = None, None
             try:
-                await fleet.reconcile(*configured(queue))
-            except (OSError, TypeError, ValueError, RecursionError):
-                await fleet.close()
-                fleet.publish_status("status.json", state="invalid_config")
+                await fleet.reconcile(cfg, state)
+                error_since = None
+                LOG.end("reconcile_failed")
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                LOG.begin("reconcile_failed", error=type(exc).__name__)
+                if error_since is None:
+                    error_since = begin
+                if (fleet.last_status is not None or fleet.jobs) and begin - error_since < CONFIG_GRACE:
+                    # Keep receiving across transient errors; preserve the last snapshot timestamp so prolonged failure ages offline.
+                    if fleet.last_status is not None:
+                        fleet.publish_status("status.json", **(fleet.last_status | dict(state="invalid_config")))
+                else:
+                    if fleet.jobs:
+                        LOG.note("hold_expired", reason="reconcile", count=len(fleet.jobs))
+                    last_cfg = None
+                    await fleet.close()
+                    fleet.publish_status("status.json", state="invalid_config")
             reconciled = clock()
             try:
                 await asyncio.wait_for(stop.wait(), 1)
@@ -351,8 +413,9 @@ async def collect(queue, root, stop, clock=time.monotonic):
                 pass
             total = clock() - begin
             if total >= 10:
-                print(json.dumps(dict(event="slow_cycle", seconds=round(total, 1),
-                                      reconcile=round(reconciled - begin, 1), at=iso(datetime.now(UTC)))), flush=True)
+                say(event="slow_cycle", seconds=round(total, 1), reconcile=round(reconciled - begin, 1),
+                    at=iso(datetime.now(UTC)))
+                LOG.note("slow_cycle", seconds=round(total, 1))
     finally:
         await fleet.close()
         fleet.publish_status("status.json", state="stopped")

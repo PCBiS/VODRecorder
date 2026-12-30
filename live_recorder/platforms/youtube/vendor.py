@@ -67,7 +67,8 @@ def enabled() -> bool:
 
 
 def root(cfg: Any) -> Path:
-    return Path(cfg.data_dir) / "vendor" / "yt-dlp"
+    base = getattr(cfg, "instance_dir", None) or cfg.data_dir
+    return Path(base) / "vendor" / "yt-dlp"
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -205,7 +206,7 @@ def choose(cfg: Any, *, check: bool = True) -> dict[str, Any]:
     why = complete(target, want)
     if why:
         return done(f"교체한 판을 쓰지 않습니다: {why}", logging.WARNING)
-    if not newer(want, base):
+    if base is not None and not newer(want, base):
         return done(f"설치된 기본 판({base})이 교체한 판({want})과 같거나 더 새것입니다")
     if check:
         ok, why = self_check(target, want)
@@ -486,7 +487,7 @@ def update(cfg: Any, fetcher: Fetcher | None = None) -> dict[str, Any]:
             raise UpdateError("최신 판 번호를 읽지 못했습니다")
         in_use = chosen().get("version") or default_version()
         mark = marker(cfg)
-        if not newer(version, in_use):
+        if in_use is not None and not newer(version, in_use):
             message = f"이미 최신입니다({in_use})"
             _record(cfg, "latest", message, version)
             log.info("yt-dlp 이미 최신 %s", version, extra={"event": "ytdlp_update_ok", "result": "latest"})

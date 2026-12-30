@@ -5,7 +5,8 @@
 - 작업(job)은 표준 입력의 JSON 한 덩어리로 받는다. 쿠키가 여기 들어 있으므로
   프로세스 인자와 환경변수에는 아무것도 싣지 않는다.
 - 표준 출력에는 한 줄에 JSON 하나씩 진행 이벤트를 낸다. 표준 오류는 사람이 읽는 로그다.
-  어느 쪽에도 쿠키와 토큰이 든 주소를 쓰지 않는다.
+  어느 쪽에도 쿠키와 토큰이 든 주소를 쓰지 않는다. 작업에 `report_source`가 있을 때만 갱신한 재생 주소를 `source`
+  사건으로 코어에 넘긴다. 코어는 메모리에만 둔다.
 - 조각(fMP4면 초기화 조각 포함)을 받은 순서대로 출력 파일 끝에 붙인다.
 - 영상 코덱은 처음 받은 것으로 고정한다. 변형은 작업의 `want_codec`·`codec_prefer`와 `CODECS`로 고르고,
   실제 코덱은 초기화 조각에서 읽는다. 받는 중에 코덱이 달라지면 그 조각을 쓰지 않고 `codec_changed`로 정상 종료한다.
@@ -14,6 +15,7 @@
   `audio_output`(없으면 `<output>`에서 정한 음성 원본 이름)에 쓴다. 합치기는 마무리가 한다.
 - 수신기는 HLS만 안다. 주소 갱신, 스트림 요청 머리글, 조각 토큰은 작업에 적힌 플랫폼 모듈(`platform_module`)의
   접점으로 한다. 본체에는 플랫폼별 분기가 없다.
+- 작업의 `mode`가 `past`이면 지난 부분 받기(`pastjob.py`)가 대신 돈다.
 
 종료코드:
     0  방송이 끝났거나(ENDLIST) 종료 신호를 받아 정상 종료
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import signal
@@ -37,6 +40,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from statistics import median
 from typing import Any
 from urllib.parse import urljoin
 
@@ -44,6 +48,8 @@ import httpx
 
 from ..core import codec as codec_mod
 from ..core import httpread
+from . import aac
+from .past import PastFill
 
 MAX_PLAYLIST = 32 * 1024 * 1024  # 재생목록 응답 상한. 유튜브 초저지연 방송(1초 조각)은 한 시간 창이 약 5MB다
 MAX_SEGMENT = 64 * 1024 * 1024  # 조각 하나의 상한(실시간 조각은 보통 수 MB)
@@ -53,6 +59,7 @@ CATCHUP_SLICE = 30.0
 # 음성을 따로 받을 때 되감기가 재생목록 맨 앞까지 닿으면 맨 앞에서 이만큼(초) 안쪽에서 시작한다. 영상은 음성이 기준을 정하고
 # 첫 묶음을 받은 뒤에 목록을 다시 읽어 받기 시작하므로, 맨 앞 조각은 그 사이 목록에서 빠져 두 트랙의 시작이 어긋날 수 있다
 HEAD_MARGIN = 10.0
+DRAIN_SECONDS = 3.0  # 멈춘 뒤 영상보다 덜 받은 음성을 마저 받는 시간. 코어가 강제 종료하기까지(10초)보다 넉넉히 짧아야 한다
 BUSY_SEGMENTS = 3  # 한 번에 이보다 많은 새 조각이 있으면 밀린 구간을 따라잡는 중으로 보고 쉬지 않는다
 
 from ..core.naming import audio_part
@@ -84,6 +91,10 @@ class PlaylistHTTPError(Exception):
 
 class SegmentAuthError(Exception):
     pass
+
+
+class BadPlaylist(httpx.HTTPError):
+    """조각 번호를 읽을 수 없는 재생목록. 연결 실패와 같이 다뤄 다시 읽는다."""
 
 
 @dataclass
@@ -232,7 +243,20 @@ def choose_audio(groups: dict[str, list[Rendition]], group: str | None) -> str |
     return pick.uri
 
 
+MAX_SECONDS = 600.0  # 재생목록에 적힌 길이로 믿는 상한(초)
+
+
+def _seconds(text: str) -> float | None:
+    """재생목록에 적힌 길이. 숫자가 아니거나 쓸 수 없는 값(nan·inf·음수·너무 큰 값)이면 None."""
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and 0 <= value <= MAX_SECONDS else None
+
+
 def parse_media(text: str, base_url: str) -> MediaPlaylist:
+    """길이가 깨진 조각은 목표 길이로 보고 받는다. 조각 번호가 깨지면 어디까지 받았는지 알 수 없으므로 목록 전체를 쓰지 않는다."""
     if httpread.has_control(text):
         raise Unsupported("제어문자가 든 재생목록")
     pl = MediaPlaylist()
@@ -247,11 +271,18 @@ def parse_media(text: str, base_url: str) -> MediaPlaylist:
         if not line:
             continue
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            seq = int(line.split(":", 1)[1])
+            number = line.split(":", 1)[1].strip()
+            if not re.fullmatch(r"[0-9]{1,19}", number):
+                raise BadPlaylist("재생목록의 조각 번호를 읽을 수 없습니다")
+            seq = int(number)
         elif line.startswith("#EXT-X-TARGETDURATION:"):
-            pl.target_duration = float(line.split(":", 1)[1])
+            target = _seconds(line.split(":", 1)[1])
+            if target is not None:
+                pl.target_duration = target
         elif line.startswith("#EXTINF:"):
-            duration = float(line.split(":", 1)[1].split(",", 1)[0])
+            duration = _seconds(line.split(":", 1)[1].split(",", 1)[0])
+            if duration is None:
+                duration = pl.target_duration
         elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
             pdt = parse_pdt(line.split(":", 1)[1])
         elif line.startswith("#EXT-X-MAP:"):
@@ -351,7 +382,11 @@ class Track:
         self.file = None
         self.media_url: str | None = None
         self.last_seq: int | None = None
-        self.last_map: str | None = None
+        self.written_seq: int | None = None  # 건너뛴 조각은 이어받기 번호에 넣지 않는다
+        self.written_first: int | None = None  # 실제로 쓴 첫 조각
+        self.list_seq: int | None = None  # 마지막으로 읽은 목록의 끝
+        self.last_map: str | None = None  # 받은 초기화 조각. 아직 쓰지 않았어도 인증 실패를 구분한다
+        self.pending_init: bytes | None = None
         self.bytes = 0
         self.segments = 0
         self.media_seconds = 0.0
@@ -364,7 +399,14 @@ class Track:
         self.last_new = time.monotonic()
         self.auth_failed_seq: int | None = None
         self.refreshed_without_data = False
+        self.token_400_seen = False
         self.done = False  # ENDLIST까지 받았다
+
+    @property
+    def behind(self) -> int | None:
+        if self.list_seq is None or self.last_seq is None:
+            return None
+        return max(0, self.list_seq - self.last_seq)
 
     @property
     def label(self) -> str:
@@ -408,7 +450,10 @@ class Receiver:
             event_hooks={"request": [self._check_host]},
         )
         self.video = Track("video", self.output)
+        self.past = PastFill(self, MAX_SEGMENT) if job.get("past_fill_seconds") and self.platform.features.past_segments else None
         self.audio: Track | None = None
+        self.audio_time = aac.Timeline()
+        self.audio_held: list[tuple[Segment, bytes, bytes | None]] = []  # 영상이 시작하기 전에 받은 음성. 영상 시각에 맞춰 쓴다
         self.audio_url: str | None = None  # 마스터가 음성을 따로 두면 그 재생목록
         self.segment_token: tuple[str, str] | None = None  # (질의 이름, 값). 조각 인증이 거부되면 붙여 본다
         self.use_segment_token = False
@@ -418,9 +463,15 @@ class Receiver:
 
         self.bytes = 0
         self.gaps = 0
+        self.init_dropped = 0
+        self.segment_token_400 = 0
+        self.segment_4xx = 0
+        self.segment_5xx = 0
+        self.segment_gone = 0
         self.refreshes = 0
         self._last_progress = 0.0
         self._started = False
+        self.segment_seconds: float | None = None  # 영상 목록의 조각 길이
         self.changed = False  # 주소를 새로 받았더니 다른 방송이었다
 
     @property
@@ -429,6 +480,9 @@ class Receiver:
 
     def tracks(self) -> list[Track]:
         return [self.video] + ([self.audio] if self.audio else [])
+
+    def on_signal(self, *_: Any) -> None:
+        self.stop.set()
 
     # ---- 출력 ----
     def emit(self, event: str, **data: Any) -> None:
@@ -457,7 +511,20 @@ class Receiver:
             "last_media_time": v.last_end.isoformat() if v.last_end else None,
             "gaps": self.gaps,
             "refreshes": self.refreshes,
+            "init_dropped": self.init_dropped,
+            "segment_token_400": self.segment_token_400,
+            "segment_4xx": self.segment_4xx,
+            "segment_5xx": self.segment_5xx,
+            "segment_gone": self.segment_gone,
         }
+        if self.past:
+            snap["last_seq"] = v.written_seq
+        if self.platform.features.past_segments:  # 실제로 쓴 첫 조각과 목록 끝까지 남은 조각 수
+            for prefix, t in (("", v), ("audio_", self.audio)):
+                if t:
+                    snap[prefix + "first_seq"] = t.written_first
+                    snap[prefix + "behind"] = t.behind
+            snap["segment_seconds"] = self.segment_seconds
         if self.audio:
             snap["audio_segments"] = self.audio.segments
             snap["audio_media_seconds"] = round(self.audio.media_seconds, 3)
@@ -478,24 +545,25 @@ class Receiver:
             self.new_hosts.add(host)
             self.log(f"처음 보는 호스트에서 영상을 받습니다: {host}")
 
-    def _get_text(self, url: str) -> str:
+    def _get_list(self, url: str) -> tuple[str, str]:
+        """재생목록의 글과, 그 안의 상대 주소를 붙일 주소. 다른 주소로 넘겨졌으면 마지막 주소다(넘길 때마다 _check_host를 거친다)."""
         resp = httpread.get(self.client, url, MAX_PLAYLIST, headers=self.platform.request_headers("stream", None))
         if resp.status_code >= 400:
             raise PlaylistHTTPError(resp.status_code)
-        return resp.text
+        return resp.text, resp.url
 
     def _open_master(self, master_url: str) -> None:
-        text = self._get_text(master_url)
+        text, base_url = self._get_list(master_url)
         audio_url: str | None = None
         if is_master(text):
-            variants = parse_master(text, master_url)
+            variants = parse_master(text, base_url)
             variant = choose_variant(variants, self.want_height, self.codec or self.want_codec, self.codec_prefer)
             self.offered = [variant_summary(v) for v in variants[:MAX_OFFERED]]
             if self.codec and variant.codec and variant.codec != self.codec:
                 raise CodecChanged(variant.codec)  # 받던 코덱의 변형이 없어졌다. 이어 붙이지 않는다
             self.variant = variant
             media_url = self.variant.uri
-            audio_url = choose_audio(parse_audio_groups(text, master_url), self.variant.audio)
+            audio_url = choose_audio(parse_audio_groups(text, base_url), self.variant.audio)
         else:
             self.variant = None
             media_url = master_url
@@ -515,11 +583,12 @@ class Receiver:
         self.master_url = master_url
         self.url_time = time.monotonic()
 
-    def _refresh(self, reason: str) -> bool:
+    def _refresh(self, reason: str, *, once: bool = False) -> bool:
         """재생 주소를 새로 받아 같은 파일에 이어 쓴다. 따로 받는 음성도 같이 바뀐다."""
         if not self.refresh_spec:
             return False
-        for attempt in range(self.refresh_attempts):
+        failure = {}
+        for attempt in range(1 if once else self.refresh_attempts):
             if attempt and self.stop.wait(self.refresh_delay):
                 return False
             try:
@@ -528,20 +597,25 @@ class Receiver:
             except BroadcastChanged as e:
                 self.log(f"다른 방송으로 바뀌었습니다: {e}")
                 self.changed = True
-                self.emit("refresh", reason=reason, ok=False)
+                self.emit("refresh", reason=reason, ok=False, error_type=type(e).__name__, kept=False)
                 return False
             except CodecChanged as e:
                 self._note_codec_change(e.codec)
-                self.emit("refresh", reason=reason, ok=False)
+                self.emit("refresh", reason=reason, ok=False, error_type=type(e).__name__, kept=False)
                 return False
             except (httpx.HTTPError, ApiError, PlaylistHTTPError, Unsupported) as e:
+                failure["error_type"] = type(e).__name__
+                if code := getattr(e, "refresh_error", None):
+                    failure["error"] = code
                 self.log(f"주소 갱신 실패({attempt + 1}/{self.refresh_attempts}): {type(e).__name__}: {e}")
                 continue
             self.refreshes += 1
             self.emit("refresh", reason=reason, ok=True, **self._snapshot())
+            if self.job.get("report_source"):
+                self.emit("source", master_url=new_url)
             self.log(f"재생 주소를 갱신했습니다: {reason}")
             return True
-        self.emit("refresh", reason=reason, ok=False)
+        self.emit("refresh", reason=reason, ok=False, kept=reason in ("scheduled", "past_auth"), **failure)
         return False
 
     def _segment_url(self, url: str) -> str:
@@ -551,7 +625,7 @@ class Receiver:
             return url + ("&" if "?" in url else "?") + f"{name}={value}"
         return url
 
-    def _download(self, url: str, *, what: str) -> bytes | None:
+    def _download(self, track: Track, url: str, *, what: str, init: bool = False) -> bytes | None:
         """조각 하나를 받는다. 없어진 조각이면 None(건너뜀). 인증 거부면 SegmentAuthError."""
         delay = 0.5
         gone = 0
@@ -567,6 +641,15 @@ class Receiver:
                 request_url = self._segment_url(url)
                 with self.client.stream("GET", request_url, headers=headers) as resp:
                     status = resp.status_code
+                    if status == 400 and request_url != url:
+                        self.segment_token_400 += 1
+                        if not track.token_400_seen:
+                            track.token_400_seen = True
+                            self.emit("segment_token_400", track=track.kind, init=init)
+                    elif 400 <= status < 500:
+                        self.segment_4xx += 1
+                    elif 500 <= status < 600:
+                        self.segment_5xx += 1
                     if status in (400, 401, 403) and self.segment_token and not self.use_segment_token:
                         # 플랫폼이 정한 조각 토큰 인자. 필요할 때만 붙인다(400으로 거부하는 CDN 포함)
                         self.use_segment_token = True
@@ -576,6 +659,7 @@ class Receiver:
                     if status in (404, 410):
                         gone += 1
                         if gone >= 2:
+                            self.segment_gone += 1
                             return None
                         continue
                     if status >= 400:
@@ -634,6 +718,8 @@ class Receiver:
         return self._exit(EXIT_OK, "codec_changed", codec=self.codec, next_codec=self.codec_next)
 
     def _exit(self, code: int, reason: str, **extra: Any) -> int:
+        self.init_dropped += sum(t.pending_init is not None for t in self.tracks())
+        self.init_dropped += sum(init is not None for _, _, init in self.audio_held)
         self.emit("exit", code=code, reason=reason, **extra, **self._snapshot())
         extra = f" audio_segments={self.audio.segments}" if self.audio else ""
         self.log(f"수신 종료: code={code} reason={reason} segments={self.video.segments}{extra} bytes={self.bytes}")
@@ -728,12 +814,99 @@ class Receiver:
         track.refreshed_without_data = True
         return "again", 0.0
 
+    def _hold_init(self, track: Track, init: bytes | None) -> None:
+        if init is not None:
+            if track.pending_init is not None:
+                self.init_dropped += 1
+            track.pending_init = init
+
+    def _store_segment(self, track: Track, seg: Segment, data: bytes) -> None:
+        if not seg.map_uri and track.pending_init is not None:
+            self.init_dropped += 1
+            track.pending_init = None
+        if track.kind == "audio":
+            track.last_new = time.monotonic()
+            if not self._started:
+                self.audio_held.append((seg, data, track.pending_init))
+                track.pending_init = None
+                return
+            data, fixed = self.audio_time.fit(data)
+            if fixed > 0:
+                self.log(f"음성이 빈 {fixed:.1f}초를 무음으로 채웠습니다")
+            elif fixed < 0:
+                self.log(f"영상보다 앞서거나 겹친 음성 {-fixed:.1f}초를 뺐습니다")
+            if not data:
+                return
+        if track.pending_init is not None:
+            self._write(track, track.pending_init)
+            track.pending_init = None
+        self._write(track, data)
+        track.written_seq = seg.seq
+        if track.written_first is None:
+            track.written_first = seg.seq
+        track.segments += 1
+        track.media_seconds += seg.duration
+        if seg.pdt:
+            if track.first_pdt is None:
+                track.first_pdt = seg.pdt
+            track.last_end = seg.pdt + timedelta(seconds=seg.duration)
+        if track.kind == "video" and not self._started:
+            self._started = True
+            if not self.codec and self.variant:
+                self.codec = self.variant.codec  # 초기화 조각이 없는 스트림(MPEG-TS)은 재생목록이 밝힌 코덱을 따른다
+            self.emit(
+                "start",
+                codec=self.codec,
+                start_seq=seg.seq,
+                first_media_time=seg.pdt.isoformat() if seg.pdt else None,
+                height=self.variant.height if self.variant else None,
+                bandwidth=self.variant.bandwidth if self.variant else None,
+                width=self.variant.width if self.variant else None,
+                frame_rate=self.variant.frame_rate if self.variant else None,
+                codecs=self.variant.codecs if self.variant else "",
+                offered=self.offered,
+                **({"separate_audio": True} if self.audio else {}),
+            )
+            if self.audio:
+                self.audio_time.end = aac.ts_start(data)
+                held, self.audio_held = self.audio_held, []
+                # 대기 중에 바뀐 초기화 조각도 해당 음성 바로 앞에 쓴다.
+                pending, self.audio.pending_init = self.audio.pending_init, None
+                for audio_seg, audio_data, init in held:
+                    self._hold_init(self.audio, init)
+                    self._store_segment(self.audio, audio_seg, audio_data)
+                self._hold_init(self.audio, pending)
+        track.last_new = time.monotonic()
+        track.refreshed_without_data = False
+        self._progress()
+
+    def _resume_by_time(self, track: Track, segs: list[Segment], when: datetime) -> None:
+        idx = start_index(segs, rewind=0, start_after=when, live_edge=self.live_edge)
+        track.last_seq = segs[idx].seq - 1 if idx < len(segs) else segs[-1].seq
+
+    def _playlist(self, track: Track) -> MediaPlaylist:
+        assert track.media_url
+        playlist = parse_media(*self._get_list(track.media_url))
+        if playlist.segments:
+            track.list_seq = playlist.segments[-1].seq
+            if track is self.video:
+                self.segment_seconds = median(s.duration for s in playlist.segments)
+        return playlist
+
     def _poll(self, track: Track) -> tuple[str, Any]:
         """재생목록 하나를 한 번 읽고 새 조각을 받는다.
 
         돌려주는 값: ("exit", 종료코드) | ("again", 쉴 초) | ("stop", None) | ("ok", (받을 조각 수, 목표 길이))"""
         try:
-            playlist = parse_media(self._get_text(track.media_url), track.media_url)  # type: ignore[arg-type]
+            playlist = self._playlist(track)
+            if self.past:
+                retry = self.past.before(track, playlist)
+                if self.stop.is_set():
+                    return "stop", None
+                if self.changed or self.codec_next:
+                    return "exit", self._refresh_failed("past_refresh")
+                if retry:
+                    return "again", 0.0
         except PlaylistHTTPError as e:
             self.log(f"{track.label}재생목록 요청 실패: http {e.status}")
             return self._refresh_track(track, f"playlist_http_{e.status}", "playlist_unavailable")
@@ -763,11 +936,12 @@ class Receiver:
                 break  # 나머지는 다른 쪽을 받은 뒤 재생목록을 다시 읽어 잇는다(last_seq부터)
             try:
                 if seg.map_uri and seg.map_uri != track.last_map:
-                    init = self._download(seg.map_uri, what=f"{track.label}초기화 조각")
+                    init = self._download(track, seg.map_uri, init=True, what=f"{track.label}초기화 조각")
                     if init is None:
                         if self.stop.is_set():
                             break
                         raise Unsupported("초기화 조각을 받을 수 없습니다")
+                    self._hold_init(track, init)
                     if track.kind == "video":
                         found = codec_mod.from_init(init)
                         if found and self.codec and found != self.codec:
@@ -777,9 +951,8 @@ class Receiver:
                                 self.log(f"재생목록이 밝힌 코덱({codec_mod.label(self.variant.codec)})과 받은 코덱"
                                          f"({codec_mod.label(found)})이 다릅니다. 받은 것을 따릅니다")
                             self.codec = found
-                    self._write(track, init)
-                    track.last_map = seg.map_uri
-                data = self._download(seg.uri, what=f"{track.label}조각 {seg.seq}")
+                track.last_map = seg.map_uri
+                data = self._download(track, seg.uri, what=f"{track.label}조각 {seg.seq}")
             except CodecChanged as e:
                 self._note_codec_change(e.codec)
                 return "exit", self._codec_exit()
@@ -795,37 +968,11 @@ class Receiver:
                 break
             track.last_seq = seg.seq
             sliced += seg.duration
-            if data is None:
+            if not data:
                 self.gaps += 1
                 self._gap(track, missing=1, seq=seg.seq)
                 continue
-            self._write(track, data)
-            track.segments += 1
-            track.media_seconds += seg.duration
-            if seg.pdt:
-                if track.first_pdt is None:
-                    track.first_pdt = seg.pdt
-                track.last_end = seg.pdt + timedelta(seconds=seg.duration)
-            if track.kind == "video" and not self._started:
-                self._started = True
-                if not self.codec and self.variant:
-                    self.codec = self.variant.codec  # 초기화 조각이 없는 스트림(MPEG-TS)은 재생목록이 밝힌 코덱을 따른다
-                self.emit(
-                    "start",
-                    codec=self.codec,
-                    start_seq=seg.seq,
-                    first_media_time=seg.pdt.isoformat() if seg.pdt else None,
-                    height=self.variant.height if self.variant else None,
-                    bandwidth=self.variant.bandwidth if self.variant else None,
-                    width=self.variant.width if self.variant else None,
-                    frame_rate=self.variant.frame_rate if self.variant else None,
-                    codecs=self.variant.codecs if self.variant else "",
-                    offered=self.offered,
-                    **({"separate_audio": True} if self.audio else {}),
-                )
-            track.last_new = time.monotonic()
-            track.refreshed_without_data = False
-            self._progress()
+            self._store_segment(track, seg, data)
 
         if self.stop.is_set():
             return "stop", None
@@ -838,6 +985,43 @@ class Receiver:
             return "exit", self._exit(EXIT_STREAM_TIMEOUT, "stream_timeout")
         pending = len(todo) if not cut else max(len(todo), BUSY_SEGMENTS + 1)  # 잘라 남겼으면 쉬지 않고 잇는다
         return "ok", (pending, playlist.target_duration)
+
+    def _audio_short(self) -> bool:
+        """음성이 영상 끝까지 오지 않았다. 시각이 없으면 번호로 본다."""
+        v, a = self.video, self.audio
+        if a is None or a.done or not self._started:
+            return False
+        if v.last_end and a.last_end:
+            return (v.last_end - a.last_end).total_seconds() > 0.5
+        return v.last_seq is not None and (a.last_seq is None or a.last_seq < v.last_seq)
+
+    def _drain_audio(self) -> None:
+        """영상을 받고 음성을 받기 전에 멈추면 영상만 길게 남는다. 다음 파일은 영상 끝부터 이으므로 그만큼 소리가 빠진다.
+        영상 끝까지의 음성을 DRAIN_SECONDS 안에서 마저 받고, 받지 못하면 받은 데까지로 끝낸다."""
+        if not self._audio_short():
+            return
+        self._progress(force=True)
+        self.stop = threading.Event()  # 받기를 다시 허락한다. 신호가 또 오거나 시간이 다 되면 멈춘다
+        timer = threading.Timer(DRAIN_SECONDS, self.stop.set)
+        timer.daemon = True
+        timer.start()
+        self.client.timeout = httpx.Timeout(DRAIN_SECONDS)
+        track = self.audio
+        try:
+            while self._audio_short() and not self.stop.is_set():
+                for seg in self._todo(track, self._playlist(track).segments) or []:
+                    if not self._audio_short() or (seg.map_uri and seg.map_uri != track.last_map):
+                        break
+                    data = self._download(track, seg.uri, what=f"{track.label}조각 {seg.seq}")
+                    if not data:
+                        return
+                    track.last_seq = seg.seq
+                    self._store_segment(track, seg, data)
+                self.stop.wait(0.3)
+        except (httpx.HTTPError, PlaylistHTTPError, SegmentAuthError, Unsupported) as e:
+            self.log(f"멈춘 뒤 음성을 마저 받지 못했습니다: {type(e).__name__}")
+        finally:
+            timer.cancel()
 
     def _fresh_master(self) -> None:
         """마스터 주소를 열기 전에 플랫폼의 갱신 방법으로 새 주소를 받는다(갱신 횟수에는 세지 않는다).
@@ -911,6 +1095,7 @@ class Receiver:
             target = min(targets) if targets else 1.0
             wait = self.reload_interval if self.reload_interval is not None else max(0.5, target)
             self.stop.wait(float(wait))
+        self._drain_audio()
         return self._exit(EXIT_OK, "signal")
 
 
@@ -943,12 +1128,17 @@ def main() -> int:
         job = json.loads(sys.stdin.read())
         if not isinstance(job, dict):
             raise ValueError("job은 JSON 객체여야 합니다")
-        receiver = Receiver(job)
+        if job.get("mode") == "past":
+            from .pastjob import PastJob
+
+            receiver: Receiver = PastJob(job)
+        else:
+            receiver = Receiver(job)
     except (ValueError, KeyError, TypeError, ImportError, AttributeError) as e:
         sys.stderr.write(f"작업 형식 오류: {type(e).__name__}\n")
         return EXIT_BAD_JOB
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: receiver.stop.set())
+        signal.signal(sig, receiver.on_signal)
     try:
         return receiver.run()
     except Exception as e:  # noqa: BLE001

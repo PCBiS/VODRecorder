@@ -17,11 +17,13 @@ import os
 import re
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .core import logs
 from .core.config import AppConfig
-from .logexport import known_secrets, log_files
+from .logexport import _parse_ts, known_secrets, log_files
 from .logmask import Masker
 
 LEVELS: dict[str, int] = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
@@ -87,10 +89,14 @@ class _File:
         return Cursor(self.dev, self.ino, offset)
 
 
-def _files(log_dir: Path) -> list[_File]:
-    """새것부터: live-recorder.log, .log.1, … .log.5."""
+def _log_target(cfg: Any) -> tuple[Path, str]:
+    return getattr(cfg, "instance_log_dir", cfg.log_dir), getattr(cfg, "log_filename", logs.DEFAULT_FILENAME)
+
+
+def _files(log_dir: Path, name: str = logs.DEFAULT_FILENAME) -> list[_File]:
+    """새것부터: <name>, <name>.1, … <name>.5."""
     out = []
-    for path in reversed(log_files(log_dir)):
+    for path in reversed(log_files(log_dir, name)):
         try:
             st = os.stat(path)
         except OSError:
@@ -149,12 +155,13 @@ def _forward(f, start: int, end: int) -> Iterator[tuple[int, bytes]]:
 
 
 class _Reader:
-    def __init__(self, cfg: AppConfig, flt: Filter, session_secrets: Iterable[str]):
+    def __init__(self, flt: Filter, masker: Masker):
         self.flt = flt
-        self.masker = Masker(False, secrets=known_secrets(cfg, session_secrets))
+        self.masker = masker
         self.bad = 0
+        self.horizon: datetime | None = None
 
-    def entry(self, raw: bytes) -> dict[str, Any] | None:
+    def entry(self, raw: bytes, *, track_horizon: bool = False) -> dict[str, Any] | None:
         """맞는 줄이면 화면에 보낼 모양, 아니면 None."""
         line = raw.strip()
         if not line:
@@ -167,6 +174,10 @@ class _Reader:
         if not isinstance(rec, dict):
             self.bad += 1
             return None
+        if track_horizon:
+            ts = _parse_ts(rec.get("ts"))
+            if ts is not None and (self.horizon is None or ts < self.horizon):
+                self.horizon = ts
         if not self.flt.cheap(rec):
             return None
         rec = {str(k): self._mask(v) for k, v in rec.items()}
@@ -185,24 +196,27 @@ class _Reader:
             return [self._mask(v) for v in value]
         if isinstance(value, dict):
             return {str(k): self._mask(v) for k, v in value.items()}
-        return value
+        return self.masker.number(value)
 
 
 def read_page(cfg: AppConfig, *, before: str | None = None, limit: int = PAGE_DEFAULT, flt: Filter = Filter(),
-              session_secrets: Iterable[str] = (), scan_bytes: int = SCAN_BYTES) -> dict[str, Any]:
+              session_secrets: Iterable[str] = (), scan_bytes: int = SCAN_BYTES,
+              masker: Masker | None = None) -> dict[str, Any]:
     """새것부터 한 쪽. `before`가 없으면 맨 끝에서, 있으면 그 자리 앞에서 시작한다.
 
     돌려주는 것: entries(새것부터), older(더 오래된 쪽의 자리표, 끝이면 None), newer(맨 끝에서 시작했을 때 새 줄을
-    받을 자리표), stopped(읽는 양 상한에 닿음), bad_lines, files."""
+    받을 자리표), stopped(읽는 양 상한에 닿음), bad_lines, files, horizon_ts(거르기 전에 읽은 가장 옛 시각)."""
     limit = max(1, min(PAGE_MAX, limit))
-    reader = _Reader(cfg, flt, session_secrets)
-    files = _files(cfg.log_dir)
+    reader = _Reader(flt, masker or Masker(False, secrets=known_secrets(cfg, session_secrets)))
+    log_dir, log_name = _log_target(cfg)
+    files = _files(log_dir, log_name)
     start_index, start_offset, newer = 0, None, None
     if before:
         cur = Cursor.parse(before)
         found = [i for i, x in enumerate(files) if (x.dev, x.ino) == (cur.dev, cur.ino)]
         if not found:
-            return {"entries": [], "older": None, "newer": None, "stopped": False, "bad_lines": 0, "files": len(files)}
+            return {"entries": [], "older": None, "newer": None, "stopped": False, "bad_lines": 0,
+                    "files": len(files), "horizon_ts": None}
         start_index, start_offset = found[0], min(cur.offset, files[found[0]].size)
     entries: list[dict[str, Any]] = []
     older: Cursor | None = None
@@ -220,7 +234,7 @@ def read_page(cfg: AppConfig, *, before: str | None = None, limit: int = PAGE_DE
                         older = item.at(pos + len(raw))
                         break
                     scanned += len(raw)
-                    e = reader.entry(raw)
+                    e = reader.entry(raw, track_horizon=True)
                     if e is not None:
                         entries.append(e)
         except OSError:
@@ -235,21 +249,23 @@ def read_page(cfg: AppConfig, *, before: str | None = None, limit: int = PAGE_DE
             break
     if not files and not before:
         newer = None
+    horizon_ts = reader.horizon.isoformat(timespec="milliseconds") if reader.horizon else None
     return {"entries": entries, "older": str(older) if older else None, "newer": str(newer) if newer else None,
-            "stopped": stopped, "bad_lines": reader.bad, "files": len(files)}
+            "stopped": stopped, "bad_lines": reader.bad, "files": len(files), "horizon_ts": horizon_ts}
 
 
 def read_newer(cfg: AppConfig, *, after: str, limit: int = PAGE_DEFAULT, flt: Filter = Filter(),
-               session_secrets: Iterable[str] = ()) -> dict[str, Any]:
+               session_secrets: Iterable[str] = (), masker: Masker | None = None) -> dict[str, Any]:
     """`after` 뒤에 새로 쓰인 줄(새것부터). 너무 많으면 새것 `limit`개만 주고 `more`를 참으로 둔다.
     자리표의 파일이 순환으로 지워졌으면 `reset`이 참이다(화면이 처음부터 다시 읽는다)."""
     limit = max(1, min(PAGE_MAX, limit))
     cur = Cursor.parse(after)
-    files = _files(cfg.log_dir)
+    log_dir, log_name = _log_target(cfg)
+    files = _files(log_dir, log_name)
     found = [i for i, x in enumerate(files) if (x.dev, x.ino) == (cur.dev, cur.ino)]
     if not found:
         return {"entries": [], "newer": None, "reset": True, "more": False, "bad_lines": 0}
-    reader = _Reader(cfg, flt, session_secrets)
+    reader = _Reader(flt, masker or Masker(False, secrets=known_secrets(cfg, session_secrets)))
     kept: deque[dict[str, Any]] = deque(maxlen=limit)
     seen = 0
     newer = cur

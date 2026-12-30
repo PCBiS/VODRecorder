@@ -19,7 +19,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false  # 저장소 토큰을 작업 폴더의 git 설정에 남기지 않는다
-      - name: 녹화기 이미지(이 소스로 빌드, 올리지 않음)
-        run: docker build -t ghcr.io/pcbis/vodrecorder:latest .
+      - name: 허브와 치지직 이미지(이 소스로 빌드, 올리지 않음)
+        run: |
+          docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.0 .
+          docker build --build-arg PLATFORMS=chzzk -t ghcr.io/pcbis/vodrecorder-chzzk:0.5.0 .
       - name: 설치·샌드박스·프록시·켜고 끄기
         run: python3 .github/watch_check.py

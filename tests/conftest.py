@@ -110,7 +110,8 @@ def id3_timestamp(pts90k: int) -> bytes:
 
 @pytest.fixture(scope="session")
 def split_media(tools, tmp_path_factory) -> Path:
-    """흉내. 영상만 든 MPEG-TS 조각과 ID3 머리말이 붙은 AAC 조각(1초씩 120개)."""
+    """흉내. 영상만 든 MPEG-TS 조각과 ID3 머리말이 붙은 AAC 조각(1초씩 120개).
+    ffmpeg의 MPEG-TS는 1.4초에서 시작하므로 음성 시각도 그만큼 더한다."""
     out = tmp_path_factory.mktemp("split")
     common = [tools[0], "-nostdin", "-hide_banner", "-loglevel", "error"]
     subprocess.run(common + ["-f", "lavfi", "-i", "testsrc=size=160x90:rate=10", "-t", "120",
@@ -125,7 +126,7 @@ def split_media(tools, tmp_path_factory) -> Path:
                              "-segment_format", "adts", str(raw / "a%05d.aac")], check=True, cwd=out)
     for seg in sorted(raw.glob("a*.aac")):
         i = int(seg.stem[1:])
-        (out / seg.name).write_bytes(id3_timestamp(i * 90000) + seg.read_bytes())
+        (out / seg.name).write_bytes(id3_timestamp(i * 90000 + 126000) + seg.read_bytes())
     assert len(list(out.glob("v*.ts"))) >= 115 and len(list(out.glob("a*.aac"))) >= 115
     return out
 

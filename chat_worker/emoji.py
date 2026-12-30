@@ -3,24 +3,13 @@ import hashlib
 import os
 import tempfile
 from http.client import HTTPException
-from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from .archive import obj
+from .badges import allowed
 from .chzzk import NoRedirect
 
-HOSTS = {"nng-phinf.pstatic.net", "ssl.pstatic.net"}
 LIMIT = 2 * 1024 * 1024
-
-
-def allowed(url):
-    if not isinstance(url, str) or len(url) > 512 or not url.isascii() or not url.isprintable():
-        return False
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return False
-    return parts.scheme == "https" and parts.netloc in HOSTS and " " not in url
 
 
 def key_for(url):

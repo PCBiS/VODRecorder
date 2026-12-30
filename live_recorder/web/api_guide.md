@@ -14,7 +14,13 @@
 
 키를 가진 프로그램은 화면 없이 녹화를 시작·중지하고 채널을 지울 수 있습니다(운영 권한). 키 값은 비밀번호처럼 다루십시오.
 
+## 주소
+
+플랫폼의 경로는 그 플랫폼의 접두 뒤에 붙입니다. 치지직 채널 목록은 `/p/chzzk/api/channels`입니다. 접두 없이 뿌리에서 부르는 것은 이 안내와 기계용 문서(`/api/guide`, `/api/openapi.json`), 아래 "허브 전용 아카이브"뿐입니다. 플랫폼의 기계용 문서는 `/p/chzzk/api/openapi.json`에 있습니다. 서버를 한 프로세스로 띄웠다면(`--role all`) 접두 없이 뿌리에서 부릅니다.
+
 ## 권한
+
+보기·운영 키에는 확장이 선언한 권한을 더할 수 있습니다. 관리자가 로그인한 상태에서 `GET /api/keys`의 `extras`로 선택 가능한 이름을 확인하십시오. 발급할 때는 `extras`에 이름 목록을 넣고, 수정할 때는 `PUT /api/keys/{key_id}`에 새 목록을 보냅니다. 기존 `chat_read` 참·거짓으로 채팅 읽기만 바꿀 수도 있습니다.
 
 채팅 확장을 켠 경우에만 발급 화면에 **채팅 읽기 허용**이 표시됩니다. 기존 키와 새 키 모두 기본값은 꺼짐입니다. 관리자는 설정의 계정·보안 → 접근 키 목록에서 기존 키를 재발급하지 않고 채팅 읽기를 허용하거나 회수할 수 있습니다. 채팅 읽기를 허용하면 보기·운영 키로 방송 목록, 채팅 검색, 참여자 집계와 이모티콘을 조회할 수 있습니다. 설정 변경, 개별 원본 다운로드, 삭제는 로그인한 관리자 화면에서만 가능합니다.
 
@@ -31,6 +37,7 @@ MCP 주소는 `/api/chat/mcp`입니다. Bearer 키를 사용하며 POST 요청�
 |---|---|---|
 | GET | /status | 보기 |
 | GET | /api/mode | 보기 |
+| GET | /api/display | 보기 |
 | GET | /api/channels | 보기 |
 | GET | /api/view/channels | 보기 |
 | GET | /api/sessions | 보기 |
@@ -54,6 +61,7 @@ MCP 주소는 `/api/chat/mcp`입니다. Bearer 키를 사용하며 POST 요청�
 | DELETE | /api/channels/{channel_id} | 운영 |
 | POST | /api/channels/{channel_id}/start | 운영 |
 | POST | /api/channels/{channel_id}/stop | 운영 |
+| POST | /api/channels/{channel_id}/past/stop | 운영 |
 | POST | /api/merges | 운영 |
 | POST | /api/merges/fragments/delete | 운영 |
 | POST | /api/sessions/clean-missing | 운영 |
@@ -83,11 +91,11 @@ MCP 주소는 `/api/chat/mcp`입니다. Bearer 키를 사용하며 POST 요청�
 | DELETE | /api/replay/channels/{channel_id} | 운영 |
 | POST | /api/replay/select | 운영 |
 
-채널은 플랫폼과 채널 ID로 가리킵니다. 치지직이 아닌 채널은 주소 끝에 `?platform=youtube`처럼 플랫폼을 붙입니다.
+채널은 채널 ID로 가리킵니다. 한 프로세스로 띄운 서버에서는 치지직이 아닌 채널의 주소 끝에 `?platform=youtube`처럼 플랫폼을 붙입니다.
 
 ## 키로 할 수 없는 일
 
-사람이 화면에서만 합니다: 설정 변경과 설정 읽기, 쿠키 입력·삭제·파일 올리기, 플랫폼과 확장 켜고 끄기, 플랫폼별 확인 간격, 파일의 이름 변경·이동·삭제·폴더 만들기, 계정과 비밀번호, 접근 키 관리, 로그 보기와 내려받기, 외부 도구(yt-dlp) 갱신·되돌리기와 도구 상태, 텔레그램 설정과 테스트 전송.
+사람이 화면에서만 합니다: 설정 변경과 설정 읽기, 쿠키 입력·삭제·파일 올리기, 플랫폼과 확장 켜고 끄기, 플랫폼별 확인 간격, 파일 관리자에서 이름 변경·이동·삭제·폴더 만들기, 계정과 비밀번호, 접근 키 관리, 로그 보기와 내려받기, 외부 도구(yt-dlp) 갱신·되돌리기와 도구 상태, 텔레그램 설정과 테스트 전송.
 
 키로 받는 응답에는 쿠키, 텔레그램 토큰, 접근 키, 설정 코드 같은 비밀값이 들어 있지 않습니다.
 
@@ -97,7 +105,7 @@ MCP 주소는 `/api/chat/mcp`입니다. Bearer 키를 사용하며 POST 요청�
 
 ```sh
 KEY=vr_…   # 발급한 운영 키
-BASE=http://127.0.0.1:8080
+BASE=http://127.0.0.1:8080/p/chzzk   # 플랫폼마다 /p/<이름>입니다(chzzk, youtube, cime)
 
 # 채널 칸의 글(주소나 @핸들)을 채널 ID로 바꿉니다(플랫폼에 한 번 묻습니다)
 curl -s -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -152,8 +160,41 @@ curl -s -H "Authorization: Bearer $KEY" $BASE/api/replay/jobs/<작업 ID>
 | 413 | too_large | 요청 본문이 너무 큼(기본 1 MiB) |
 | 429 | rate_limited | 요청 제한을 넘음. `Retry-After` 머리글의 초만큼 기다린 뒤 다시 보내십시오 |
 
+허브를 거치는 주소(`/p/<플랫폼>/…`)에서는 허브가 같은 꼴로 내는 코드가 더 있습니다: 400 `duplicate_header`·`disconnected`, 404 `not_found`, 405 `method_not_allowed`, 408 `body_timeout`(본문을 30초 안에 다 보내지 못함), 413 `too_large`(이 주소의 상한은 2 MiB), 502 `platform_unreachable`·`link_version`·`link_refused`·`link_error`·`bad_target`·`bad_status`·`redirect_blocked`·`platform_unauthorized`·`cookie_blocked`·`disconnected`, 503 `platform_waiting`·`platform_busy`·`shutting_down`·`not_ready`. 응답을 받기 전에 연결을 끊은 요청도 실행된 것으로 보고 요청 한도에서 한 번 차감합니다.
+
 요청 제한은 키마다 1분에 읽기 60번, 바꾸는 요청 20번입니다. 플랫폼으로 요청이 나가는 동작(지금 확인, 분석, 채널 조회)은 서버의 플랫폼 요청 간격을 그대로 따릅니다. 키로 불러도 그 간격보다 빨리 나가지 않으므로 응답이 늦어질 수 있습니다.
 
 ## 기록
 
 키로 한 바꾸는 요청은 서버 로그에 키 이름과 값의 앞 8자, 방법, 경로의 꼴, 결과 코드가 남습니다(본문과 키 값은 남기지 않습니다). 읽기 요청은 키의 마지막 사용 시각과 횟수만 바뀝니다. 화면의 접근 키 목록에서 볼 수 있습니다.
+
+## 허브 전용 아카이브
+
+전역설정에서 계정·보안 → 접근 키를 열고 **아카이브**(`archive`)를 고르십시오. 이 키는 아래 네 주소에서만 쓰며 덧붙은 권한을 줄 수 없습니다. 모든 주소는 허브의 뿌리에서 시작합니다. 플랫폼 접두를 붙이지 마십시오. 로그인 세션과 보기·운영 키는 이 주소들을 열 수 없습니다. 채팅 보관용 사본에는 채팅 읽기를 허용한 보기 키를 따로 쓰십시오.
+
+| 방법 | 경로 | 권한 |
+|---|---|---|
+| GET | /api/archive/candidates | 아카이브 |
+| GET | /api/archive/recording | 아카이브 |
+| POST | /api/archive/delete | 아카이브 |
+| POST | /api/archive/notify | 아카이브 |
+
+### 후보 조회
+
+`platforms`는 플랫폼별 녹화·마무리 상태이고 `recording`은 전체 상태입니다. 하나라도 진행 중이면 `yes`, 진행 중인 곳은 없지만 모르는 곳이 있으면 `unknown`, 모두 쉬고 있으면 `no`입니다. 조회가 끊긴 플랫폼은 `errors`에 사유를 표시하고 그 플랫폼의 후보를 전부 뺍니다. 허브 폴더를 읽을 수 없으면 503입니다.
+
+`items`의 각 항목에는 `platform`, `path`, 채널 이름 `channel`, 채널 저장 폴더 `folder`, 종류 `kind`, 방송 날짜 `date`, 잠금 `locked`, 파일 식별값 `stamp`가 있습니다. 플랫폼 파일 경로는 녹화 루트 기준이며 허브 폴더는 `platform`이 `hub`이고 경로는 절대 경로입니다. `folder`는 `플랫폼/폴더` 꼴이며, 채널의 저장 폴더에 있는 파일, 녹화·합친 파일, 등록된 채널에서 받은 파일에만 있습니다. 정할 수 없으면 빈 글자입니다. 채널이나 종류를 확인하지 못하면 `unknown`입니다. 파일 이름에서 날짜를 읽을 수 없으면 수정일을 씁니다. 최근 30분 동안 바뀐 파일과 임시 파일은 제외합니다.
+
+### 녹화 상태
+
+`GET /api/archive/recording`은 `recording`과 `platforms`만 답합니다. 값의 뜻은 후보 조회와 같습니다. 파일을 훑지 않으므로 복사하는 동안 되풀이해 묻는 데 쓰십시오.
+
+### 복사 후 원본 삭제
+
+잠겼거나 `folder`가 비어 있는 파일은 건너뛰십시오. 사본을 검증한 뒤에만 `{"ids":["후보번호"]}` 형식으로 후보의 `id`를 한 번에 1~100개 보내십시오. 경로는 받지 않습니다. 번호는 발급 후 24시간 동안 유효하며 `expires_at`은 유닉스 시각(초)입니다. 허브 전체에서 지난 한 시간 동안 새로 요청한 번호가 1,000개를 넘으면 요청 전체를 429로 거절합니다.
+
+`results`에는 요청 순서로 `id`, 성공 여부 `ok`, 사유 `reason`을 담습니다. `mode`가 `trash`이면 휴지통으로 옮겼고 `permanent`이면 완전히 지웠습니다. 성공 여부를 먼저 확인하십시오. `changed`는 파일 변경, `in_use`는 잠금, `expired`는 만료, `unknown`은 번호나 처리 결과를 확인할 수 없다는 뜻입니다. 유효한 번호를 다시 보내면 처음 결과를 돌려줍니다. `unsent`는 첫 연결에 실패해 삭제 요청을 보내지 못했다는 뜻입니다. 이때만 자동으로 다시 시도할 수 있습니다. 연결이 돌아오면 후보를 다시 조회하고 사본과 식별값을 확인한 뒤 새 번호를 쓰십시오. 실패하거나 답이 없으면 원본을 직접 지우지 마십시오.
+
+### 결과 알림
+
+`{"text":"보관을 마쳤습니다"}`처럼 제목 없이 1~2,000자 글을 보내십시오. `queued`는 대기열 접수 여부입니다. `reason`이 `disabled`이면 알림이 꺼져 있고 `missing_secret`이면 봇 설정이 없으며 `full`이면 대기열이 가득 찼습니다. 모든 키를 합해 1분에 5건까지 접수하며 넘으면 429입니다.

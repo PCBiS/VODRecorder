@@ -3,9 +3,11 @@
 
 // ---- 쿠키 (플랫폼별 자격. 플랫폼이 하나면 예전과 같게 보인다) ----
 let cookiePlatform = null;
+let cookieLoadSeq = 0;
+let cookieCheckSeq = 0;
 
-function cookieQuery() {
-  return cookiePlatform && cookiePlatform !== defaultPlatform ? `?platform=${encodeURIComponent(cookiePlatform)}` : "";
+function cookieQuery(platform = cookiePlatform) {
+  return platform && platform !== defaultPlatform ? `?platform=${encodeURIComponent(platform)}` : "";
 }
 
 function defaultCookiePlatform() {
@@ -55,6 +57,7 @@ function buildCookieForm() {
   $("cookie-last").hidden = !spec.checkable;
   // 유튜브처럼 쿠키 파일 글 전체를 쓰는 플랫폼은 그 플랫폼의 안내(시크릿 창 절차)를 따른다
   $("cookie-upload-result").textContent = "";
+  $("cookie-result").textContent = "";
 }
 
 function showCookies(state) {
@@ -73,9 +76,12 @@ function showCookies(state) {
 }
 
 async function loadCookies() {
-  if (!cookiePlatform) { buildCookieForm(); return; }
-  const state = await act(() => api("GET", "/api/cookies" + cookieQuery()));
-  if (state) showCookies(state);
+  const seq = ++cookieLoadSeq;
+  const platform = cookiePlatform;
+  if (!platform) { buildCookieForm(); return; }
+  const state = await act(() => api("GET", "/api/cookies" + cookieQuery(platform)));
+  if (seq !== cookieLoadSeq || platform !== cookiePlatform || !state) return;
+  showCookies(state);
 }
 
 function bindCookies() {
@@ -83,19 +89,28 @@ function bindCookies() {
   $("cookie-platform").replaceChildren(...usablePlatforms().map((p) => el("option", { value: p.id, text: p.name })));
   if (cookiePlatform) $("cookie-platform").value = cookiePlatform;
   buildCookieForm();
-  $("cookie-platform").addEventListener("change", (event) => { cookiePlatform = event.target.value; buildCookieForm(); loadCookies(); });
+  $("cookie-platform").addEventListener("change", (event) => {
+    ++cookieLoadSeq;
+    ++cookieCheckSeq;
+    cookiePlatform = event.target.value;
+    buildCookieForm();
+    loadCookies();
+  });
   $("cookie-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
+    const platform = cookiePlatform;
     const body = {};
     for (const input of $("cookie-fields").querySelectorAll("input, textarea")) if (input.value.trim()) body[input.name] = input.value.trim();
     if (!Object.keys(body).length) { toast("바꿀 값을 입력하십시오", true); return; }
-    const state = await act(() => api("PUT", "/api/cookies" + cookieQuery(), body), "쿠키를 저장했습니다");
+    const state = await act(() => api("PUT", "/api/cookies" + cookieQuery(platform), body), "쿠키를 저장했습니다");
+    if (platform !== cookiePlatform) return;
     form.reset();
     if (state) showCookies(state);
   });
   $("cookie-upload-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const platform = cookiePlatform;
     const file = $("cookie-upload-file").files[0];
     let text = $("cookie-upload-text").value;
     if (file) {
@@ -103,7 +118,8 @@ function bindCookies() {
       text = await file.text();
     }
     if (!text.trim()) { toast("쿠키 파일을 고르거나 내용을 붙여 넣으십시오", true); return; }
-    const res = await act(() => api("POST", "/api/cookies/upload" + cookieQuery(), { text }), "쿠키 파일에서 필요한 쿠키를 저장했습니다");
+    const res = await act(() => api("POST", "/api/cookies/upload" + cookieQuery(platform), { text }), "쿠키 파일에서 필요한 쿠키를 저장했습니다");
+    if (platform !== cookiePlatform) return;
     event.target.reset();
     text = "";
     if (!res) return;
@@ -113,16 +129,20 @@ function bindCookies() {
     showCookies(res.state);
   });
   $("cookie-check").addEventListener("click", async () => {
+    const seq = ++cookieCheckSeq;
+    const platform = cookiePlatform;
     $("cookie-result").textContent = "확인 중…";
-    const result = await act(() => api("POST", "/api/cookies/check" + cookieQuery()));
+    const result = await act(() => api("POST", "/api/cookies/check" + cookieQuery(platform)));
+    if (seq !== cookieCheckSeq || platform !== cookiePlatform) return;
     $("cookie-result").textContent = result ? `확인 결과: ${result.label}` : "";
     if (result) loadCookies();
   });
   $("cookie-clear").addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
+    const platform = cookiePlatform;
     if (!(await inlineConfirm(btn.closest(".row") || btn, "저장한 쿠키를 지울까요?", "지우기", { danger: true, trigger: btn }))) return;
-    const state = await act(() => api("DELETE", "/api/cookies" + cookieQuery()), "쿠키를 지웠습니다");
-    if (state) showCookies(state);
+    const state = await act(() => api("DELETE", "/api/cookies" + cookieQuery(platform)), "쿠키를 지웠습니다");
+    if (state && platform === cookiePlatform) showCookies(state);
   });
 }
 

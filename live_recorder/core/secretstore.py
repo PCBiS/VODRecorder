@@ -58,8 +58,8 @@ def read_json(path: Path) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except FileNotFoundError:
-        return {}
+    except (FileNotFoundError, NotADirectoryError):
+        return {}  # 없는 파일이다(윗 폴더가 없거나 폴더가 아닌 것도 같다: 자기 폴더만 붙인 플랫폼에는 허브 폴더가 없다)
     except (ValueError, UnicodeDecodeError):
         raise SecretFileError(f"비밀 파일 {path.name}을 읽을 수 없습니다(내용이 깨졌습니다). "
                               f"백업에서 되살리거나 파일을 지운 뒤 다시 설정해 주십시오") from None

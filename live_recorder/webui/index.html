@@ -6,8 +6,9 @@
 <title>{{PROGRAM_NAME}}</title>
 <link rel="stylesheet" href="/static/style.css">
 <!-- 화면 뼈대(app.js)가 이 순서대로 불러오는 화면별 스크립트·스타일. 서버가 켜진 확장의 파일을 더해 내려 준다 -->
-<meta id="lr-scripts" name="lr-scripts" content="/static/views/channels.js /static/views/history.js /static/views/files.js /static/views/cookies.js /static/views/logs.js /static/views/settings.js">
+<meta id="lr-scripts" name="lr-scripts" content="/static/views/channels.js /static/views/history.js /static/views/files.js /static/views/cookies.js /static/views/logs.js /static/views/settings.js /static/views/settings-hub.js /static/views/settings-platform.js">
 <meta id="lr-styles" name="lr-styles" content="">
+<meta id="lr-prefix" name="lr-prefix" content="">
 <script src="/static/theme.js"></script>
 <script src="/static/boot.js"></script>
 </head>
@@ -20,7 +21,12 @@
       <button class="tab" data-view="channels" role="tab">채널</button>
       <button class="tab" data-view="history" role="tab">기록</button>
       <!-- lr-slot:nav -->
+<!-- lr-part:files-tab all,hub -->
       <button class="tab" data-view="files" role="tab">파일</button>
+<!-- /lr-part -->
+<!-- lr-part:files-link attached -->
+      <a class="tab-link" href="/#files">파일</a>
+<!-- /lr-part -->
       <button class="tab" data-view="cookies" role="tab">쿠키</button>
       <button class="tab" data-view="logs" role="tab">로그</button>
       <button class="tab" data-view="settings" role="tab">설정</button>
@@ -100,6 +106,7 @@
 
   <!-- lr-slot:views -->
 
+<!-- lr-part:files-view all,hub -->
   <section id="view-files" class="view" data-boot-hide hidden>
     <div class="section-head"><h1>파일</h1><span id="files-note" class="muted"></span></div>
     <!-- lr-slot:files-top -->
@@ -119,6 +126,8 @@
       <thead><tr id="fm-headrow"><th class="check-col"><input type="checkbox" id="fm-all" aria-label="모두 선택"></th><th>이름</th><th>크기</th><th class="fm-wide">수정</th><th class="fm-more-col" aria-label="메뉴"></th></tr></thead>
       <tbody id="fm-body"></tbody>
     </table></div>
+<!-- /lr-part -->
+<!-- lr-part:file-fragments all,attached -->
     <section id="merge-fragments-panel" class="panel frag-panel" hidden>
       <div class="section-head">
         <h2>정리할 수 있는 조각</h2>
@@ -138,7 +147,10 @@
         <tbody id="frag-body"></tbody>
       </table></div>
     </section>
+<!-- /lr-part -->
+<!-- lr-part:files-end all,hub -->
   </section>
+<!-- /lr-part -->
 
   <section id="view-cookies" class="view" data-boot-hide hidden>
     <!-- 제목·안내·자격 이름은 플랫폼 정보(/api/platforms)로 채운다. 플랫폼이 둘 이상일 때만 고르는 칸이 보인다 -->
@@ -171,12 +183,15 @@
   </section>
 
   <section id="view-logs" class="view" data-boot-hide hidden>
+<!-- lr-part:logs-head all,attached,hub -->
     <div class="section-head">
       <h1>로그</h1>
       <span id="logs-note" class="muted"></span>
       <div class="row"><button id="logs-refresh" class="btn small" type="button">새로고침</button></div>
     </div>
+<!-- /lr-part -->
     <form id="logs-filter" class="panel" role="search" autocomplete="off">
+<!-- lr-part:logs-filters all,attached,hub -->
       <div class="row logs-filter">
         <label class="inline">수준<select id="logs-level">
           <option value="">모두</option><option value="WARNING">경고 이상</option><option value="ERROR">오류만</option>
@@ -186,8 +201,10 @@
         <label class="check"><input id="logs-follow" type="checkbox" checked>새 줄 자동으로 보기</label>
         <label class="check"><input id="logs-wrap" type="checkbox" checked>긴 줄 바꿈</label>
       </div>
+<!-- /lr-part -->
       <p class="muted logs-help">로그 파일처럼 아래가 새 줄입니다. 쿠키·토큰 같은 비밀 값은 가려서 보이고, 접속 주소·채널·파일 이름은 그대로 보입니다.<br>zip으로 묶어 받으려면 <a href="#settings/about/export">설정 › 정보 › 로그 내려받기</a>를 쓰십시오.</p>
     </form>
+<!-- lr-part:logs-viewer all,attached,hub -->
     <div class="logs-viewer">
       <div class="row logs-more">
         <button id="logs-older" class="btn small" type="button" hidden>더 오래된 줄 보기</button>
@@ -196,16 +213,28 @@
       </div>
       <div id="logs-body" class="logs-text-box" role="log" aria-label="로그" tabindex="0"></div>
     </div>
+<!-- /lr-part -->
   </section>
 
   <section id="view-settings" class="view" data-boot-hide hidden>
+<!-- lr-part:settings-head all -->
     <div class="section-head"><h1>설정</h1></div>
+<!-- /lr-part -->
+<!-- lr-part:settings-head-links attached -->
+    <div class="section-head"><h1>설정</h1>
+      <nav class="hub-links" aria-label="전역설정"><span>전역설정</span>
+        <a href="/#settings/notify">알림</a><a href="/#settings/files">파일 관리자</a><a href="/#settings/account">계정·보안</a></nav></div>
+<!-- /lr-part -->
     <!-- 하위 탭. 탭마다 저장 단추가 그 탭의 설정 키만 보낸다 -->
     <div id="settings-tabs" class="subtabs" role="tablist" aria-label="설정 분류">
       <button class="subtab" id="stab-record" type="button" role="tab" data-stab="record" aria-controls="spanel-record" aria-selected="false" tabindex="-1">녹화</button>
       <!-- lr-slot:settings-tabs -->
+<!-- lr-part:notify-tab all -->
       <button class="subtab" id="stab-notify" type="button" role="tab" data-stab="notify" aria-controls="spanel-notify" aria-selected="false" tabindex="-1">알림</button>
+<!-- /lr-part -->
+<!-- lr-part:account-tab all -->
       <button class="subtab" id="stab-account" type="button" role="tab" data-stab="account" aria-controls="spanel-account" aria-selected="false" tabindex="-1">계정·보안</button>
+<!-- /lr-part -->
       <button class="subtab" id="stab-general" type="button" role="tab" data-stab="general" aria-controls="spanel-general" aria-selected="false" tabindex="-1">일반</button>
       <button class="subtab" id="stab-about" type="button" role="tab" data-stab="about" aria-controls="spanel-about" aria-selected="false" tabindex="-1">정보</button>
     </div>
@@ -287,6 +316,7 @@
     </form>
     </div>
     <!-- lr-slot:settings-panels -->
+<!-- lr-part:notify-panel all -->
     <div id="spanel-notify" class="subpanel" role="tabpanel" aria-labelledby="stab-notify" tabindex="0" hidden>
     <form id="settings-notify-form" class="panel" data-part="notify" autocomplete="off">
       <h2>텔레그램 알림</h2>
@@ -315,6 +345,8 @@
       </div>
     </form>
     </div>
+<!-- /lr-part -->
+<!-- lr-part:account-panel all -->
     <div id="spanel-account" class="subpanel" role="tabpanel" aria-labelledby="stab-account" tabindex="0" hidden>
     <div id="account-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="계정·보안 설정 분류">
       <button class="subtab" id="astab-main" type="button" role="tab" data-astab="main" aria-controls="akpanel-main" aria-selected="true" tabindex="0">로그인</button>
@@ -353,7 +385,7 @@
     <div id="akpanel-keys" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="astab-keys" tabindex="0" hidden>
     <section id="apikeys-group" class="panel" hidden>
       <h2>접근 키</h2>
-      <p class="muted">프로그램이나 AI 도구가 화면 없이 API로 상태를 보거나 녹화·다운로드를 운영할 때 씁니다. 설정 변경·쿠키·파일 삭제 같은 일은 키로 할 수 없습니다.<br>
+      <p class="muted">프로그램이나 AI 도구가 화면 없이 API로 상태를 보거나 녹화·다운로드를 운영할 때 씁니다. 설정 변경·쿠키·파일 관리자에서 삭제 같은 일은 보기·운영 키로 할 수 없습니다.<br>
         <a href="/api/guide" target="_blank" rel="noopener">API 안내</a> · <a href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI 문서</a></p>
       <form id="apikeys-form" class="grid" autocomplete="off">
         <label>이름<input name="name" maxlength="40" required></label>
@@ -369,14 +401,18 @@
     </section>
     </div>
     </div>
+<!-- /lr-part -->
     <div id="spanel-general" class="subpanel" role="tabpanel" aria-labelledby="stab-general" tabindex="0" hidden>
     <div id="general-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="일반 설정 분류">
-      <button class="subtab" id="gstab-main" type="button" role="tab" data-gstab="main" aria-controls="gspanel-main" aria-selected="true" tabindex="0">화면·파일</button>
+      <button class="subtab" id="gstab-main" type="button" role="tab" data-gstab="main" aria-controls="gspanel-main" aria-selected="true" tabindex="0"><!-- lr-part:display-label all -->화면·파일<!-- /lr-part --><!-- lr-part:display-label-attached attached -->화면<!-- /lr-part --></button>
+<!-- lr-part:platform-tab all -->
       <button class="subtab" id="gstab-platform" type="button" role="tab" data-gstab="platform" aria-controls="gspanel-platform" aria-selected="false" tabindex="-1">플랫폼</button>
+<!-- /lr-part -->
       <button class="subtab" id="gstab-common" type="button" role="tab" data-gstab="common" aria-controls="gspanel-common" aria-selected="false" tabindex="-1">공통</button>
     </div>
     <div id="gspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-main" tabindex="0">
     <form id="settings-general-form" class="panel" data-part="general" autocomplete="off">
+<!-- lr-part:display-fields all,attached -->
       <h2>화면</h2>
       <div class="grid">
         <label>날짜 모양<select name="display_date_format">
@@ -388,6 +424,8 @@
         </select></label>
       </div>
       <p class="muted">화면에 보이는 날짜와 시각의 모양입니다. 파일 이름의 모양과는 따로입니다. 늘 한국 시각으로 보이고, 로그처럼 초가 필요한 곳에는 초를 더합니다.<br>예시: <span id="display-example"></span></p>
+<!-- /lr-part -->
+<!-- lr-part:files-fields all -->
       <h2>파일 관리자</h2>
       <div class="grid">
         <label class="check"><input name="fm_enabled" type="checkbox">파일 관리자 사용</label>
@@ -399,15 +437,18 @@
         <label class="span2">추가 허용 루트(절대 경로, 한 줄에 하나. 채널<!-- lr-slot:fm-roots --> 폴더는 자동으로 들어갑니다)
           <textarea name="fm_roots" rows="2" spellcheck="false"></textarea></label>
       </div>
+<!-- /lr-part -->
       <div class="row form-actions">
         <button class="btn primary" type="submit">이 탭 저장</button>
         <span id="settings-general-result" class="muted" data-result></span>
       </div>
     </form>
     </div>
+<!-- lr-part:platform-panel all -->
     <div id="gspanel-platform" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-platform" tabindex="0" hidden>
       <div id="platform-list-host"></div>
     </div>
+<!-- /lr-part -->
     <div id="gspanel-common" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="gstab-common" tabindex="0" hidden>
       <div id="common-card-host"></div>
     </div>
@@ -415,16 +456,21 @@
     </div>
     <!-- 정보: 주요 요소의 판과 로그 내려받기. 저장할 설정은 없다 -->
     <div id="spanel-about" class="subpanel" role="tabpanel" aria-labelledby="stab-about" tabindex="0" hidden>
+<!-- lr-part:about-tabs all,attached,hub -->
     <div id="about-subtabs" class="subtabs inner-subtabs" role="tablist" aria-label="정보 분류">
       <button class="subtab" id="abstab-main" type="button" role="tab" data-abstab="main" aria-controls="abspanel-main" aria-selected="true" tabindex="0">정보</button>
       <button class="subtab" id="abstab-export" type="button" role="tab" data-abstab="export" aria-controls="abspanel-export" aria-selected="false" tabindex="-1">로그 내려받기</button>
     </div>
+<!-- /lr-part -->
     <div id="abspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="abstab-main" tabindex="0">
+<!-- lr-part:about-panel all,attached -->
     <section id="about-panel" class="panel">
       <h2>정보</h2>
       <div id="about-list" class="about-list"><p class="muted">불러오는 중…</p></div>
     </section>
+<!-- /lr-part -->
     </div>
+<!-- lr-part:about-export all,attached,hub -->
     <div id="abspanel-export" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="abstab-export" tabindex="0" hidden>
     <form id="export-form" class="panel" autocomplete="off">
       <h2>로그 내려받기</h2>
@@ -439,6 +485,7 @@
       <p id="export-info" class="muted field-note export-info">채널 이름·방송 제목·파일 이름이 들어갑니다. 쿠키·비밀번호·토큰·접속 주소는 들어가지 않습니다.<br>무엇이 들어가는지는 프로그램 저장소의 <code>docs/LOG-EXPORT.md</code> 문서에 있습니다.<br>공개된 곳에 올리면 누구나 볼 수 있으니, 꺼려지면 "더 가리기"를 켜거나 올리기 전에 zip을 직접 열어 확인하십시오.</p>
     </form>
     </div>
+<!-- /lr-part -->
     </div>
   </section>
 </main>

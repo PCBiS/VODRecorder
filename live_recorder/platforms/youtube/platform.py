@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import os
 import re
+import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,17 @@ from .. import cookiefile
 from . import vendor
 from ..base import (ApiError, BroadcastChanged, ChannelLookupNeeded, ChannelParseError, CheckResult, CredentialSpec,
                     Features, LiveInfo, Playback, Verdict)
+
+log = logging.getLogger("live_recorder.youtube")
+RECHECK_TIMEOUT = 10.0
+HLS_REPEAT = 3600.0  # HLS가 계속 없으면 다시 알리는 간격
+
+# 방송은 하는데 HLS 재생 주소를 주지 않은 까닭(화면·알림·갱신 오류 공용)
+NO_STREAM_TEXT = {
+    "no_hls": "유튜브가 이 방송의 HLS 재생 주소를 주지 않았습니다",
+    "no_formats": "유튜브가 이 방송의 HLS 재생 주소를 주지 않았습니다(받을 수 있는 형식이 없음)",
+    "drm": "유튜브가 이 방송의 HLS 재생 주소를 주지 않았습니다(DRM 보호)",
+}
 
 # 이 환경변수가 off(또는 0·false·no)면 유튜브를 켤 수 없다(켠 기록이 있어도 꺼진 것으로 본다)
 ENV_FORBID = "LIVE_RECORDER_YOUTUBE"
@@ -115,7 +129,13 @@ def clean_cookie_file(text: str) -> str:
     names = {r[6] for r in rows}
     if not rows or not (names & set(LOGIN_SID)) or not (names & set(LOGIN_SAPISID)):
         raise ValueError("로그인한 쿠키가 아닙니다. 유튜브에 로그인한 창에서 내보낸 쿠키를 넣으십시오")
-    lines = [NETSCAPE_HEADER, ""] + [r[0] + "\t".join(r[1:]) for r in rows]
+    cleaned = []
+    for r in rows:
+        exp = cookiefile.normalize_expiry(float(r[5] or 0))
+        cols = list(r[1:])
+        cols[4] = str(int(exp or 0))
+        cleaned.append(r[0] + "\t".join(cols))
+    lines = [NETSCAPE_HEADER, ""] + cleaned
     return "\n".join(lines) + "\n"
 
 
@@ -129,10 +149,10 @@ def cookie_summary(text: str) -> dict[str, Any]:
     for r in rows:
         if r[6] in LOGIN_SID + LOGIN_SAPISID:
             try:
-                value = float(r[5])
+                value = cookiefile.normalize_expiry(float(r[5]))
             except ValueError:
                 continue
-            if value > 0:
+            if value is not None:
                 expiries.append(value)
     earliest = datetime.fromtimestamp(min(expiries), timezone.utc).isoformat() if expiries else None
     return {"count": len(rows), "login_expires": earliest}
@@ -143,7 +163,61 @@ def cookie_text(credentials: dict[str, str] | None) -> str | None:
 
 
 # ---- 방송 확인 ----
-def live_info(info: dict[str, Any]) -> LiveInfo | None:
+def _manifest(info: dict[str, Any], kind: str | None) -> tuple[str | None, str | None, list[dict]]:
+    """시작은 음성이 따로인 목록 우선, 갱신은 같은 종류만. 옛 갱신 정보는 첫 주소를 쓴다."""
+    first = None
+    videos = {}
+    for f in info.get("formats") or []:
+        if not isinstance(f, dict) or not str(f.get("protocol") or "").startswith("m3u8"):
+            continue
+        url = f.get("manifest_url")
+        if not url:
+            continue
+        first = first or url
+        if f.get("height") and (f.get("vcodec") or "none") != "none":
+            videos.setdefault(url, []).append(f)
+    if kind is None:
+        return first, None, videos.get(first, [])
+    for wanted in (("split", "muxed") if kind == "auto" else (kind,)):
+        for url, formats in videos.items():
+            actual = "split" if any(f.get("acodec") == "none" for f in formats) else "muxed"
+            if actual == wanted:
+                return url, actual, formats
+    return None, None, []
+
+
+def format_summary(info: dict[str, Any]) -> dict[str, Any]:
+    """주소를 남기지 않고 재생 형식의 개수와 종류만 모은다."""
+    counts = Counter()
+    heights = []
+    for f in info.get("formats") or []:
+        if not isinstance(f, dict):
+            continue
+        name = f.get("protocol")
+        name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_+.-]{1,30}", name) else "other"
+        counts[name] += 1
+        height = f.get("height")
+        if isinstance(height, (int, float)) and not isinstance(height, bool) and height > 0 and (f.get("vcodec") or "none") != "none":
+            heights.append(height)
+    split = bool(_manifest(info, "split")[0])
+    muxed = bool(_manifest(info, "muxed")[0])
+    return {"protocols": ", ".join(f"{name} {counts[name]}" for name in sorted(counts)[:8]),
+            "hls": "split+muxed" if split and muxed else "split" if split else "muxed" if muxed else "none",
+            "max_height": max(heights, default=None)}
+
+
+def _format_error(outcome) -> str | None:
+    if outcome.kind != "error":
+        return None
+    message = (outcome.message or "").lower()
+    if "this video is drm protected" in message:
+        return "drm"
+    if "no video formats found" in message:
+        return "no_formats"
+    return None
+
+
+def live_info(info: dict[str, Any], *, manifest_kind: str | None = "auto") -> LiveInfo | None:
     """yt-dlp 결과에서 방송 정보. 방송 중이 아니면 None."""
     if not info.get("is_live") and info.get("live_status") != "is_live":
         return None
@@ -153,19 +227,17 @@ def live_info(info: dict[str, Any]) -> LiveInfo | None:
         started = datetime.fromtimestamp(float(stamp), timezone.utc) if stamp else datetime.now(timezone.utc)
     except (TypeError, ValueError, OverflowError):
         started = datetime.now(timezone.utc)
-    tracks, manifest = [], None
-    for f in info.get("formats") or []:
-        if not isinstance(f, dict) or not str(f.get("protocol") or "").startswith("m3u8"):
-            continue
-        manifest = manifest or f.get("manifest_url")
-        if f.get("height") and (f.get("vcodec") or "none") != "none":
-            tbr = f.get("tbr")
-            tracks.append(Track(str(f.get("format_id") or f["height"]), int(f["height"]),
-                                float(f["fps"]) if f.get("fps") else None, int(float(tbr) * 1000) if tbr else None))
+    manifest, kind, formats = _manifest(info, manifest_kind)
+    tracks = []
+    for f in formats:
+        tbr = f.get("tbr")
+        tracks.append(Track(str(f.get("format_id") or f["height"]), int(f["height"]),
+                            float(f["fps"]) if f.get("fps") else None, int(float(tbr) * 1000) if tbr else None))
     return LiveInfo(live_id=vid, title=str(info.get("title") or ""), category="",
                     adult=int(info.get("age_limit") or 0) >= 18, open_date=started.isoformat(),
                     image_url=str(info.get("thumbnail") or ""), started_at=started, tracks=tracks,
-                    hls_url=manifest, time_machine_active=None, playback_live_id=vid)
+                    hls_url=manifest, manifest_kind=kind, time_machine_active=None, playback_live_id=vid,
+                    no_stream="" if manifest else NO_STREAM_TEXT["no_hls"])
 
 
 def outcome_result(outcome, has_cookies: bool) -> CheckResult:
@@ -182,6 +254,10 @@ def outcome_result(outcome, has_cookies: bool) -> CheckResult:
     if kind == "login":
         return CheckResult(Verdict.UNKNOWN, detail="youtube: 로그인이 필요한 방송",
                            credential_problem="rejected" if has_cookies else "needed")
+    reason = _format_error(outcome)
+    if reason:
+        msg = NO_STREAM_TEXT[reason]
+        return CheckResult(Verdict.UNKNOWN, detail=f"youtube: {msg}", no_stream=msg)
     return CheckResult(Verdict.UNKNOWN, detail=f"youtube: {kind}: {short}".strip())
 
 
@@ -191,19 +267,86 @@ class YouTubeClient:
     def __init__(self):
         self.backend = backend()
         self.source = self.backend.select_source()
+        self._hls_states: dict[str, dict[str, Any]] = {}
 
     async def _extract(self, url: str, credentials: dict[str, str] | None, *, flat: bool = False):
         return await asyncio.to_thread(self.backend.extract, url, cookie_text(credentials), flat=flat, source=self.source)
 
     async def check_live(self, channel_id: str, credentials: dict[str, str] | None) -> CheckResult:
         outcome = await self._extract(LIVE_URL.format(channel_id), credentials)
-        return outcome_result(outcome, bool(cookie_text(credentials)))
+        result = outcome_result(outcome, bool(cookie_text(credentials)))
+        try:
+            self._log_streams(channel_id, outcome, result)
+        except Exception:
+            pass  # 로그 오류가 방송 판정에 영향을 주지 않는다
+        return result
+
+    def _log_streams(self, channel_id: str, outcome, result: CheckResult) -> None:
+        state = self._hls_states.get(channel_id, {})
+        if result.verdict == Verdict.OFFLINE:
+            self._hls_states.pop(channel_id, None)
+            return
+        reason = _format_error(outcome)
+        summary = None
+        live_id = None
+        if result.verdict == Verdict.LIVE:
+            data = outcome.info or {}
+            summary = format_summary(data)
+            live_id = result.info.live_id or None
+            reason = "no_hls" if summary["hls"] == "none" else None
+        elif not reason:
+            return
+        now = time.monotonic()
+        got = summary or {"hls": None, "protocols": None, "max_height": None}
+        what = f"HLS {got['hls'] or '모름'}, 최대 높이 {got['max_height'] or '모름'}, 형식 {got['protocols'] or '없음'}"
+        signature = (reason, live_id, tuple(got.items()))
+        missing = state.get("missing")
+        if reason:
+            missing = state.setdefault("missing", {"start": now, "count": 0, "last": now, "signature": None})
+            missing["count"] += 1
+            if missing["signature"] != signature or now - missing["last"] >= HLS_REPEAT:
+                missing.update(signature=signature, last=now)
+                log.warning("유튜브 HLS 없음(%s, %d번째): %s", reason, missing["count"], what, extra={
+                    "event": "youtube_hls_missing", "platform": "youtube", "channel_id": channel_id, "live_id": live_id,
+                    "hls": got["hls"], "protocols": got["protocols"], "max_height": got["max_height"], "ytdlp_version": self._ytdlp_version(),
+                    "reason": reason, "count": missing["count"], "missing_seconds": int(now - missing["start"])})
+        else:
+            if missing:
+                del state["missing"]
+                log.info("유튜브 HLS 회복: %s", what, extra={
+                    "event": "youtube_hls_recovered", "platform": "youtube", "channel_id": channel_id, "live_id": live_id,
+                    "hls": got["hls"], "protocols": got["protocols"], "max_height": got["max_height"], "ytdlp_version": self._ytdlp_version(),
+                    "count": missing["count"], "missing_seconds": int(now - missing["start"])})
+            if state.get("streams") != signature:
+                state["streams"] = signature
+                log.info("유튜브 방송 형식: %s", what, extra={
+                    "event": "youtube_streams", "platform": "youtube", "channel_id": channel_id, "live_id": live_id,
+                    "hls": got["hls"], "protocols": got["protocols"], "max_height": got["max_height"], "ytdlp_version": self._ytdlp_version()})
+        self._hls_states[channel_id] = state
+
+    def _ytdlp_version(self) -> str:
+        """줄을 남길 때만 읽는다(묶음 정보를 디스크에서 읽는다)."""
+        version = str(self.backend.version(self.source))
+        return version if re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", version) else "unknown"
 
     async def playback(self, channel_id: str, info: LiveInfo, credentials: dict[str, str] | None, *,
                        timemachine: bool) -> Playback:
         # 타임머신 API가 없다. 일반 재생목록의 창을 그대로 쓴다
-        refresh = {"channel_id": channel_id, "video_id": info.live_id, "ytdlp": self.source.token()}
-        return Playback(info.hls_url or "", "live", refresh)
+        tracks = None
+        if info.manifest_kind == "muxed" and info.live_id:
+            try:
+                result = await asyncio.wait_for(self._extract(LIVE_URL.format(channel_id), credentials), RECHECK_TIMEOUT)
+                fresh = live_info(result.info or {}) if result.kind == "ok" else None
+            except Exception:  # 재조회 실패로 녹화 시작을 막지 않는다
+                fresh = None
+            if fresh and fresh.live_id == info.live_id and fresh.manifest_kind == "split":
+                info = fresh
+                tracks = fresh.tracks
+        if info.manifest_kind:
+            log.info("유튜브 재생목록 선택: %s", "영상·음성 따로" if info.manifest_kind == "split" else "영상·음성 한 묶음")
+        refresh = {"channel_id": channel_id, "video_id": info.live_id, "ytdlp": self.source.token(),
+                   "manifest_kind": info.manifest_kind}
+        return Playback(info.hls_url or "", "live", refresh, tracks=tracks)
 
     async def check_credentials(self, credentials: dict[str, str] | None) -> str:
         return "missing" if not cookie_text(credentials) else "valid"  # 확인 방법이 없다. 저장 여부만
@@ -226,10 +369,67 @@ class YouTubeClient:
         pass
 
 
+def past_segment(uri: str, seq: int, target: int, back: int) -> str | None:
+    """경로의 조각 번호와 구간만 바꾼다. 묶음은 두 구간이 같아야 한다."""
+    if target < 0 or back < 0:
+        return None
+    path = urlsplit(uri).path
+    parts = path.split("/")
+    if parts.count("sq") != 1:
+        return None
+    pos = parts.index("sq") + 1
+    if pos >= len(parts) or parts[pos] != str(seq):
+        return None
+    parts[pos] = str(target)
+    section = None
+    for i, field in enumerate(parts):
+        if field not in ("govp", "goap"):
+            continue
+        if i + 1 == len(parts):
+            return None
+        match = re.search(r"(?:^|%26)lmt%3[Dd]([0-9]{1,18})(?=%26|$)", parts[i + 1])
+        if not match:
+            return None
+        value = int(match[1])
+        if value < back or (section is not None and section != value):
+            return None
+        section = value
+        parts[i + 1] = parts[i + 1][:match.start(1)] + str(value - back) + parts[i + 1][match.end(1):]
+    return uri.replace(path, "/".join(parts), 1) if section is not None else None
+
+
 class YouTubePlatform:
+    past_segment = staticmethod(past_segment)
+    past_fill_notice = {
+        "title": "끊긴 구간 메우기를 켤까요?",
+        "agree_label": "위험을 이해했고 켭니다",
+        "lines": [
+            "유튜브가 공식으로 제공하는 기능이 아닙니다. 언제든 막힐 수 있고, 막히면 끊긴 구간은 비어 있게 됩니다.",
+            "짧은 시간에 지난 영상을 많이 받습니다. 유튜브가 이 서버의 요청을 제한하면 녹화 중인 다른 유튜브 채널까지 끊길 수 있습니다.",
+            "메우는 동안에는 현재 방송을 늦게 받습니다. 그사이 방송이 끝나면 마지막 부분을 잃을 수 있습니다.",
+            "스트리머가 되감기를 꺼 둔 방송도 끊긴 구간을 받습니다.",
+        ],
+        "link_text": "켜기 전에 GitHub 문서의 '끊긴 구간 메우기'를 읽어 주십시오.",
+        "url": "https://github.com/PCBiS/VODRecorder/blob/main/docs/MANUAL.md#끊긴-구간-메우기",
+    }
+    past_start_notice = {
+        "title": "방송 처음부터 녹화를 켤까요?",
+        "agree_label": "위험을 이해했고 켭니다",
+        "lines": [
+            "유튜브가 공식으로 제공하는 기능이 아닙니다. 언제든 막힐 수 있고, 막히면 지난 부분은 받은 데까지만 남습니다.",
+            "방송마다 영상 조각을 수천에서 수만 번 요청합니다. 유튜브가 이 서버의 요청을 제한하면 녹화 중인 다른 유튜브 채널까지 끊길 수 있습니다.",
+            "유튜브 로그인 쿠키를 넣어 두었으면 그 계정으로 받은 주소를 씁니다. 유튜브가 계정을 제한할 수 있습니다.",
+            "지난 부분만큼 디스크를 더 씁니다. 합치는 동안에는 잠시 두 배가 필요합니다.",
+            "지난 부분은 따로 저장됩니다. 자동 합치기를 꺼 두면 두 파일로 남습니다.",
+            "실시간 녹화가 끊긴 자리는 이 기능으로 이어지지 않습니다. 이으려면 끊긴 구간 메우기도 켜야 합니다.",
+        ],
+        "link_text": "켜기 전에 GitHub 문서의 '방송 처음부터 녹화'를 읽어 주십시오.",
+        "url": "https://github.com/PCBiS/VODRecorder/blob/main/docs/MANUAL.md#방송-처음부터-녹화",
+    }
+
     id = "youtube"
     name = "유튜브"
-    features = Features(timemachine=False, rewind=True, live_rewind=True)
+    features = Features(timemachine=False, rewind=True, live_rewind=True, past_segments=True)
     credential_spec = CredentialSpec(names=(COOKIE_KEY,), title="유튜브 쿠키", help=COOKIE_HELP, checkable=False,
                                      kind="file", max_bytes=MAX_COOKIE_BYTES)
     channel_hint = "https://www.youtube.com/@… · /channel/UC… 또는 @이름"
@@ -393,14 +593,18 @@ class YouTubePlatform:
         source = mod.Source.from_token(spec.get("ytdlp"))  # 서버가 고른 yt-dlp를 그대로 쓴다(자리)
         outcome = mod.extract(LIVE_URL.format(spec.get("channel_id")), cookie_text(credentials), source=source)
         if outcome.kind != "ok":
+            reason = _format_error(outcome)
+            if reason:
+                raise ApiError(f"youtube: {NO_STREAM_TEXT[reason]}")
             raise ApiError(f"youtube: {outcome.kind}")
-        info = live_info(outcome.info or {})
+        info = live_info(outcome.info or {}, manifest_kind=spec.get("manifest_kind"))
         if info is None:
             raise ApiError("youtube: 방송 중이 아닙니다")
         if spec.get("video_id") and info.live_id != spec["video_id"]:
             raise BroadcastChanged("youtube: 방송 ID가 바뀌었습니다")
         if not info.hls_url:
-            raise ApiError("youtube: 재생 주소가 없습니다")
+            summary = format_summary(outcome.info or {})
+            raise ApiError(f"youtube: 같은 종류의 재생 주소가 없습니다 (받은 형식: {summary['protocols']}, HLS {summary['hls']})")
         return info.hls_url
 
     def segment_token(self, master_url: str) -> tuple[str, str] | None:

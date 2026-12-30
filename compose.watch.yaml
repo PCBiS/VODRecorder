@@ -3,9 +3,9 @@
 #   docker compose -f compose.yaml -f compose.watch.yaml build --pull --build-arg REFRESH=$(date +%Y%m%d) ssalmuk-worker ssalmuk-proxy
 #   docker compose -f compose.yaml -f compose.watch.yaml up -d
 # 이미지에 Google Chrome이 들어갑니다. 재배포가 허락되지 않으므로 레지스트리에 올리지 말고 쓰는 곳에서 빌드합니다.
-# linux/amd64 전용, Docker 28 이상. rootless Podman은 compose.watch.podman.yaml을 씁니다.
+# linux/amd64 전용, Docker 28 이상. rootless Podman은 compose.podman.yaml과 compose.watch.podman.yaml을 씁니다.
 services:
-  vodrecorder:
+  chzzk:
     environment:
       SSALMUK_WORKER_QUEUE: /watchq
     volumes:

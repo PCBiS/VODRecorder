@@ -25,7 +25,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
-from .platforms import registry
+from .instance import scope
 
 SECRET = "[가림]"
 ADDRESS = "[주소]"
@@ -42,6 +42,10 @@ FIELDS: dict[str, str] = {
     "event": "code", "channel_id": "channel", "session_id": "keep", "merge_id": "keep", "client": "address", "fails": "keep", "header_present": "keep",
     "error_flag": "keep", "source": "code", "pid": "keep", "rewind": "keep", "kind": "code", "exit_code": "keep",
     "bytes": "keep", "end_reason": "code", "live_id": "live", "result": "code", "reason": "code",
+    "ok": "keep", "error_type": "code", "error_code": "code", "kept": "keep", "track": "code", "init": "keep",
+    "segments": "keep", "audio_segments": "keep", "gaps": "keep", "refreshes": "keep",
+    "segment_token_400": "keep", "segment_4xx": "keep", "segment_5xx": "keep", "segment_gone": "keep",
+    "init_dropped": "keep", "stalled_track": "code", "exit_reported": "keep",
     "notify_event": "code", "attempt": "keep", "status": "code",
     # 플랫폼 식별자(예: chzzk)는 프로그램이 정한 값이라 더 가리기에서도 남긴다. 저장소 옮기기
     "platform": "code", "from_version": "keep", "db": "code",
@@ -52,6 +56,7 @@ FIELDS: dict[str, str] = {
     # 접근 키(이름은 관리자가 붙인 글, 앞 8자는 값의 일부지만 키를 쓸 수 없는 길이), 키 요청의 방법·경로의 꼴
     # Chat worker liveness verdict on the recorder side
     "status_age": "keep", "status_problem": "code", "worker_state": "code", "notify_result": "code", "offline_seconds": "keep",
+    "quiet_seconds": "keep",
     "tool": "code", "key_name": "keep", "key_prefix": "code", "scope": "code", "method": "code", "route": "code",
     # 받은 스트림. 모두 프로그램이 정했거나 재생목록에서 꼴을 검사한 값이고 주소는 없다
     "quality_wanted": "code", "codec_prefer": "code", "track_height": "keep", "track_fps": "keep", "track_codec": "code",
@@ -61,32 +66,20 @@ FIELDS: dict[str, str] = {
     "file_count": "keep", "missing_count": "keep", "disconnected": "keep",
     # 점 폴더 격리와 파일 없는 기록 보정
     "path": "keep", "count": "keep",
+    "platform_counts": "keep",
+    "ytdlp_version": "code", "hls": "code", "protocols": "keep", "max_height": "keep", "missing_seconds": "keep",
 }
 
 
 
 def _platform_mask(key: str) -> list[str]:
     """들어 있는 플랫폼들이 밝힌 가리기 이름(정규식 조각). 순서를 지키고 겹친 것은 뺀다."""
+    from .platforms import registry
+
     out: list[str] = []
     for platform in registry.all_platforms():
         out += [x for x in getattr(platform, "log_mask", {}).get(key, ()) if x not in out]
     return out
-
-
-_COOKIE_NAMES = "|".join(_platform_mask("cookie_patterns") + [r"lr_session", r"[A-Za-z0-9_]*(?:SESS|SES|AUT|AUTH|TOKEN|SID|CSRF)[A-Za-z0-9_]*"])
-_QUERY_NAMES = "|".join(_platform_mask("query_params") + ["token", "access_token", "auth", "sig", "signature", "policy",
-                                                          "key-pair-id", "key", "in_?key", "hmac", "acl", "exp", "expires",
-                                                          "session", "sid", "csrf"])
-_LIVE_KEYS = "|".join(_platform_mask("live_id_keys") + ["live_id"])
-# 주소 경로의 `/이름/값/` 꼴 서명·만료 값. 플랫폼이 밝힌 호스트(path_hosts)의 주소 안에서만 가린다
-_PATH_PARAMS = "|".join(_platform_mask("path_params"))
-_PATH_HOSTS = tuple(_platform_mask("path_hosts"))
-# 주소 경로 전체를 가릴 호스트(호스트와 꼴만 남긴다), 글 속 `이름="값"` 꼴로 가릴 속성(예: 재생목록의 USER-IP)
-_PATH_HOSTS_FULL = tuple(_platform_mask("path_hosts_full"))
-_ATTR_PARAMS = "|".join(_platform_mask("attr_params"))
-_ATTR = re.compile(r"(?i)\b((?:" + _ATTR_PARAMS + r")\s*=\s*\"?)([^\",\s]+)") if _ATTR_PARAMS else None
-# 더 가리기에서 방송 ID로 바꿀 값의 꼴(숫자 3자리 이상에 더한다)
-_LIVE_VALUES = "|".join([r"\d{3,}"] + _platform_mask("live_id_patterns"))
 
 
 def _extension_mask(key: str) -> list[str]:
@@ -99,52 +92,83 @@ def _extension_mask(key: str) -> list[str]:
     return out
 
 
-# 영상 번호: 주소의 경로 조각(확장이 밝힌 것)과 정해진 키
-_VIDEO_PATHS = "|".join(_extension_mask("video_paths")) or r"(?!)"
-_VIDEO_KEYS = "|".join(_extension_mask("video_keys") + [r"video_no", r"영상\s*번호"])
-_RULES_ALWAYS: list[tuple[str, re.Pattern, str]] = [
-    # 머리글: 이름은 남기고 값은 줄 끝(또는 따옴표)까지 가린다
-    ("header", re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-csrf-token|x-proxy-secret)(\"?'?\s*[:=]\s*\"?'?)([^\"'\r\n]+)"),
-     r"\1\2" + SECRET),
-    # 쿠키·세션·토큰 이름=값(또는 "이름": "값")
-    ("cookie", re.compile(r"(?i)\b(" + _COOKIE_NAMES + r")(\"?'?\s*[=:]\s*\"?'?)([^\s;,&\"'<>]{8,})"), r"\1\2" + SECRET),
-    # "csrf 값", "token 값"처럼 빈칸으로 띄운 긴 값
-    ("cookie", re.compile(r"(?i)\b(csrf|token|session|lr_session)(\s+)([A-Za-z0-9_\-]{16,})"), r"\1\2" + SECRET),
-    # 접근 키 값(`vr_` 뒤 8자 이상). 기록에 남기는 앞 8자(`vr_` + 5자)는 가리지 않는다
-    ("api_key", re.compile(r"\bvr_[A-Za-z0-9_-]{8,}"), "vr_" + SECRET),
-    # 텔레그램 봇 토큰 꼴(숫자:35자 안팎). `/bot<토큰>/`처럼 글자 바로 뒤에 붙어 있어도 가린다
-    ("telegram", re.compile(r"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{30,}"), SECRET),
-    # 주소 경로에 든 서명 조각(`/hdntl=exp=…~hmac=…/`, `__gda__=…`)
-    # (이름은 플랫폼 모듈의 `log_mask["path_signatures"]`)
-    # 값은 `~`로 이어진 서명 묶음 전체다(`exp=…~acl=/live/*~hmac=…`). acl 조각은 `/`를 품을 수 있다
-    *([("query", re.compile(r"(?i)((?:^|[/;?&\s\"'])(?:" + "|".join(_platform_mask("path_signatures")) + r")=)"
-                            r"([^/?&#\s\"'<>~]*(?:~(?:acl=[^~?&#\s\"'<>]*|[^/~?&#\s\"'<>]*))*)"),
-        r"\1" + SECRET)] if _platform_mask("path_signatures") else []),
-    # 쿠키 파일(Netscape 꼴) 줄의 값: 도메인·플래그·경로·Secure·만료·이름 다음의 일곱째 칸
-    ("cookie", re.compile(r"(?m)^([^\t\n]*\t(?:TRUE|FALSE)\t[^\t\n]*\t(?:TRUE|FALSE)\t\d+\t[^\t\n]+\t)([^\t\n]+)"), r"\1" + SECRET),
-    # 첫 설정 코드 꼴(base32 4자씩 8묶음)과 "설정 코드: ..." 줄
-    ("setup_code", re.compile(r"\b[A-Z2-7]{4}(?:-[A-Z2-7]{4}){5,}\b"), SECRET),
-    ("setup_code", re.compile(r"(설정 코드\s*[:：]\s*)(\S+)"), r"\1" + SECRET),
-    # 주소 질의의 서명·토큰 값
-    ("query", re.compile(r"(?i)([?&;](?:" + _QUERY_NAMES + r")=)([^&\s\"'<>#]+)"), r"\1" + SECRET),
-    # 그 밖의 긴 토큰 꼴(영문·숫자가 섞인 40자 이상)
-    ("token", re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])"), SECRET),
-]
-
 _EXT = r"mp4|m4a|m4v|ts|mkv|webm|flv|aac|mp3|part|raw|remux|json|jsonl|log|txt|m3u8|mpd|jpe?g|png|gif|webp|zip|sqlite3?|db|py|lock|new|tmp"
 _URL = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s\"'<>]+")
-_PATH = re.compile(r"(?:(?<=[\s\"'(=:,])|^)(?!(?:" + _VIDEO_PATHS + r"))(?:~|\.{1,2})?(?:/[^/\s\"'<>]+)+/?")
 _FILE = re.compile(r"(?i)(?<![\w.\[\]-])[^\s/\\\"'<>|:*?]{1,200}?\.(" + _EXT + r")\b")
 _IPV4 = re.compile(r"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?::\d{1,5})?\b")
 _IPV6 = re.compile(r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![0-9a-f:])")
 _HOST = re.compile(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,24})\b")
 _CHANNEL_ID = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
-_VIDEO = re.compile(r"(?i)((?:" + _VIDEO_PATHS + r"|(?:" + _VIDEO_KEYS + r")[\"']?\s*[:=]?\s*[\"']?))(\d{3,})")
-_LIVE = re.compile(r"(?i)((?:(?<![A-Za-z0-9_])" + _LIVE_KEYS.replace("|", "|(?<![A-Za-z0-9_])") + r")[\"']?\s*[:=]\s*[\"']?)("
-                   + _LIVE_VALUES + r")(?![A-Za-z0-9_-])")
 _SIGNED_URL = re.compile(r"(?i)\bhttps?://([^/\s\"'<>?#]+)(/[^\s\"'<>]*)")
 _PATH_SIGNED = re.compile(r"(?i)/expire/\d+/.*/(?:sig|lsig|signature)/")  # 처음 보는 호스트여도 서명 경로의 꼴이면 가린다
-_PATH_VALUE = re.compile(r"(/(?:" + (_PATH_PARAMS or r"(?!)") + r")/)([^/?#\s\"'<>]+)")
+
+
+class _MaskRules:
+    def __init__(self, include_addons: bool):
+        def platform_mask(key: str) -> list[str]:
+            return _platform_mask(key) if include_addons else []
+
+        def extension_mask(key: str) -> list[str]:
+            return _extension_mask(key) if include_addons else []
+
+        _COOKIE_NAMES = "|".join(platform_mask("cookie_patterns") + [r"lr_session", r"[A-Za-z0-9_]*(?:SESS|SES|AUT|AUTH|TOKEN|SID|CSRF)[A-Za-z0-9_]*"])
+        _QUERY_NAMES = "|".join(platform_mask("query_params") + ["token", "access_token", "auth", "sig", "signature", "policy",
+                                                                  "key-pair-id", "key", "in_?key", "hmac", "acl", "exp", "expires",
+                                                                  "session", "sid", "csrf"])
+        _LIVE_KEYS = "|".join(platform_mask("live_id_keys") + ["live_id"])
+        # 주소 경로의 `/이름/값/` 꼴 서명·만료 값. 플랫폼이 밝힌 호스트(path_hosts)의 주소 안에서만 가린다
+        self.path_params = "|".join(platform_mask("path_params"))
+        self.path_hosts = tuple(platform_mask("path_hosts"))
+        # 주소 경로 전체를 가릴 호스트(호스트와 꼴만 남긴다), 글 속 `이름="값"` 꼴로 가릴 속성(예: 재생목록의 USER-IP)
+        self.path_hosts_full = tuple(platform_mask("path_hosts_full"))
+        _ATTR_PARAMS = "|".join(platform_mask("attr_params"))
+        self.attribute = re.compile(r"(?i)\b((?:" + _ATTR_PARAMS + r")\s*=\s*\"?)([^\",\s]+)") if _ATTR_PARAMS else None
+        # 더 가리기에서 방송 ID로 바꿀 값의 꼴(숫자 3자리 이상에 더한다)
+        _LIVE_VALUES = "|".join([r"\d{3,}"] + platform_mask("live_id_patterns"))
+
+        # 영상 번호: 주소의 경로 조각(확장이 밝힌 것)과 정해진 키
+        _VIDEO_PATHS = "|".join(extension_mask("video_paths")) or r"(?!)"
+        _VIDEO_KEYS = "|".join(extension_mask("video_keys") + [r"video_no", r"영상\s*번호"])
+        self.always: list[tuple[str, re.Pattern, str]] = [
+            # 머리글: 이름은 남기고 값은 줄 끝(또는 따옴표)까지 가린다
+            ("header", re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-csrf-token|x-proxy-secret|x-vr-link-signature|live_recorder_link_secret(?:_file)?)(\"?'?\s*[:=]\s*\"?'?)([^\"'\r\n]+)"),
+             r"\1\2" + SECRET),
+            # 쿠키·세션·토큰 이름=값(또는 "이름": "값")
+            ("cookie", re.compile(r"(?i)\b(" + _COOKIE_NAMES + r")(\"?'?\s*[=:]\s*\"?'?)([^\s;,&\"'<>]{8,})"), r"\1\2" + SECRET),
+            # "csrf 값", "token 값"처럼 빈칸으로 띄운 긴 값
+            ("cookie", re.compile(r"(?i)\b(csrf|token|session|lr_session)(\s+)([A-Za-z0-9_\-]{16,})"), r"\1\2" + SECRET),
+            # 접근 키 값(`vr_` 뒤 8자 이상). 기록에 남기는 앞 8자(`vr_` + 5자)는 가리지 않는다
+            ("api_key", re.compile(r"\bvr_[A-Za-z0-9_-]{8,}"), "vr_" + SECRET),
+            # 텔레그램 봇 토큰 꼴(숫자:35자 안팎). `/bot<토큰>/`처럼 글자 바로 뒤에 붙어 있어도 가린다
+            ("telegram", re.compile(r"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{30,}"), SECRET),
+            # 주소 경로에 든 서명 조각(`/hdntl=exp=…~hmac=…/`, `__gda__=…`)
+            # (이름은 플랫폼 모듈의 `log_mask["path_signatures"]`)
+            # 값은 `~`로 이어진 서명 묶음 전체다(`exp=…~acl=/live/*~hmac=…`). acl 조각은 `/`를 품을 수 있다
+            *([("query", re.compile(r"(?i)((?:^|[/;?&\s\"'])(?:" + "|".join(platform_mask("path_signatures")) + r")=)"
+                                    r"([^/?&#\s\"'<>~]*(?:~(?:acl=[^~?&#\s\"'<>]*|[^/~?&#\s\"'<>]*))*)"),
+                r"\1" + SECRET)] if platform_mask("path_signatures") else []),
+            # 쿠키 파일(Netscape 꼴) 줄의 값: 도메인·플래그·경로·Secure·만료·이름 다음의 일곱째 칸
+            ("cookie", re.compile(r"(?m)^([^\t\n]*\t(?:TRUE|FALSE)\t[^\t\n]*\t(?:TRUE|FALSE)\t\d+\t[^\t\n]+\t)([^\t\n]+)"), r"\1" + SECRET),
+            # 첫 설정 코드 꼴(base32 4자씩 8묶음)과 "설정 코드: ..." 줄
+            ("setup_code", re.compile(r"\b[A-Z2-7]{4}(?:-[A-Z2-7]{4}){5,}\b"), SECRET),
+            ("setup_code", re.compile(r"(설정 코드\s*[:：]\s*)(\S+)"), r"\1" + SECRET),
+            # 주소 질의의 서명·토큰 값
+            ("query", re.compile(r"(?i)([?&;](?:" + _QUERY_NAMES + r")=)([^&\s\"'<>#]+)"), r"\1" + SECRET),
+            # 그 밖의 긴 토큰 꼴(영문·숫자가 섞인 40자 이상)
+            ("token", re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])"), SECRET),
+        ]
+
+        self.path = re.compile(r"(?:(?<=[\s\"'(=:,])|^)(?!(?:" + _VIDEO_PATHS + r"))(?:~|\.{1,2})?(?:/[^/\s\"'<>]+)+/?")
+        self.video = re.compile(r"(?i)((?:" + _VIDEO_PATHS + r"|(?:" + _VIDEO_KEYS + r")[\"']?\s*[:=]?\s*[\"']?))(\d{3,})")
+        self.live = re.compile(r"(?i)((?:(?<![A-Za-z0-9_])" + _LIVE_KEYS.replace("|", "|(?<![A-Za-z0-9_])") + r")[\"']?\s*[:=]\s*[\"']?)("
+                           + _LIVE_VALUES + r")(?![A-Za-z0-9_-])")
+        self.path_value = re.compile(r"(/(?:" + (self.path_params or r"(?!)") + r")/)([^/?#\s\"'<>]+)")
+
+
+@functools.cache
+def _rules(include_addons: bool, platform: str | None) -> _MaskRules:
+    """`platform`은 지금의 플랫폼 범위다. 규칙이 범위의 플랫폼에서 나오므로 범위마다 따로 둔다."""
+    return _MaskRules(include_addons)
 
 
 @functools.lru_cache(maxsize=1)
@@ -169,8 +193,10 @@ class Masker:
     """묶음 하나를 만드는 동안 쓴다. 같은 값에는 늘 같은 대신 이름을 준다. 가린 건수를 센다."""
 
     def __init__(self, strict: bool, *, channels: Iterable[tuple[str, str]] = (), admin: str | None = None,
-                 secrets: Iterable[str] = (), titles: Iterable[str] = (), extra_fields: dict[str, str] | None = None):
+                 secrets: Iterable[str] = (), titles: Iterable[str] = (), extra_fields: dict[str, str] | None = None, hub: bool = False):
         self.strict = strict
+        self.hub = hub
+        self.rules = _rules(not hub, scope.platform())
         self.fields = {**FIELDS, **(extra_fields or {})}  # 켜진 확장이 밝힌 필드 규칙을 더한다(중심부 규칙이 먼저)
         self.fields.update(FIELDS)
         self.counts: Counter = Counter()
@@ -187,7 +213,11 @@ class Masker:
         known_titles = {t.strip() for t in titles if isinstance(t, str) and len(t.strip()) >= 4}
         self._title_re = re.compile("|".join(re.escape(t) for t in sorted(known_titles, key=len, reverse=True))) if known_titles else None
         # 알고 있는 비밀 값. 짧은 값은 다른 글자와 겹칠 수 있어 6자 이상만 그대로 찾는다
-        values = {s.strip() for s in secrets if isinstance(s, str) and len(s.strip()) >= 6}
+        values = {s.strip() for s in secrets if isinstance(s, str) and s.strip() and (hub or len(s.strip()) >= 6)}
+        short = sorted((s for s in values if len(s) < 6), key=len, reverse=True)
+        self._short_secrets = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, short)) + r")(?!\w)") if short else None
+        self._secret_numbers = {int(s) for s in values if hub and re.fullmatch(r"-?(?:0|[1-9][0-9]{0,19})", s)}
+        values.difference_update(short)
         for s in list(values):
             if "-" in s and re.fullmatch(r"[A-Z2-7-]+", s):
                 values.add(s.replace("-", ""))  # 설정 코드는 대시 없이 적을 수도 있다
@@ -226,28 +256,30 @@ class Masker:
             if value in text:
                 self.counts["known_secret"] += text.count(value)
                 text = text.replace(value, SECRET)
-        for kind, pattern, repl in _RULES_ALWAYS:
+        if self._short_secrets is not None:
+            text = self._sub("known_secret", self._short_secrets, SECRET, text)
+        for kind, pattern, repl in self.rules.always:
             text = self._sub(kind, pattern, repl, text)
-        if _PATH_HOSTS and _PATH_PARAMS or _PATH_HOSTS_FULL:
+        if self.rules.path_hosts and self.rules.path_params or self.rules.path_hosts_full:
             text = _SIGNED_URL.sub(self._signed_path, text)
-        if _ATTR is not None:
-            text = self._sub("query", _ATTR, r"\1" + SECRET, text)
+        if self.rules.attribute is not None:
+            text = self._sub("query", self.rules.attribute, r"\1" + SECRET, text)
         return text
 
     def _signed_path(self, match: re.Match) -> str:
         """서명 주소(플랫폼이 밝힌 호스트)는 호스트와 꼴만 남기고 경로의 값을 가린다."""
         host = match.group(1).split(":")[0].lower()
-        if any(host == h or host.endswith("." + h) for h in _PATH_HOSTS_FULL):
+        if any(host == h or host.endswith("." + h) for h in self.rules.path_hosts_full):
             # 경로의 값은 모두 가리고 꼴(나눔과 끝의 확장자)만 남긴다
             path, _, query = match.group(2).partition("?")
             shaped = "/".join((SECRET + (m.group(0) if (m := re.search(r"\.(?:m3u8|mp4|m4s|ts)$", seg)) else ""))
                               if seg else seg for seg in path.split("/"))
             self.counts["query"] += 1
             return match.group(0)[: match.start(2) - match.start(0)] + shaped + ("?" + query if query else "")
-        if not _PATH_PARAMS or not (any(host == h or host.endswith("." + h) for h in _PATH_HOSTS)
+        if not self.rules.path_params or not (any(host == h or host.endswith("." + h) for h in self.rules.path_hosts)
                                     or _PATH_SIGNED.search(match.group(2))):
             return match.group(0)
-        path, n = _PATH_VALUE.subn(r"\1" + SECRET, match.group(2))
+        path, n = self.rules.path_value.subn(r"\1" + SECRET, match.group(2))
         if n:
             self.counts["query"] += n
         return match.group(0)[: match.start(2) - match.start(0)] + path
@@ -289,10 +321,10 @@ class Masker:
         if self._name_re:
             text = self._sub("channel", self._name_re, lambda m: self.channel_names[m.group(0)], text)
         text = self._sub("channel", _CHANNEL_ID, lambda m: self.channel(m.group(0)), text)
-        text = self._sub("video", _VIDEO, lambda m: m.group(1) + self.video(m.group(2)), text)
-        text = self._sub("live", _LIVE, lambda m: m.group(1) + self.live(m.group(2)), text)
+        text = self._sub("video", self.rules.video, lambda m: m.group(1) + self.video(m.group(2)), text)
+        text = self._sub("live", self.rules.live, lambda m: m.group(1) + self.live(m.group(2)), text)
         text = self._sub("address", _URL, ADDRESS, text)
-        text = _PATH.sub(self._path, text)
+        text = self.rules.path.sub(self._path, text)
         text = _FILE.sub(self._file, text)
         text = self._sub("address", _HOST, lambda m: m.group(0) if m.group(0).startswith(FILE) else ADDRESS, text)
         return text
@@ -305,6 +337,12 @@ class Masker:
             return [self.value(v) for v in value]
         if isinstance(value, dict):
             return {k: self.value(v) for k, v in value.items()}
+        return self.number(value)
+
+    def number(self, value: Any) -> Any:
+        if type(value) is int and value in self._secret_numbers:
+            self.counts["known_secret"] += 1
+            return SECRET
         return value
 
     # ---- 로그 줄 ----
@@ -335,7 +373,10 @@ class Masker:
                 continue
             if rule == "exc":
                 last = value.strip().splitlines()[-1] if isinstance(value, str) and value.strip() else ""
-                out["exc_type"] = re.sub(r"[^\w.]", "", last.split(":", 1)[0])[:80] or None
+                exc_type = last.split(":", 1)[0]
+                if self.hub and self.secrets_only(last) != last:
+                    exc_type = ""
+                out["exc_type"] = re.sub(r"[^\w.]", "", exc_type)[:80] or None
                 self.counts["exception"] += 1
             elif rule == "channel":
                 out[key] = self.channel(value) if isinstance(value, str) and value else value
@@ -347,7 +388,7 @@ class Masker:
                 out[key] = self.video(str(value)) if value not in (None, "") else value
                 self.counts["video"] += 1
             elif rule == "code":
-                out[key] = self.secrets_only(value) if isinstance(value, str) else value
+                out[key] = self.secrets_only(value) if isinstance(value, str) else self.number(value)
             elif rule == "address":
                 out[key] = ADDRESS if value else value
                 self.counts["address"] += 1

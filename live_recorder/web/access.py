@@ -29,6 +29,7 @@ ACCESS_RULES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/", VIEW),
     ("GET", "/api/view/channels", VIEW),
     ("GET", "/api/view/sessions", VIEW),  # 기록 화면의 보기(줄인 필드)
+    ("GET", "/api/display", VIEW),  # 물린 플랫폼 화면의 날짜·시각 모양
     ("GET", "/setup", VIEW),  # 첫 설정 화면
     ("POST", "/api/setup", VIEW),  # 제출. 출처 검사(same_origin)는 그대로 거친다
     ("GET", "/api/logs", LOGIN),  # 로그 보기(읽기만)
@@ -42,6 +43,7 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     # 보기: 상태·채널·세션 기록·파일 목록·플랫폼과 확장의 상태·API 문서
     ("GET", "/status", KEY_VIEW),
     ("GET", "/api/mode", KEY_VIEW),
+    ("GET", "/api/display", KEY_VIEW),
     ("GET", "/api/channels", KEY_VIEW),
     ("GET", "/api/view/channels", KEY_VIEW),
     ("GET", "/api/sessions", KEY_VIEW),
@@ -66,6 +68,7 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     ("DELETE", "/api/channels/{channel_id}", KEY_OPERATE),
     ("POST", "/api/channels/{channel_id}/start", KEY_OPERATE),
     ("POST", "/api/channels/{channel_id}/stop", KEY_OPERATE),
+    ("POST", "/api/channels/{channel_id}/past/stop", KEY_OPERATE),
     ("POST", "/api/merges", KEY_OPERATE),
     ("POST", "/api/merges/fragments/delete", KEY_OPERATE),
     ("POST", "/api/sessions/clean-missing", KEY_OPERATE),
@@ -86,6 +89,7 @@ KEY_RULES: tuple[tuple[str, str, str], ...] = (
     ("PUT", "/api/notify/secret", KEY_NONE),
     ("POST", "/api/notify/test", KEY_NONE),
     ("PUT", "/api/extensions", KEY_NONE),
+    ("PATCH", "/api/extensions", KEY_NONE),
     ("GET", "/api/extensions/{name}/settings", KEY_NONE),
     ("PATCH", "/api/extensions/{name}/settings", KEY_NONE),
     ("GET", "/api/tools", KEY_NONE),
@@ -148,6 +152,7 @@ class AccessTable:
     """중심부 표 + 켜진 확장의 규칙. 서버 한 번 동안 바뀌지 않는다."""
 
     def __init__(self, extra: tuple[tuple[str, str, str], ...] = (), extra_keys: tuple[tuple[str, str, str], ...] = ()):
+        self.extras: tuple[tuple[str, str, str], ...] = ()
         self.rules = ACCESS_RULES + tuple(extra)
         self.key_rules = KEY_RULES + tuple(extra_keys)
 
@@ -157,6 +162,9 @@ class AccessTable:
     def key(self, method: str, path: str) -> str:
         """KEY_VIEW | KEY_OPERATE | KEY_NONE(명시하지 않은 경로도 KEY_NONE)."""
         return key_permission(method, path, self.key_rules) or KEY_NONE
+
+    def key_extra(self, method: str, path: str) -> str | None:
+        return key_permission(method, path, self.extras)
 
     def key_explicit(self, method: str, path: str) -> bool:
         return key_permission(method, path, self.key_rules) is not None

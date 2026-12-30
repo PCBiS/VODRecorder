@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import threading
 import time
@@ -54,7 +55,11 @@ def _iso(when: datetime | None) -> str | None:
 
 
 class KeyStore:
-    def __init__(self, path: Path, clock=_now):
+    def __init__(self, path: Path, clock=_now, *, hub: bool = False, declared=set):
+        self.declared = declared
+        self.scopes = dict(SCOPE_LABELS)
+        if hub:
+            self.scopes["archive"] = "아카이브"
         self.path = path
         self.clock = clock
         self.lock = threading.RLock()  # touch·flush가 _save(잠금 안에서 다시 읽기)를 부른다
@@ -76,6 +81,9 @@ class KeyStore:
             fresh = [k for k in keys if isinstance(k, dict) and isinstance(k.get("hash"), str)]
             mine = {k.get("id"): k for k in self._keys or []}
             for k in fresh:
+                legacy = k.pop("chat_read", False)
+                if "extras" not in k:
+                    k["extras"] = ["chat_read"] if legacy is True else []
                 old = mine.get(k.get("id"))
                 if old is not None and old.get("hash") == k["hash"]:
                     k["uses"] = max(int(k.get("uses") or 0), int(old.get("uses") or 0))
@@ -103,6 +111,18 @@ class KeyStore:
         with self._mutate():
             self._write()
 
+    @staticmethod
+    def _valid(extras: Any) -> bool:
+        return (isinstance(extras, list) and len(extras) <= 16
+                and all(isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", x) for x in extras))
+
+    def _choose(self, scope: str, extras: list[str]) -> list[str]:
+        if scope == "archive" and extras:
+            raise ApiKeyError("아카이브 키에는 권한을 더할 수 없습니다")
+        if not self._valid(extras) or set(extras) - self.declared():
+            raise ApiKeyError("선택할 수 없는 권한입니다")
+        return sorted(set(extras))
+
     # ---- 관리 ----
     def list(self) -> list[dict[str, Any]]:
         """화면에 보일 값(해시는 내보내지 않는다)."""
@@ -112,17 +132,23 @@ class KeyStore:
             for k in self._load():
                 expires = k.get("expires_at")
                 expired = bool(expires and datetime.fromisoformat(expires) <= now)
-                out.append({"id": k["id"], "name": k["name"], "scope": k["scope"], "scope_label": SCOPE_LABELS[k["scope"]], "chat_read": k.get("chat_read") is True,
+                scope = k.get("scope")
+                if not isinstance(scope, str) or scope not in self.scopes:
+                    scope = "unknown"
+                extras = list(k["extras"]) if self._valid(k["extras"]) else []
+                out.append({"id": k["id"], "name": k["name"], "scope": scope,
+                            "scope_label": self.scopes.get(scope, "알 수 없음"), "extras": extras, "chat_read": "chat_read" in extras,
                             "prefix": k["prefix"], "created_at": k["created_at"], "expires_at": expires, "expired": expired,
                             "last_used_at": k.get("last_used_at"), "uses": int(k.get("uses") or 0)})
             return out
 
-    def create(self, name: Any, scope: Any, expiry: Any, chat_read: bool = False) -> tuple[str, dict[str, Any]]:
+    def create(self, name: Any, scope: Any, expiry: Any, chat_read: bool = False, extras: list[str] | None = None) -> tuple[str, dict[str, Any]]:
         """발급. (키 값, 목록 줄). 값은 이때만 돌려준다."""
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > NAME_MAX:
             raise ApiKeyError(f"이름은 1~{NAME_MAX}자입니다")
-        if scope not in SCOPES:
-            raise ApiKeyError("권한은 보기(view)나 운영(operate)입니다")
+        if not isinstance(scope, str) or scope not in self.scopes:
+            raise ApiKeyError("지원하지 않는 키 권한입니다")
+        chosen = self._choose(scope, (extras or []) + (["chat_read"] if chat_read else []))
         if expiry not in EXPIRY_DAYS:
             raise ApiKeyError("만료는 없음(none)·30일(30d)·90일(90d)·1년(1y) 가운데 하나입니다")
         with self._mutate() as keys:
@@ -132,17 +158,30 @@ class KeyStore:
             now = self.clock()
             days = EXPIRY_DAYS[expiry]
             item = {"id": secrets.token_hex(8), "name": name.strip(), "scope": scope, "prefix": value[:8],
-                    "chat_read": chat_read is True, "hash": _digest(value), "created_at": _iso(now), "expires_at": _iso(now + timedelta(days=days)) if days else None,
+                    "extras": chosen, "hash": _digest(value), "created_at": _iso(now), "expires_at": _iso(now + timedelta(days=days)) if days else None,
                     "last_used_at": None, "uses": 0}
             keys.append(item)
             self._write()
         return value, next(k for k in self.list() if k["id"] == item["id"])
 
-    def set_chat_read(self, ident: str, enabled: bool) -> bool:
+    def set_extras(self, ident: str, chat_read: bool | None, extras: list[str] | None) -> bool:
+        if (extras is None) == (chat_read is None):
+            raise ApiKeyError("바꿀 권한 목록이나 채팅 읽기 여부 중 하나를 지정하십시오")
         with self._mutate() as keys:
             for item in keys:
                 if item["id"] == ident:
-                    item["chat_read"] = enabled is True
+                    if item.get("scope") not in SCOPES:
+                        raise ApiKeyError("이 키의 권한은 바꿀 수 없습니다")
+                    if extras is None:
+                        # 옛 화면에서 채팅만 바꾸어도 다른 권한은 그대로 둔다.
+                        kept = [x for x in item["extras"] if x != "chat_read"]
+                        if chat_read:
+                            kept += self._choose(item["scope"], ["chat_read"])
+                        if not self._valid(kept):
+                            raise ApiKeyError("권한 목록이 올바르지 않습니다")
+                        item["extras"] = sorted(kept)
+                    else:
+                        item["extras"] = self._choose(item["scope"], extras)
                     self._write()
                     return True
             return False
@@ -183,10 +222,16 @@ class KeyStore:
                     found = k
             if found is None:
                 return None
+            scope = found.get("scope")
+            if not isinstance(scope, str) or scope not in self.scopes:
+                return None
+            if not self._valid(found["extras"]) or (scope == "archive" and found["extras"]):
+                return None
             expires = found.get("expires_at")
             if expires and datetime.fromisoformat(expires) <= self.clock():
                 return None
-            return {k: v for k, v in found.items() if k != "hash"}
+            return {**{k: v for k, v in found.items() if k != "hash"},
+                    "extras": list(found["extras"]), "chat_read": "chat_read" in found["extras"]}
 
     def touch(self, ident: str) -> None:
         """마지막으로 쓴 시각과 횟수. 파일에는 30초에 한 번 쓴다."""

@@ -258,9 +258,18 @@ class Exporter:
         if self.part is None:
             self._open_part(seq)
         view = memoryview(body)
-        while view:
-            n = os.write(self.part["fd"], view)
-            view = view[n:]
+        try:
+            while view:
+                n = os.write(self.part["fd"], view)
+                if n == 0:
+                    raise OSError("event write made no progress")
+                view = view[n:]
+        except OSError:
+            try:
+                os.close(self.part["fd"])
+            finally:
+                self._rewind_part(self.part["name"])
+            raise
         self.part["lines"] += 1
         self.part["bytes"] += len(body)
         if self.part["lines"] >= P.EVENT_FILE_LINES:
@@ -274,13 +283,25 @@ class Exporter:
         if not force and self.mono() - part["opened"] < PART_SEC:
             return
         try:
-            os.fsync(part["fd"])
-        finally:
-            os.close(part["fd"])
+            try:
+                os.fsync(part["fd"])
+            finally:
+                os.close(part["fd"])
+            os.rename(part["name"], part["final"], src_dir_fd=self.dirs[P.EVENTS], dst_dir_fd=self.dirs[P.EVENTS])
+            self.backlog_files += 1
+            self._commit()
+        except OSError:
+            self._rewind_part(part["name"])
+            raise
         self.part = None
-        os.rename(part["name"], part["final"], src_dir_fd=self.dirs[P.EVENTS], dst_dir_fd=self.dirs[P.EVENTS])
-        self.backlog_files += 1
-        self._commit()
+
+    def _rewind_part(self, name: str) -> None:
+        self.part = None
+        self.cursor = dict(self.committed)
+        try:
+            os.unlink(name, dir_fd=self.dirs[P.EVENTS])
+        except FileNotFoundError:
+            pass  # 이미 완성한 파일은 그대로 두고, 다시 내보내면 받는 쪽에서 거른다.
 
     # ---- 상한 ----
     def _counts(self) -> dict:

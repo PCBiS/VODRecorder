@@ -93,10 +93,13 @@ class LiveInfo:
     hls_url: str | None = None
     time_machine_active: bool | None = None
     playback_live_id: str | None = None  # 재생 정보가 가리키는 방송 ID
+    manifest_kind: str | None = None  # 갱신 때 유지할 재생목록 종류
+    # 방송은 하는데 받을 재생 주소를 플랫폼이 주지 않은 까닭(사람이 읽는 문장)
+    no_stream: str = ""
 
     def __post_init__(self) -> None:
         # 플랫폼에서 받은 글은 여기서 정리한다(경계)
-        for name in ("live_id", "title", "category", "open_date", "image_url"):
+        for name in ("live_id", "title", "category", "open_date", "image_url", "no_stream"):
             setattr(self, name, clean_text(getattr(self, name)))
 
     def complete(self) -> bool:
@@ -115,6 +118,8 @@ class CheckResult:
     throttled: bool = False
     # 로그인이 필요한 방송: "needed"(쿠키 없음) | "rejected"(쿠키가 있는데 거부). 녹화 실패가 아니다
     credential_problem: str | None = None
+    # 방송은 하는데 받을 재생 주소를 플랫폼이 주지 않은 까닭(사람이 읽는 문장)
+    no_stream: str = ""
 
 
 @dataclass(frozen=True)
@@ -123,12 +128,13 @@ class Features:
 
     timemachine: bool = False  # 방송 앞부분부터 받기
     rewind: bool = False  # 되감기 초를 쓰는지
-    # 타임머신 없이 일반 재생목록의 창으로 되감는다(되감기·이어받기를 일반 수신에도 적용)
+    # 일반 재생목록의 창으로 되감는다(되감기·이어받기를 일반 수신에도 적용)
     live_rewind: bool = False
     # 되감기는 없지만 다시 붙을 때 앞 파일의 마지막 조각 뒤부터 잇는다(재생목록에 남아 있으면)
     live_resume: bool = False
     # 마스터 재생목록 주소의 서명이 짧게 끝나므로 수신기가 처음 열 때도 갱신 방법으로 새 주소를 받는다
     fresh_master: bool = False
+    past_segments: bool = False  # 목록에서 빠진 조각도 번호로 받는다
 
 
 @dataclass(frozen=True)
@@ -157,6 +163,7 @@ class Playback:
     master_url: str
     source: str  # 화면·세션 기록용: "live" 또는 "timemachine"
     refresh: dict[str, Any] | None = None
+    tracks: list[Track] | None = None  # 재생 주소를 다시 고른 경우 그 목록의 화질
 
 
 @runtime_checkable

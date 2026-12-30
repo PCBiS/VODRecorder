@@ -1,0 +1,31 @@
+# rootless Podman용 덧붙임. 폴더를 내 계정 소유 그대로 씁니다(compose.yaml의 chown은 하지 않습니다).
+#   podman compose -f compose.yaml -f compose.podman.yaml up -d
+# SELinux를 쓰는 호스트에서는 처음 한 번 폴더의 라벨을 맞춥니다. 여러 컨테이너가 함께 쓰므로 볼륨에 :Z를 붙이지 않습니다.
+#   chcon -Rt container_file_t vodrecorder recordings
+x-podman:
+  in_pod: false
+services:
+  hub: &user
+    userns_mode: "keep-id:uid=10001,gid=10001"
+  chzzk: *user
+  youtube: *user
+  cime: *user
+
+# 역방향 프록시 뒤에 둘 때: 포트로 들어온 연결은 프록시의 주소가 아니라 허브 자신의 주소로 보입니다. 허브는 망이 넷이고
+# 넷 가운데 어느 주소로 보일지는 뜰 때마다 다릅니다. 그래서 망마다 허브의 주소를 고정하고 넷을 모두 적습니다.
+# 다른 프로그램도 같은 주소로 보이므로 LIVE_RECORDER_PROXY_SECRET도 함께 씁니다(docs/CAUTIONS.md).
+# 아래를 이 파일에 합쳐 씁니다(hub에는 위의 userns_mode도 남깁니다). 이미 띄웠다면 먼저 down으로 망을 지웁니다.
+#   services:
+#     hub:
+#       environment:
+#         LIVE_RECORDER_TRUSTED_PROXIES: "10.89.200.10,10.89.201.10,10.89.202.10,10.89.203.10"
+#       networks:
+#         default: {ipv4_address: 10.89.200.10}
+#         chzzk: {ipv4_address: 10.89.201.10}
+#         youtube: {ipv4_address: 10.89.202.10}
+#         cime: {ipv4_address: 10.89.203.10}
+#   networks:
+#     default: {ipam: {config: [{subnet: 10.89.200.0/24}]}}
+#     chzzk: {ipam: {config: [{subnet: 10.89.201.0/24}]}}
+#     youtube: {ipam: {config: [{subnet: 10.89.202.0/24}]}}
+#     cime: {ipam: {config: [{subnet: 10.89.203.0/24}]}}

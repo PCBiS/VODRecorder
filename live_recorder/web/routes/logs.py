@@ -6,12 +6,13 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import StrictBool
 
 from ... import logexport, logview
-from ..auth import Strict
+from ...core.config import AppConfig
+from ..auth import Sessions, Strict
 
 if TYPE_CHECKING:
     from ..context import WebContext
@@ -24,12 +25,11 @@ class ExportBody(Strict):
     strict: StrictBool = False  # 더 가리기(기본 꺼짐)
 
 
-def build(ctx: "WebContext") -> APIRouter:
+def build_view(cfg: AppConfig, sessions: Sessions) -> APIRouter:
     r = APIRouter()
-    export_lock = asyncio.Lock()
 
     @r.get("/api/logs")
-    async def logs_view(limit: int = Query(logview.PAGE_DEFAULT, ge=1, le=logview.PAGE_MAX),
+    async def logs_view(request: Request, limit: int = Query(logview.PAGE_DEFAULT, ge=1, le=logview.PAGE_MAX),
                         level: str = Query("", max_length=10), channel: str = Query("", max_length=200),
                         q: str = Query("", max_length=200), before: str = Query("", max_length=60),
                         after: str = Query("", max_length=60)):
@@ -40,15 +40,27 @@ def build(ctx: "WebContext") -> APIRouter:
         if before and after:
             raise HTTPException(400, "before와 after는 함께 쓸 수 없습니다")
         flt = logview.Filter(level=logview.LEVELS.get(lv, 0), channel=channel.strip() or None, text=q.strip() or None)
-        secrets = ctx.sessions.secrets()
-        try:
+        secrets = sessions.secrets()
+        proxy: bytes | None = request.app.state.proxy_secret if cfg.hub else None
+
+        def read() -> dict[str, Any]:
+            masker = logexport.hub_masker(cfg, session_secrets=secrets,
+                                         proxy_secret=proxy.decode("ascii") if proxy else None) if cfg.hub else None
             if after:
-                return await asyncio.to_thread(logview.read_newer, ctx.cfg, after=after, limit=limit, flt=flt,
-                                               session_secrets=secrets)
-            return await asyncio.to_thread(logview.read_page, ctx.cfg, before=before or None, limit=limit, flt=flt,
-                                           session_secrets=secrets)
+                return logview.read_newer(cfg, after=after, limit=limit, flt=flt, session_secrets=secrets, masker=masker)
+            return logview.read_page(cfg, before=before or None, limit=limit, flt=flt, session_secrets=secrets, masker=masker)
+
+        try:
+            return await asyncio.to_thread(read)
         except logview.CursorError as e:
             raise HTTPException(400, str(e)) from None
+
+    return r
+
+
+def build(ctx: "WebContext") -> APIRouter:
+    r = build_view(ctx.cfg, ctx.sessions)
+    export_lock = asyncio.Lock()
 
     @r.post("/api/logs/export")
     async def logs_export(body: ExportBody):

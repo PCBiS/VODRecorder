@@ -1,6 +1,6 @@
 # docker compose -f compose.yaml -f compose.chat.yaml up -d
 services:
-  vodrecorder:
+  chzzk:
     environment:
       CHAT_WORKER_QUEUE: /chatq
       CHAT_DATA: /chat
@@ -8,7 +8,8 @@ services:
       - ./chatq:/chatq
       - ./chat:/chat
   chat-worker:
-    image: ghcr.io/pcbis/vodrecorder-chat:latest
+    image: ghcr.io/pcbis/vodrecorder-chat:0.5.0
+    # userns_mode: "keep-id:uid=10001,gid=10001"   # rootless Podman에서는 이 줄을 켭니다
     restart: unless-stopped
     init: true
     read_only: true

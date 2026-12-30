@@ -149,12 +149,12 @@ def scan() -> list[tuple[str, int, str, list[str]]]:
             found = plain_endings(s)
             if found:
                 hits.append((str(path.relative_to(ROOT)), line, s, found))
-    for path in sorted(WEBUI.rglob("*.js")) + sorted((PKG / "ext").rglob("static/*.js")):  # 화면별 파일과 확장의 화면 파일
+    for path in sorted(WEBUI.rglob("*.js")) + sorted(p for p in PKG.rglob("static/*.js") if WEBUI not in p.parents):  # 화면별 파일과 확장의 화면 파일
         for line, s in js_strings(path):
             found = plain_endings(s)
             if found:
                 hits.append((str(path.relative_to(ROOT)), line, s, found))
-    for path in sorted(WEBUI.glob("*.html")) + sorted((PKG / "ext").rglob("ui/*.html")):  # 확장의 HTML 조각까지
+    for path in sorted(WEBUI.glob("*.html")) + sorted(p for p in PKG.rglob("ui/*.html") if WEBUI not in p.parents):  # 확장의 HTML 조각까지
         for line, s in html_strings(path):
             found = plain_endings(s)
             if found:

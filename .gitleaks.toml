@@ -10,6 +10,6 @@ regexTarget = "line"
 regexes = ['''GOOD_AUTH = "eyJhbGciOiJIUzI1NiJ9\.[A-Za-z0-9_-]+\.c2ln"''']
 
 [[allowlists]]
-description = "tests/test_cime.py: 로그 가림 시험의 가짜 재생 토큰"
+description = "tests/cime/test_cime.py: 로그 가림 시험의 가짜 재생 토큰"
 regexTarget = "line"
 regexes = ['''token=eyJabc\.def\.ghi1234 ''']

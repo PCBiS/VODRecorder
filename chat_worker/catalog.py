@@ -14,6 +14,7 @@ from .archive import KST
 from .protocol import regular
 
 MAX_LINE = 4 * 1024 * 1024
+CLOCK_SKEW_SECONDS = 5 * 60
 ARCHIVE_NAME = re.compile(r"[0-9]{6}_[0-9]{2}h[0-9]{2}m[0-9]{2}s_.+_(live|off)\.jsonl(?:\.gz)?")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -47,10 +48,14 @@ def connect(root):
     try:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 2:
             with db:
-                db.execute("UPDATE files SET generation=''")
-                db.execute("PRAGMA user_version=1")
+                if version == 0:
+                    db.execute("UPDATE files SET generation=''")
+                else:
+                    db.execute("UPDATE files SET generation='' WHERE valid=0")
+                db.execute("PRAGMA user_version=2")
         return db
     except Exception:
         db.close()
@@ -68,10 +73,6 @@ def search(root, text, *, field="message", channel=None, session=None, limit=100
             params.append(value)
     with closing(sqlite3.connect(database(root).absolute().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-            with db:
-                db.execute("UPDATE files SET generation=''")
-                db.execute("PRAGMA user_version=1")
         return db.execute(sql + " ORDER BY at DESC,path,offset DESC LIMIT ?", [*params, limit]).fetchall()
 
 
@@ -150,7 +151,7 @@ def scan_file(db, root, path):
                         channel, session, opened = *values[:2], start
                     if (channel, session, opened) != (*values[:2], start) or not name.endswith(f"_{values[2]}.jsonl"):
                         valid = False
-                    if recorded + 0.001 < start:
+                    if recorded + CLOCK_SKEW_SECONDS < start:
                         valid = False
                     last = max(last, recorded)
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", (name, offset, *values))

@@ -7,12 +7,28 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 MAX_BYTES = 256 * 1024
+MAX_EPOCH_SECONDS = 1e11
+
+
+def normalize_expiry(value: object) -> float | None:
+    """epoch 만료 값을 초 단위로 정리한다. 밀리초(1e11 초과)는 1000으로 나누고, 그래도 크면 None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    exp = float(value)
+    if not math.isfinite(exp) or exp <= 0:
+        return None
+    if exp > MAX_EPOCH_SECONDS:
+        exp /= 1000.0
+    if exp > MAX_EPOCH_SECONDS:
+        return None
+    return exp
 
 
 @dataclass(frozen=True)
@@ -44,8 +60,8 @@ def _netscape(text: str) -> list[Cookie]:
         cols = line.split("\t")
         if len(cols) != 7 or not cols[0] or not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", cols[4] or "0"):
             raise ValueError(f"Netscape 쿠키 파일의 {n}번째 줄 꼴이 맞지 않습니다")
-        exp = float(cols[4] or 0)
-        out.append(Cookie(cols[0], cols[5], cols[6], exp if exp > 0 else None, cols[2] or "/", cols[3] == "TRUE", http_only))
+        exp = normalize_expiry(float(cols[4] or 0))
+        out.append(Cookie(cols[0], cols[5], cols[6], exp, cols[2] or "/", cols[3] == "TRUE", http_only))
     return out
 
 
@@ -55,8 +71,7 @@ def _json_array(data: list) -> list[Cookie]:
         if not isinstance(item, dict) or not isinstance(item.get("domain"), str) or not isinstance(item.get("name"), str) \
                 or not isinstance(item.get("value"), str):
             raise ValueError(f"JSON 쿠키 파일의 {n}번째 항목에 domain·name·value가 없습니다")
-        exp = item.get("expirationDate", item.get("expires"))
-        expires = float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > 0 else None
+        expires = normalize_expiry(item.get("expirationDate", item.get("expires")))
         if item.get("session") is True:
             expires = None
         out.append(Cookie(item["domain"], item["name"], item["value"], expires, str(item.get("path") or "/"),
@@ -120,7 +135,7 @@ def pick(cookies: list[Cookie], domains: tuple[str, ...], names: tuple[str, ...]
 
 
 def earliest_expiry(cookies) -> str | None:
-    values = [c.expires for c in cookies if c.expires]
+    values = [exp for c in cookies if (exp := normalize_expiry(c.expires)) is not None]
     return datetime.fromtimestamp(min(values), timezone.utc).isoformat() if values else None
 
 
@@ -130,6 +145,7 @@ def to_netscape(cookies) -> str:
     for c in cookies:
         dom = c.domain if c.domain.startswith(".") or not c.domain else c.domain
         flag = "TRUE" if dom.startswith(".") else "FALSE"
+        exp = normalize_expiry(c.expires)
         lines.append(("#HttpOnly_" if c.http_only else "") + "\t".join(
-            [dom, flag, c.path or "/", "TRUE" if c.secure else "FALSE", str(int(c.expires or 0)), c.name, c.value]))
+            [dom, flag, c.path or "/", "TRUE" if c.secure else "FALSE", str(int(exp or 0)), c.name, c.value]))
     return "\n".join(lines) + "\n"

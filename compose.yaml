@@ -1,30 +1,46 @@
-# VOD Recorder 실행 예시(Docker Compose·Podman Compose).
-#   mkdir -p data logs recordings && docker compose up -d
-#   docker compose logs vodrecorder   # 첫 설정 코드가 찍힙니다
-# 직접 빌드했다면 image 대신 `build: .`를 씁니다.
-# 후처리(재인코딩)를 쓰려면 작업기 컨테이너를 더합니다: docs/INSTALL.md의 "후처리(재인코딩) 작업기".
-# 컨테이너 안의 실행 사용자는 10001입니다. 볼륨 폴더를 그 사용자가 쓸 수 있게 해 주십시오
-# (예: sudo chown -R 10001:10001 data logs recordings).
+# VOD Recorder 실행 예시(Docker Compose). 허브와 플랫폼마다 컨테이너를 하나씩 띄웁니다. 바깥에는 허브의 포트만 엽니다.
+# rootless Podman은 compose.podman.yaml을 함께 적습니다.
+#
+#   mkdir -p vodrecorder/{data,logs}/{hub,chzzk,youtube,cime} recordings/{chzzk,youtube,cime}
+#   sudo chown -R 10001:10001 vodrecorder recordings      # 컨테이너 안의 실행 사용자
+#   (umask 077; for p in CHZZK YOUTUBE CIME; do echo "LINK_SECRET_$p=$(openssl rand -hex 32)"; done > .env)
+#   docker compose up -d
+#   docker compose logs hub                               # 첫 설정 코드가 찍힙니다
+#
+# .env에는 허브와 플랫폼이 서로를 확인하는 값이 들어갑니다. 비밀번호처럼 다루고 다른 사람과 나누지 마십시오.
+# 쓰지 않을 플랫폼은 그 서비스와 망, 허브의 HUB_PLATFORMS·비밀·networks에서 그 이름을 함께 지웁니다.
+# 덧붙임: 채팅 compose.chat.yaml, 후처리(재인코딩) compose.reencode.yaml, 치지직 자동 시청 compose.watch.yaml(docs/WATCH.md)
+name: vodrecorder
+
+x-common: &common
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD", "python", "-m", "live_recorder.healthcheck"]
+    interval: 30s
+    timeout: 10s
+    start_period: 30s
+    retries: 3
+  stop_grace_period: 120s         # 녹화를 닫고 파일을 정리할 시간
+  # 자원 상한(예시). 녹화하는 채널 수와 다시보기 받기에 맞춰 고칩니다
+  # mem_limit: 2g        # 채널 몇 개를 녹화하고 다시보기를 받는다면 1~2 GB면 넉넉합니다
+  # pids_limit: 512      # 채널마다 수신기와 ffmpeg가 따로 돕니다
+
 services:
-  vodrecorder:
-    image: ghcr.io/pcbis/vodrecorder:latest
-    container_name: vodrecorder
-    init: true
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp:size=64m,mode=1777
-    cap_drop: [ALL]
-    # 자원 상한(예시). 녹화하는 채널 수와 다시보기 받기에 맞춰 고칩니다
-    # mem_limit: 2g        # 채널 몇 개를 녹화하고 다시보기를 받는다면 1~2 GB면 넉넉합니다
-    # pids_limit: 512      # 채널마다 수신기와 ffmpeg가 따로 돕니다
-    security_opt:
-      - no-new-privileges:true
-    # rootless Podman에서는 아래 한 줄을 켜면 볼륨 폴더를 내 사용자 권한 그대로 쓸 수 있습니다
-    # userns_mode: "keep-id:uid=10001,gid=10001"
+  hub:
+    <<: *common
+    image: ghcr.io/pcbis/vodrecorder:0.5.0
     environment:
-      LIVE_RECORDER_HOST: 0.0.0.0   # 컨테이너 안에서는 모든 주소로 엽니다. 바깥 노출은 ports가 정합니다
-      LIVE_RECORDER_PORT: "8080"
+      LIVE_RECORDER_HUB_PLATFORMS: "chzzk=http://chzzk:8080,youtube=http://youtube:8080,cime=http://cime:8080"
+      LIVE_RECORDER_LINK_SECRET_CHZZK: ${LINK_SECRET_CHZZK:?.env에 값이 없습니다}
+      LIVE_RECORDER_LINK_SECRET_YOUTUBE: ${LINK_SECRET_YOUTUBE:?.env에 값이 없습니다}
+      LIVE_RECORDER_LINK_SECRET_CIME: ${LINK_SECRET_CIME:?.env에 값이 없습니다}
       # 역방향 프록시 뒤에 둔다면 그 프록시의 주소를 적습니다(X-Forwarded-For를 믿을 주소)
       # LIVE_RECORDER_TRUSTED_PROXIES: "192.0.2.10"
       # 이름(도메인)으로 열어 쓴다면 그 이름만 받게 합니다(DNS 리바인딩 막기). IP 주소와 localhost는 늘 받습니다
@@ -32,14 +48,49 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./data:/data              # 설정·기록·비밀 저장소
-      - ./logs:/logs              # 로그와 진단 자료
-      - ./recordings:/recordings  # 녹화·다시보기 파일
-    healthcheck:
-      test: ["CMD", "python", "-m", "live_recorder.healthcheck"]
-      interval: 30s
-      timeout: 10s
-      start_period: 30s
-      retries: 3
-    stop_signal: SIGTERM
-    stop_grace_period: 60s        # 녹화를 닫고 파일을 정리할 시간
+      - ./vodrecorder/data/hub:/data/hub       # 계정, 접근 키, 알림, 허브 설정
+      - ./vodrecorder/logs/hub:/logs/hub
+      - ./recordings:/recordings               # 파일 관리자가 모든 플랫폼의 파일을 봅니다
+    networks: {default: {}, chzzk: {}, youtube: {}, cime: {}}
+
+  chzzk:
+    <<: *common
+    image: ghcr.io/pcbis/vodrecorder-chzzk:0.5.0
+    environment:
+      LIVE_RECORDER_HUB_URL: http://hub:8080
+      LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_CHZZK:?.env에 값이 없습니다}
+    volumes:                                   # 자기 폴더만 붙입니다
+      - ./vodrecorder/data/chzzk:/data/chzzk
+      - ./vodrecorder/logs/chzzk:/logs/chzzk
+      - ./recordings/chzzk:/recordings/chzzk
+    networks: [chzzk]                          # 허브와만 이어지는 망. 플랫폼끼리는 서로 닿지 않습니다
+
+  youtube:
+    <<: *common
+    image: ghcr.io/pcbis/vodrecorder-youtube:0.5.0
+    environment:
+      LIVE_RECORDER_HUB_URL: http://hub:8080
+      LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_YOUTUBE:?.env에 값이 없습니다}
+    volumes:
+      - ./vodrecorder/data/youtube:/data/youtube
+      - ./vodrecorder/logs/youtube:/logs/youtube
+      - ./recordings/youtube:/recordings/youtube
+    networks: [youtube]
+
+  cime:
+    <<: *common
+    image: ghcr.io/pcbis/vodrecorder-cime:0.5.0
+    environment:
+      LIVE_RECORDER_HUB_URL: http://hub:8080
+      LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_CIME:?.env에 값이 없습니다}
+    volumes:
+      - ./vodrecorder/data/cime:/data/cime
+      - ./vodrecorder/logs/cime:/logs/cime
+      - ./recordings/cime:/recordings/cime
+    networks: [cime]
+
+networks:
+  default: {}
+  chzzk: {}
+  youtube: {}
+  cime: {}

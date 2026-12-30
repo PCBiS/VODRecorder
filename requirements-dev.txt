@@ -1,3 +1,4 @@
 -r requirements.txt
+-r requirements-youtube.txt
 pytest==9.2.0
-setuptools==84.2.1  # 설치 꾸러미 시험(휠 만들기, tests/test_install.py)
+setuptools==84.2.1  # 설치 꾸러미 시험(휠 만들기, tests/common/test_install.py)

@@ -5,6 +5,7 @@
 확장 알림은 `notify_ext()`로 넣는다. 어느 스레드에서 불러도 되고, 중심부 알림 몫을 남기도록
 대기열 절반과 확장별 상한을 둔다. 확장은 자기 상한을 기본보다 높게 정할 수 있다.
 확장 알림에는 단추 하나를 붙일 수 있다. 단추를 받겠다고 한 확장이 있을 때만 `getUpdates`로 누름을 받는다.
+수신처를 바꾸면 기다리던 알림을 버리고 1분 쉰다.
 """
 
 from __future__ import annotations
@@ -12,63 +13,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Literal
-from urllib.parse import urlsplit
+from typing import Callable
 
 import httpx
 
-from .core import httpread
-
-MAX_RESPONSE = 64 * 1024  # 텔레그램 응답 상한
-
 from . import PROGRAM_NAME
-from .core import secretstore
+from .core import httpread, telegram
 from .core.config import AppConfig, Settings
+from .core.telegram import (  # noqa: F401
+    BUTTON_DATA, BUTTON_LABEL_MAX, EVENTS, EXT_DEDUPE_MAX, EXT_KEY_MAX, EXT_LAST_MAX, EXT_QUEUE_SHARE, EXT_RATE,
+    EXT_RATE_MAX, EXT_TEXT_MAX, EXT_TITLE_MAX, MAX_RESPONSE, POLL_CONFLICT, POLL_RETRY, POLL_TIMEOUT, QUEUE_MAX,
+    RETRY_DELAYS, RETRY_MAX_AGE, SEND_TIMEOUT, SendResult, TARGET_QUIET, TargetWatch, _EXT_CTRL, build_ext_text,
+    build_text, check_rate,
+)
 
 log = logging.getLogger("live_recorder.notify")
-
-# 이벤트 → (표시 이름, 필수 여부). 설정 키는 `notify_<이벤트>`다.
-EVENTS: dict[str, tuple[str, bool]] = {
-    "start_failed": ("녹화 시작 실패", True),
-    "abnormal_end": ("비정상 종료", True),
-    "timemachine_fallback": ("타임머신 실패, 일반 수신 전환", True),
-    "codec_changed": ("녹화 중 영상 코덱 바뀜", True),
-    "finalize_failed": ("마무리 실패", True),
-    "disk_low": ("디스크 부족으로 녹화 거부", True),
-    "cookie_expired": ("쿠키 만료", True),
-    "record_start": ("녹화 시작", False),
-    "record_end": ("녹화 종료", False),
-    "user_stop": ("사용자 중지", False),
-    "finalize_done": ("마무리 완료", False),
-    "merge_done": ("합치기 완료", False),
-    "merge_failed": ("합치기 실패", True),
-}
-QUEUE_MAX = 200
-SEND_TIMEOUT = 10.0
-RETRY_DELAYS = (2, 5, 15, 30)
-RETRY_MAX_AGE = 120
-
-# 확장 알림
-EXT_TEXT_MAX = 3500  # build_text와 같은 상한(텔레그램 한 메시지 4096자 안)
-EXT_TITLE_MAX = 80
-EXT_KEY_MAX = 120
-EXT_DEDUPE_MAX = 86400
-EXT_QUEUE_SHARE = QUEUE_MAX // 2  # 대기열이 이만큼 차 있으면 확장 알림은 받지 않는다(중심부 알림 몫)
-EXT_RATE: tuple[tuple[int, int], ...] = ((600, 20), (3600, 60))  # (창 초, 건수). 확장 하나가 보낼 수 있는 양
-EXT_LAST_MAX = 1000  # 억제 시각 표가 이보다 커지면 오래된 항목을 지운다
-EXT_RATE_MAX = ((600, 120), (3600, 600))  # 확장이 정할 수 있는 상한의 최대(창마다)
-# 확장 알림 단추
-BUTTON_DATA = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")  # 확장이 주는 값. callback_data는 "확장|값"이고 64바이트 안이다
-BUTTON_LABEL_MAX = 20
-POLL_TIMEOUT = 25  # getUpdates 긴 폴링(초)
-POLL_RETRY = 10  # 오류 뒤 다시 묻기까지(초)
-POLL_CONFLICT = 60  # 다른 곳이 같은 봇의 갱신을 받고 있을 때(409) 다시 묻기까지(초)
-_EXT_CTRL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")  # 줄바꿈(\n)만 남긴다
 
 
 @dataclass
@@ -79,47 +42,7 @@ class Message:
     markup: dict | None = None  # 단추(inline_keyboard)
     queued_at: float = field(default_factory=lambda: time.monotonic())
     core_key: tuple[str, str] | None = None
-    on_result: Callable[[bool], None] | None = None
-
-
-@dataclass(frozen=True)
-class SendResult:
-    ok: bool
-    detail: str
-    retry: Literal["safe", "uncertain"] | None = None
-    retry_after: int | None = None
-
-
-def build_text(event: str, channel: str = "", reason: str = "", file: str = "") -> str:
-    """이벤트 이름, 채널 이름, 사유, 파일 이름만 넣는다."""
-    lines = [f"[{PROGRAM_NAME}] {EVENTS.get(event, (event, False))[0]}"]
-    if channel:
-        lines.append(f"채널: {channel}")
-    if reason:
-        lines.append(f"사유: {reason}")
-    if file:
-        lines.append(f"파일: {file}")
-    return "\n".join(lines)[:3500]
-
-
-def build_ext_text(title: str, body: str) -> str:
-    """첫 줄은 [프로그램 이름] 제목, 그다음 본문. 넘치면 끝을 자르고 …를 붙인다."""
-    head = f"[{PROGRAM_NAME}] {_EXT_CTRL.sub('', str(title)).strip()[:EXT_TITLE_MAX]}"
-    body = _EXT_CTRL.sub("", str(body or "")).strip()
-    text = f"{head}\n{body}" if body else head
-    return text if len(text) <= EXT_TEXT_MAX else text[:EXT_TEXT_MAX - 1] + "…"
-
-
-def check_rate(rate) -> tuple[tuple[int, int], ...]:
-    """확장이 정한 상한. 없으면 기본(EXT_RATE). 창은 기본과 같은 것만, 건수는 기본 이상 최대 이하."""
-    if rate is None:
-        return EXT_RATE
-    rate = tuple((int(w), int(n)) for w, n in rate)
-    limits = dict(EXT_RATE_MAX)
-    if [w for w, _ in rate] != [w for w, _ in EXT_RATE] or not all(
-            dict(EXT_RATE)[w] <= n <= limits[w] for w, n in rate):
-        raise ValueError("rate")
-    return rate
+    on_result: Callable[[str], None] | None = None
 
 
 class Notifier:
@@ -140,13 +63,22 @@ class Notifier:
         self._ext_lock = threading.Lock()
         # 단추 누름을 받을 확장 → 처리 함수(값 → 답할 글). 하나라도 있으면 getUpdates를 돈다
         self._buttons: dict[str, Callable[[str], str | None]] = {}
+        # 허브에 물린 플랫폼은 단추를 받지도 붙이지도 않는다(같은 봇의 갱신을 받는 곳은 하나여야 한다)
+        self.buttons_off = bool(getattr(cfg, "attached", False))
         self._poll_task: asyncio.Task | None = None
         self._poll_client: httpx.AsyncClient | None = None
         self.button_presses = 0
+        # 수신처를 바꿀 때마다 번호가 는다. 앞 번호에서 보내기 시작한 알림은 다시 보내지 않는다
+        self._target_watch = TargetWatch()
+        self._epoch = 0
+        self._quiet_until = 0.0
+        self._waiting: Message | None = None  # 대기열에서 꺼냈지만 보내지 않고 기다리는(쉼·재시도) 알림
+        self._nap: asyncio.Future | None = None
 
     def start(self) -> None:
         self._loop = asyncio.get_running_loop()
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(SEND_TIMEOUT, connect=5.0), follow_redirects=False)
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(SEND_TIMEOUT, connect=5.0),
+                                         follow_redirects=False, cookies=httpread.stateless_cookies())
         self._task = asyncio.create_task(self._run(), name="notifier")
         self._ensure_poll()
 
@@ -189,7 +121,7 @@ class Notifier:
     def notify_ext(self, settings: Settings, owner: str, title: str, body: str = "", key: str = "",
                    dedupe_seconds: int = 0, rate: tuple[tuple[int, int], ...] | None = None,
                    button: tuple[str, str] | None = None,
-                   on_result: Callable[[bool], None] | None = None) -> str:
+                   on_result: Callable[[str], None] | None = None) -> str:
         """확장 알림. 어느 스레드에서 불러도 된다. 기다리거나 예외를 내지 않는다.
         돌려주는 값: queued(넣음·넣기로 함), off(알림 꺼짐·멈춤), repeat(억제 시간 안), full(대기열 절반 넘음·가득),
         limited(확장별 상한 넘음), error. queued의 최종 결과만 작업 스레드에서 on_result로 넘긴다."""
@@ -290,38 +222,82 @@ class Notifier:
             self._clear_dedupe(msg)
             log.warning("알림 대기열이 가득 차 버렸다", extra={"event": "notify_dropped", "notify_event": msg.event})
             if scheduled_loop is not None:
-                self._report_result(msg, False)
+                self._report_result(msg, "failed")
             return "full"
 
-    def _report_result(self, msg: Message, ok: bool) -> None:
+    def _report_result(self, msg: Message, result: str) -> None:
         if msg.on_result is not None:
-            asyncio.get_running_loop().run_in_executor(None, self._call_result, msg.on_result, ok)
+            asyncio.get_running_loop().run_in_executor(None, self._call_result, msg.on_result, result)
 
     @staticmethod
-    def _call_result(callback: Callable[[bool], None], ok: bool) -> None:
+    def _call_result(callback: Callable[[str], None], result: str) -> None:
         try:
-            callback(ok)
+            callback(result)
         except Exception as e:  # noqa: BLE001
             log.warning("알림 결과 전달 실패: %s", type(e).__name__, extra={"event": "notify_error"})
+
+    def target_saved(self, before: dict[str, str], after: dict[str, str]) -> None:
+        """비밀을 저장한 쪽이 저장 앞뒤 값을 넘긴다. 어느 스레드에서 불러도 된다."""
+        if not self._target_watch.changed(before, after):
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._retarget)
+
+    def _retarget(self) -> None:
+        """대기열과 기다리던 알림을 실패로 끝내고 쉰다. 이미 전송을 시작한 알림은 `_run`이 마저 끝낸다."""
+        self._epoch += 1
+        self._quiet_until = time.monotonic() + TARGET_QUIET
+        dropped = [self._queue.get_nowait() for _ in range(self._queue.qsize())]
+        if self._waiting is not None:
+            dropped.append(self._waiting)
+            self._waiting = None
+        for msg in dropped:
+            self.failed += 1
+            self._clear_dedupe(msg)
+            self._report_result(msg, "failed")
+        if self._nap is not None:
+            self._nap.cancel()
+        log.info("알림 수신처가 바뀌어 %d초 쉼(버린 알림 %d건)", TARGET_QUIET, len(dropped),
+                 extra={"event": "notify_target_changed", "quiet_seconds": TARGET_QUIET, "count": len(dropped)})
+
+    async def _hold(self, msg: Message, seconds: float) -> bool:
+        """꺼낸 알림을 들고 기다린다. 그사이 수신처가 바뀌어 버렸으면 False."""
+        epoch = self._epoch
+        self._waiting = msg
+        self._nap = asyncio.ensure_future(asyncio.sleep(seconds))
+        try:
+            await asyncio.wait({self._nap})  # 버릴 때 `_nap`만 취소한다(작업은 그대로)
+        finally:
+            self._nap.cancel()
+            self._waiting = None
+        return epoch == self._epoch
 
     async def _run(self) -> None:
         while True:
             msg = await self._queue.get()
+            rest = self._quiet_until - time.monotonic()
+            if rest > 0 and not await self._hold(msg, rest):
+                continue
+            epoch = self._epoch
+            since = max(msg.queued_at, self._quiet_until)  # 쉰 시간은 재시도 나이에 넣지 않는다
             result = await self._attempt(msg.text, msg.markup)
-            retried_uncertain = False
+            retried_uncertain = dropped = False
             for attempt, delay in enumerate(RETRY_DELAYS, 1):
-                if result.retry is None or (result.retry == "uncertain" and retried_uncertain):
+                if epoch != self._epoch or result.retry is None or (result.retry == "uncertain" and retried_uncertain):
                     break
                 wait = delay if result.retry_after is None else result.retry_after
-                if time.monotonic() - msg.queued_at + wait > RETRY_MAX_AGE:
+                if time.monotonic() - since + wait > RETRY_MAX_AGE:
                     break
                 log.info("알림 재시도 (시도 %d): %s", attempt, result.detail,
                          extra={"event": "notify_retry", "notify_event": msg.event, "attempt": attempt})
                 retried_uncertain |= result.retry == "uncertain"
-                await asyncio.sleep(wait)
-                if time.monotonic() - msg.queued_at > RETRY_MAX_AGE:
+                dropped = not await self._hold(msg, wait)
+                if dropped or time.monotonic() - since > RETRY_MAX_AGE:
                     break
                 result = await self._attempt(msg.text, msg.markup)
+            if dropped:
+                continue  # `_retarget`이 이미 실패로 넘겼다
             if result.ok:
                 self.sent += 1
             else:
@@ -330,20 +306,13 @@ class Notifier:
                 # 주소(토큰 포함)는 찍지 않는다
                 log.warning("알림 전송 실패: %s", result.detail,
                             extra={"event": "notify_failed", "notify_event": msg.event})
-            self._report_result(msg, result.ok)
+            self._report_result(msg, "sent" if result.ok else "failed")
 
     def _target(self) -> tuple[str | None, str | None, str | None]:
         """(토큰, chat_id, 문제). 허용한 알림 호스트가 아니면 문제를 돌려준다."""
-        secret = secretstore.telegram_load(self.cfg.telegram_path)
-        token, chat_id = secret.get("bot_token"), secret.get("chat_id")
-        if not token or not chat_id:
-            return None, None, "봇 토큰이나 chat_id가 없습니다"
-        parts = urlsplit(self.cfg.telegram_api_base)
-        official = parts.scheme == "https" and parts.hostname == "api.telegram.org"
-        local_test = self.cfg.allow_http and parts.hostname in ("127.0.0.1", "localhost")
-        if not (official or local_test):
-            return None, None, "허용하지 않는 알림 호스트"
-        return token, str(chat_id), None
+        if self.cfg.attached:
+            return None, None, "허브에 연결된 동안에는 허브에서 알립니다"
+        return telegram.check_target(self.cfg.telegram_path, self.cfg.telegram_api_base, self.cfg.allow_http)
 
     async def send(self, text: str, markup: dict | None = None) -> tuple[bool, str]:
         """한 번 보낸다. (성공 여부, 토큰 없는 설명)."""
@@ -358,45 +327,28 @@ class Notifier:
             return SendResult(False, f"내부 오류 {type(e).__name__}", "safe")
 
     async def _send_once(self, text: str, markup: dict | None) -> SendResult:
-        token, chat_id, problem = await asyncio.to_thread(self._target)
-        if problem:
-            return SendResult(False, problem)
-        base = self.cfg.telegram_api_base
         assert self._client is not None
-        head = f"[{PROGRAM_NAME}]"
-        if self.cfg.notify_label and text.startswith(head):
-            text = f"[{PROGRAM_NAME} · {self.cfg.notify_label}]" + text[len(head):]
-        payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-        if markup:
-            payload["reply_markup"] = markup
-        try:
-            resp = await httpread.aget(self._client, f"{base}/bot{token}/sendMessage", MAX_RESPONSE, method="POST",
-                                       json=payload)
-        except httpx.HTTPError as e:
-            retry = "safe" if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) else "uncertain"
-            # 예외 문장에는 주소가 들어갈 수 있어 형식 이름만 쓴다
-            return SendResult(False, f"요청 오류 {type(e).__name__}", retry)
-        status = resp.status_code
-        if status == 200:
-            return SendResult(True, "전송함")
-        detail = f"HTTP {status}"
-        if status == 429:
-            try:
-                seconds = resp.json()["parameters"]["retry_after"]
-            except (ValueError, KeyError, TypeError):
-                seconds = None
-            wait = min(seconds, 60) if type(seconds) is int and seconds >= 0 else None
-            return SendResult(False, detail, "safe", wait)
-        return SendResult(False, detail, "safe" if 500 <= status < 600 else None)
+        return await telegram.send_once(
+            self._client, telegram_path=self.cfg.telegram_path, api_base=self.cfg.telegram_api_base,
+            allow_http=self.cfg.allow_http, notify_label=self.cfg.notify_label, text=text, markup=markup,
+            target_fn=self._target, request_fn=httpread.aget,
+        )
 
     async def send_test(self) -> tuple[bool, str]:
         """이벤트 스위치와 중복 억제를 무시하고 한 번 보낸다."""
         return await self.send(f"[{PROGRAM_NAME}] 테스트 알림\n알림 설정이 동작합니다")
 
     # ---- 단추 누름 받기 ----
+    def button_owners(self) -> tuple[str, ...]:
+        """지금 누름을 받는 확장 이름만 돌려준다."""
+        return tuple(self._buttons)
+
     def set_button_handler(self, owner: str, handler: Callable[[str], str | None] | None) -> None:
         """확장이 단추 누름을 받기 시작하거나(처리 함수) 그만둔다(None). 누름은 처리 함수에 값만 넘기고, 돌려준 글로 답한다.
-        처리 함수는 작업 스레드에서 불린다. 받는 확장이 하나도 없으면 getUpdates를 돌지 않는다."""
+        처리 함수는 작업 스레드에서 불린다. 받는 확장이 하나도 없으면 getUpdates를 돌지 않는다.
+        단추를 꺼 둔 알림기는 등록을 받지 않는다: 받는 확장이 없으므로 알림에도 단추가 붙지 않는다."""
+        if self.buttons_off and handler is not None:
+            return
         if handler is None:
             self._buttons.pop(owner, None)
         else:
@@ -420,7 +372,7 @@ class Notifier:
     async def _poll(self) -> None:
         if self._poll_client is None:
             self._poll_client = httpx.AsyncClient(timeout=httpx.Timeout(POLL_TIMEOUT + 10, connect=5.0),
-                                                  follow_redirects=False)
+                                                  follow_redirects=False, cookies=httpread.stateless_cookies())
         offset = None
         state = None  # 마지막으로 로그에 남긴 상태(바뀔 때만 남긴다)
         while self._buttons:
@@ -493,5 +445,6 @@ class Notifier:
             pass
 
     def configured(self) -> dict[str, bool]:
-        secret = secretstore.telegram_load(self.cfg.telegram_path)
-        return {"bot_token": bool(secret.get("bot_token")), "chat_id": bool(secret.get("chat_id"))}
+        if self.cfg.attached:
+            return {"bot_token": False, "chat_id": False}
+        return telegram.configured(self.cfg.telegram_path)

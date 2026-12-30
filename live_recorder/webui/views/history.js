@@ -16,6 +16,7 @@ const openRows = new Set();
 const groupCheckCache = new Map();
 const groupCheckPending = new Set();
 const openMerges = new Set();
+const HELD_RECHECK_MS = 30000; // 지난 부분을 받는 방송은 이만큼 지나면 다시 확인한다
 
 // 한 줄은 KST 정오부터 다음 날 정오까지다. 줄의 시작 시각(UTC 밀리초)
 function rowStartOf(ms) {
@@ -46,6 +47,10 @@ function near(mediaIso, wallMs) {
 }
 
 function span(s, now) {
+  if (s.source === "past") { // 지난 부분은 나중에 받으므로 늘 방송 시각으로 놓는다
+    const a = Date.parse(s.first_media_time), b = Date.parse(s.last_media_time);
+    if (Number.isFinite(a) && Number.isFinite(b)) return [a, Math.max(a, b)];
+  }
   const wallStart = Date.parse(s.started_at);
   const start = near(s.first_media_time, wallStart);
   let end = s.ended_at ? near(s.last_media_time, Date.parse(s.ended_at)) : now;
@@ -62,7 +67,7 @@ function sessionSeconds(s, now) {
 // 같은 방송(방송 ID)에서 나뉜 세션을 묶어 앞 줄에 "끊겨 재접속", 뒤 줄에 "이어 받음"을 단다
 function pairMarks(sessions, now) {
   const groups = new Map();
-  for (const s of sessions) if (s.group != null) {
+  for (const s of sessions) if (s.group != null && s.source !== "past") { // 지난 부분은 끊긴 녹화가 아니다
     if (!groups.has(s.group)) groups.set(s.group, []);
     groups.get(s.group).push(s);
   }
@@ -146,7 +151,7 @@ function buildRunsStrip(firstSess, groupSessions, sig) {
   const byId = new Map(groupSessions.map((gs) => [gs.id, gs]));
   const hasMissing = (ids) => (ids || []).some((id) => (byId.get(id) || {}).file_exists === false);
   const cached = groupCheckCache.get(firstSess.group);
-  if (!cached || cached.sig !== sig) {
+  if (!cached || cached.sig !== sig || Date.now() > cached.until) {
     wrap.append(el("span", { class: "muted", text: "구간 확인 중" }));
     if (!groupCheckPending.has(firstSess.group)) {
       groupCheckPending.add(firstSess.group);
@@ -155,12 +160,12 @@ function buildRunsStrip(firstSess, groupSessions, sig) {
         channel_id: firstSess.channel_id,
         live_id: firstSess.live_id,
       }).then((check) => {
-        groupCheckCache.set(firstSess.group, { sig, check });
+        groupCheckCache.set(firstSess.group, { sig, check, until: check.held ? Date.now() + HELD_RECHECK_MS : Infinity });
       }).catch((e) => {
         groupCheckCache.set(firstSess.group, { sig, error: e.message || "구간 확인 실패" });
       }).finally(() => {
         groupCheckPending.delete(firstSess.group);
-        loadHistory();
+        if (currentView === "history" && !isInlineConfirmInside($("session-list"))) loadHistory(true);
       });
     }
     return wrap;
@@ -170,6 +175,10 @@ function buildRunsStrip(firstSess, groupSessions, sig) {
     return wrap;
   }
   const check = cached.check || {};
+  if (check.held) { // 지난 부분을 다 받을 때까지는 합치지 못한다
+    wrap.append(el("span", { class: "run-break gap", text: "지난 부분을 받은 뒤 합칠 수 있음", title: check.reason }));
+    return wrap;
+  }
   const runs = check.runs || [];
   const ignoredMissing = (check.ignored_session_ids || []).some((id) => (byId.get(id) || {}).file_exists === false);
   if (!runs.length && (check.excluded || []).length) {
@@ -243,6 +252,7 @@ function buildRunsStrip(firstSess, groupSessions, sig) {
 }
 
 function endLabel(s) {
+  if (s.source === "past") return "나중에 받음";
   return s.ended_at ? (END_LABELS[s.end_reason] || s.end_reason || "") : "녹화 중";
 }
 
@@ -310,6 +320,7 @@ function sessionRow(s, marks, now, mergeBySession) {
   const tags = el("span", { class: "tags" });
   if (!s.ended_at) tags.append(el("span", { class: "tag live", text: "녹화 중" }));
   if (s.file_exists === false) tags.append(el("span", { class: "tag missing", text: "파일 없음" }));
+  if (s.source === "past") tags.append(el("span", { class: "tag past", text: "지난 부분" }));
   if (mark && mark.after) tags.append(el("span", { class: "tag split", text: "이어 받음" }));
   if (mark && mark.before) tags.append(el("span", { class: "tag split", text: "끊겨 재접속" }));
   if (merge && MERGE_ACTIVE.has(merge.status)) {
@@ -332,12 +343,13 @@ function sessionRow(s, marks, now, mergeBySession) {
   ];
   if (s.file_exists === false) {
     let fstate = "파일 없음";
-    if (!viewOnly && s.deleted_in_app_at) fstate = `앱에서 지움 (${kstLabel(Date.parse(s.deleted_in_app_at))})`;
+    if (!viewOnly && s.archived_at) fstate = `아카이브로 옮김 (${kstLabel(Date.parse(s.archived_at))})`;
+    else if (!viewOnly && s.deleted_in_app_at) fstate = `앱에서 지움 (${kstLabel(Date.parse(s.deleted_in_app_at))})`;
     else if (!viewOnly && s.file_missing_at) fstate = `파일 없음 (${kstLabel(Date.parse(s.file_missing_at))} 확인)`;
     facts.splice(1, 0, ["파일 상태", fstate]);
   }
   // 타임머신이 없는 플랫폼의 기록에는 수신 방식(타임머신·일반)을 내지 않는다
-  if (s.timemachine !== false) facts.splice(1, 0, ["수신 방식", s.source === "timemachine" ? "타임머신" : s.source === "live" ? "일반" : "-"]);
+  if (s.timemachine !== false) facts.splice(1, 0, ["수신 방식", s.source === "timemachine" ? "타임머신" : s.source === "live" ? "일반" : s.source === "past" ? "지난 부분" : "-"]);
   // 이 파일에 받은 영상 코덱
   if (s.video_codec) facts.splice(1, 0, ["영상 코덱", { h264: "H.264", hevc: "HEVC", av1: "AV1", vp9: "VP9" }[s.video_codec] || s.video_codec]);
   if (!viewOnly && s.end_detail) facts.push(["종료 상세", s.end_detail]);
@@ -349,7 +361,7 @@ function sessionRow(s, marks, now, mergeBySession) {
   for (const [k, v] of facts) dl.append(el("dt", { text: k }), el("dd", { text: v }));
   const rowCls = ["srow", s.finalize_status === "failed" || s.end_reason === "error" ? "bad" : "", s.file_exists === false ? "missing" : ""].filter(Boolean).join(" ");
   const row = el("details", { class: rowCls, id: `sess-${s.id}` }, summary, dl);
-  if (!viewOnly && s.live_id && (!s.platform || s.platform === "chzzk") && VIEWS.chat?.openSession) {
+  if (!viewOnly && VIEWS.chat?.openSession && VIEWS.chat.canOpenSession?.(s)) {
     row.append(el("button", { type: "button", class: "btn", text: "이 방송의 채팅", onclick: () => VIEWS.chat.openSession(s.live_id) }));
   }
   if (openRows.has(s.id)) row.open = true;
@@ -379,7 +391,8 @@ function mergedRow(merge, groupSessions, now) {
   ];
   if (merge.file_exists === false) {
     let fstate = "파일 없음";
-    if (!viewOnly && merge.deleted_in_app_at) fstate = `앱에서 지움 (${kstLabel(Date.parse(merge.deleted_in_app_at))})`;
+    if (!viewOnly && merge.archived_at) fstate = `아카이브로 옮김 (${kstLabel(Date.parse(merge.archived_at))})`;
+    else if (!viewOnly && merge.deleted_in_app_at) fstate = `앱에서 지움 (${kstLabel(Date.parse(merge.deleted_in_app_at))})`;
     else if (!viewOnly && merge.file_missing_at) fstate = `파일 없음 (${kstLabel(Date.parse(merge.file_missing_at))} 확인)`;
     facts.splice(1, 0, ["파일 상태", fstate]);
   }
@@ -511,8 +524,11 @@ async function cleanMissingRecords() {
   }
 }
 
+let historySeq = 0;
+
 async function loadHistory(fromTick = false) {
-  if (fromTick && isInlineConfirmInside($("session-list"))) return;
+  if (fromTick && (currentView !== "history" || isInlineConfirmInside($("session-list")))) return;
+  const seq = ++historySeq;
   const cleanBtn = $("history-clean-missing");
   if (cleanBtn) cleanBtn.hidden = viewOnly;
   const now = Date.now();
@@ -527,7 +543,8 @@ async function loadHistory(fromTick = false) {
   try {
     if (!channels.length) await fetchChannels().catch(() => null);
     data = await api("GET", (viewOnly ? "/api/view/sessions?" : "/api/sessions?") + query);
-  } catch (e) { toast(e.message, true); return; }
+  } catch (e) { if (seq === historySeq) toast(e.message, true); return; }
+  if (seq !== historySeq || (fromTick && (currentView !== "history" || isInlineConfirmInside($("session-list"))))) return;
   showDisk(data.disk);
   const earliest = Date.parse(data.earliest);
   earliestMs = Number.isFinite(earliest) ? earliest : null;
@@ -610,4 +627,14 @@ function bindHistoryCommon() {
   if ($("history-clean-missing")) $("history-clean-missing").addEventListener("click", cleanMissingRecords);
 }
 
-registerView("history", { load: () => loadHistory(false), tick: () => loadHistory(true), bindCommon: bindHistoryCommon, ownsDisk: true });
+registerView("history", {
+  load: () => {
+    if (!viewOnly && $("merge-fragments-panel") && !$("view-files")) {
+      import(lrUrl("/static/views/fragments.js"))
+        .then(({ showFragmentCleanup }) => showFragmentCleanup($("view-history")))
+        .catch((e) => toast(e.message, true));
+    }
+    return loadHistory(false);
+  },
+  tick: () => loadHistory(true), bindCommon: bindHistoryCommon, ownsDisk: true,
+});

@@ -20,7 +20,8 @@ def serve(server) -> None:
     server.cime_channels = {}
     server.cime_status = {}  # 채널 ID → 상태 API가 낼 HTTP 상태(404·429·500 등)
     server.cime_page_broken = False
-    server.cime_live_id = {}  # 채널 ID → 방송 화면이 낼 방송 ID(바꿔 끼우기)
+    server.cime_live_id = {}  # 채널 ID → 방송 화면이 낼 방송 번호(바꿔 끼우기). None이면 번호를 내지 않는다
+    server.cime_opened_at = {}  # 채널 ID → 방송 시작 시각(바꿔 끼우기)
     server.cime_requests = []
     previous = server.extra_get
 
@@ -33,10 +34,12 @@ def serve(server) -> None:
             url = f"{server.base}/hls/{token}/live/master.m3u8"
         if info.get("adult") and auth != GOOD_AUTH:
             url = ""  # 로그인하지 않으면 연령 제한 방송의 주소가 비었다(실측)
-        live_id = server.cime_live_id.get(cid) or (b.live_id if b else "1")
-        return {"id": str(live_id), "title": b.title if b else "지난 방송", "state": "ACTIVE" if live else "INACTIVE",
-                "openedAt": "2026-11-14T03:00:00.000Z", "imageUrl": "https://streaming.cf.ci.me/ivs/thumb.jpg",
-                "playback": {"id": None, "url": url, "urlUhd": None, "isMultitrack": False}, "isAdult": bool(info.get("adult")),
+        live_id = server.cime_live_id.get(cid, b.live_id if b else "1")
+        # 객체의 id는 방송이 바뀌어도 그대로인 채널의 번호다. 방송 번호는 playback.liveStreamId다
+        return {"id": f"90{cid}", "title": b.title if b else "지난 방송", "state": "ACTIVE" if live else "INACTIVE",
+                "openedAt": server.cime_opened_at.get(cid, "2026-11-14T03:00:00.000Z"),
+                "imageUrl": "https://streaming.cf.ci.me/ivs/thumb.jpg",
+                "playback": {"id": None, "url": url, "urlUhd": None, "liveStreamId": live_id, "isMultitrack": False}, "isAdult": bool(info.get("adult")),
                 "viewAccess": None, "channel": {"id": cid, "slug": info["slug"], "name": info["name"], "isLive": live}}
 
     def page(slug: str, cookie: str | None) -> tuple[int, bytes]:

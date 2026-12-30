@@ -1,11 +1,11 @@
-# 설치 꾸러미 정의. 의존 묶음의 판은 requirements.txt와 같게 고정한다(시험이 견준다).
+# 설치 꾸러미 정의. 기본 의존 판은 requirements.txt, youtube 선택 의존 판은 requirements-youtube.txt와 같게 고정한다(시험이 견준다).
 [build-system]
 requires = ["setuptools>=80"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vod-recorder"
-version = "0.4.1"
+version = "0.5.0"
 description = "치지직·유튜브·씨미 실시간 녹화와 다시보기·영상 받기 도구"
 readme = "docs/INSTALL.md"
 requires-python = ">=3.13"
@@ -22,8 +22,12 @@ dependencies = [
     "httpx==0.28.1",
     "fastapi==0.162.4",
     "uvicorn==0.54.0",
-    "yt-dlp==2026.10.26",
-    "yt-dlp-ejs==0.8.0",
+]
+
+[project.optional-dependencies]
+youtube = [
+    "yt-dlp==2026.12.12",
+    "yt-dlp-ejs==0.9.0",
     "deno==2.9.8",
 ]
 
@@ -37,3 +41,20 @@ namespaces = true
 [tool.setuptools.package-data]
 # 화면 파일, 확장의 화면 조각과 정적 파일, 안내 글
 "*" = ["*.html", "*.js", "*.css", "*.md", "*.svg", "*.png", "*.webp", "*.ico", "*.json"]
+
+# 형 검사(mypy). 허브·플랫폼 접점과 역할처럼 새로 짠 모듈만 엄격하게 본다. 그 모듈이 불러오는 나머지 코드는 따라가되
+# 오류를 내지 않는다. 엄격하게 볼 파일은 늘리기만 한다
+[tool.mypy]
+files = [
+    "live_recorder/core/link.py",
+    "live_recorder/core/pathguard.py",
+    "live_recorder/core/roles.py",
+    "live_recorder/core/installed.py",
+    "live_recorder/hub",
+    "live_recorder/instance",
+    "live_recorder/splitmigrate",
+    "live_recorder/streaming.py",
+]
+strict = true
+follow_imports = "silent"
+warn_unused_configs = true

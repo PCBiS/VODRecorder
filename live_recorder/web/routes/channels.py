@@ -9,8 +9,10 @@ from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 
 from ...core import gate as gate_mod
 from ...core import store as st
+from ...instance import scope
 from ...platforms import registry
 from ...platforms.base import ChannelLookupNeeded
+from ...recording.finalize import session_output_problem
 from ..auth import Strict
 
 if TYPE_CHECKING:
@@ -59,7 +61,7 @@ def coarse_error(text: str) -> str:
     """보기 전용 화면의 오류 사유. 문장 대신 종류만 준다(문장에 경로가 들어갈 수 있다)."""
     if text.startswith("디스크 여유 부족"):
         return "디스크 여유 부족"
-    if "start_failed" in text or "재생 정보" in text:
+    if "start_failed" in text or "재생 정보" in text or "재생 주소" in text:
         return "녹화 시작 실패"
     return "녹화 실패"
 
@@ -81,12 +83,24 @@ def needs_lookup(platform, text: str) -> bool:
 def platform_info(platform) -> dict[str, Any]:
     spec = platform.credential_spec
     return {"id": platform.id, "name": platform.name,
-            "features": {"timemachine": platform.features.timemachine, "rewind": platform.features.rewind},
+            "features": {"timemachine": platform.features.timemachine, "rewind": platform.features.rewind,
+                         **({"past_segments": True} if platform.features.past_segments else {})},
+            **({"past_fill_notice": platform.past_fill_notice, "past_start_notice": platform.past_start_notice}
+               if platform.features.past_segments else {}),
             "live_rewind": platform.features.live_rewind, "min_check_interval": platform.min_check_interval,
             "channel_hint": platform.channel_hint, "channel_rule": platform.channel_rule,
             "credentials": {"names": list(spec.names), "title": spec.title, "help": spec.help,
                             "checkable": spec.checkable, "kind": spec.kind, "max_bytes": spec.max_bytes,
                             "summary": spec.summary}}
+
+
+HUB_ONLY = "플랫폼 켜기·끄기는 허브의 플랫폼 목록에서 해 주십시오"
+
+
+def _hub_only() -> None:
+    """허브에 물린 플랫폼은 켜기·끄기를 직접 받지 않는다(허브의 고르기가 정본이다)."""
+    if scope.attached():
+        raise HTTPException(409, HUB_ONLY)
 
 
 def build(ctx: "WebContext") -> APIRouter:
@@ -124,7 +138,8 @@ def build(ctx: "WebContext") -> APIRouter:
         out = []
         for p in registry.all_platforms():
             info = platform_info(p)
-            info["gate"] = await ctx.db(engine.gate_info, p.id)  # 스캔 주기·채널 사이 간격·한 바퀴
+            if not scope.attached() or (engine.link_allows_recording() and engine._platform_on(p, enabled, disabled)):
+                info["gate"] = await ctx.db(engine.gate_info, p.id)  # 스캔 주기·채널 사이 간격·한 바퀴
             info["gate_warning"] = gate_mod.WARNING
             if p.opt_in:
                 # 꺼져 있어도 알린다(화면이 켜기 단추를 보인다). 고지 문장은 도구를 불러오지 않고 만든다
@@ -140,7 +155,7 @@ def build(ctx: "WebContext") -> APIRouter:
             else:
                 info.update(opt_in=False, opt_out=False, enabled=True, disable_blocked=None)
             out.append(info)
-        return {"platforms": out, "default": registry.DEFAULT}
+        return {"platforms": out, "default": registry.default_id()}
 
     @r.put("/api/platforms/{platform_id}/gate")
     async def platform_gate(platform_id: str, body: GateBody):
@@ -157,10 +172,12 @@ def build(ctx: "WebContext") -> APIRouter:
     async def platform_enable(platform_id: str, body: PlatformEnable = Body(default_factory=PlatformEnable)):
         """켜야 쓰는 플랫폼은 고지에 동의(agree)해야 한다. 자체 점검을 통과하면 바로 켜진다."""
         platform = ctx.need_platform(platform_id)
+        _hub_only()
         if platform.opt_in and not body.agree:
             raise HTTPException(422, "고지에 동의해야 켤 수 있습니다")
         try:
-            await engine.enable_platform(platform.id)
+            async with engine.platform_selection_lock:
+                await engine.enable_platform(platform.id)
         except PermissionError as e:
             raise HTTPException(403, str(e)[:200]) from None
         except ValueError as e:
@@ -171,11 +188,19 @@ def build(ctx: "WebContext") -> APIRouter:
     async def platform_disable(platform_id: str):
         """녹화 중인 채널이 있으면 409. 끄면 바로 먹는다."""
         platform = ctx.need_platform(platform_id)
+        _hub_only()
         try:
-            await engine.disable_platform(platform.id)
+            async with engine.platform_selection_lock:
+                await engine.disable_platform(platform.id)
         except ValueError as e:
             raise HTTPException(409, str(e)[:300]) from None
         return {"platform": platform.id, "enabled": False}
+
+    def outside_folder() -> dict[str, int]:
+        """저장 폴더가 이 플랫폼의 폴더 밖이라 녹화하지 않는 채널과, 파일이 밖에 있어 닫지 못하고 남은 녹화 기록의 수."""
+        root = ctx.cfg.record_root
+        return {"channels": sum(st.output_dir_problem(root, ch.output_dir) is not None for ch in engine.store.list_channels()),
+                "sessions": sum(session_output_problem(root, s) is not None for s in engine.store.open_sessions())}
 
     @r.get("/api/channels")
     async def channels():
@@ -192,7 +217,10 @@ def build(ctx: "WebContext") -> APIRouter:
                 info = await ctx.db(ctx.extensions.channel_info, row)
                 if info:
                     row["ext"] = info
-        return {"channels": rows, "disk": await ctx.disk_info(), "gates": gates}
+        data = {"channels": rows, "disk": await ctx.disk_info(), "gates": gates}
+        if scope.platform() is not None:
+            data["outside"] = await ctx.db(outside_folder)
+        return data
 
     @r.post("/api/channels/resolve")
     async def channel_resolve(body: ChannelResolve):
@@ -241,5 +269,13 @@ def build(ctx: "WebContext") -> APIRouter:
     @r.post("/api/channels/{channel_id}/stop")
     async def channel_stop(channel_id: str, platform: str | None = None):
         return {"result": await engine.manual_stop(ctx.need_channel_id(channel_id, platform), platform)}
+
+    @r.post("/api/channels/{channel_id}/past/stop")
+    async def channel_past_stop(channel_id: str, platform: str | None = None):
+        """방송 처음부터 녹화의 지난 부분을 그만 받습니다. 받은 데까지는 파일로 남깁니다. 실시간 녹화는 계속합니다."""
+        ch = await ctx.db(engine.store.get_channel, ctx.need_channel_id(channel_id, platform), platform)
+        if ch is None:
+            raise HTTPException(404, "없는 채널")
+        return {"result": await engine.stop_past(ch.platform, ch.channel_id)}
 
     return r

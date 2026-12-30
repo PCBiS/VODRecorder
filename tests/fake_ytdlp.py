@@ -122,10 +122,12 @@ def serve(server, handles: dict[str, tuple[str, str]] | None = None) -> list[dic
             return {"kind": "offline", "message": "ERROR: The channel is not currently live"}
         token = server._new_token(b)
         master = f"{server.base}/hls/{token}/live/master.m3u8"
-        formats = [{"format_id": str(h), "height": h, "fps": 30.0, "tbr": tbr, "vcodec": "avc1", "acodec": "none",
+        acodec = "none" if server.split is not None else "mp4a"
+        formats = [{"format_id": str(h), "height": h, "fps": 30.0, "tbr": tbr, "vcodec": "avc1", "acodec": acodec,
                     "protocol": "m3u8_native", "manifest_url": master} for h, tbr in ((720, 3192.0), (1080, 8384.0))]
-        formats.append({"format_id": "a", "height": None, "vcodec": "none", "acodec": "mp4a", "protocol": "m3u8_native",
-                        "manifest_url": master})
+        if server.split is not None:
+            formats.append({"format_id": "a", "height": None, "vcodec": "none", "acodec": "mp4a", "protocol": "m3u8_native",
+                            "manifest_url": master})
         return {"kind": "ok", "info": {"id": video_id(b.live_id), "title": b.title, "is_live": True, "live_status": "is_live",
                                        "release_timestamp": b.open_date.timestamp(), "age_limit": 18 if b.adult else 0,
                                        "thumbnail": "https://i.ytimg.com/vi/x/hqdefault_live.jpg", "channel_id": cid,

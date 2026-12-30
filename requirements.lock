@@ -1,11 +1,13 @@
-# 이미지에 까는 Python 묶음 전체(하위 의존성 포함)의 판과 SHA-256. 손으로 고치지 않는다.
-# 최상위 판은 requirements.txt가 정본이고, 이 파일은 그 판에 맞춰 만든다(tests/test_install.py가 견준다).
+# 이미지에 까는 Python 기본 묶음(하위 의존성 포함)의 판과 SHA-256. 손으로 고치지 않는다.
+# 최상위 판은 requirements.txt가 정본이고, 이 파일은 그 판에 맞춰 만든다(tests/common/test_install.py가 견준다).
+# 유튜브 도구 세 개(yt-dlp, yt-dlp-ejs, deno)는 requirements-youtube.lock으로 따로 떼었다.
 # Dockerfile은 이 파일로 `pip install --require-hashes --no-deps`를 한다. 해시가 다르거나 빠진 묶음이 있으면 빌드가 멈춘다.
 # 해시는 모든 배포 파일(x86_64·aarch64 휠 포함)을 담는다.
 # 다시 만들기(requirements.txt를 바꾼 뒤):
 #   uv pip compile requirements.txt --universal --python-version 3.15 --generate-hashes --no-header --no-annotate -o requirements.lock
 #   이어서 이 머리말을 다시 붙인다. 하위 판을 지금 판에 묶어 두려면 -c <이전 판 목록>을 더한다.
-# 2026-12-02: 그때 쓰던 이미지에 깔린 판 그대로 만들었다(uv 0.13.12).
+# 2026-12-02: 그때 쓰던 이미지에 깔린 판 그대로 만들었다(uv 0.13.12). 유튜브 세 개는 2026-12-25에 requirements-youtube.lock으로 옮겼다.
+# 그 뒤에 판을 올린 묶음은 위 명령으로 그 묶음만 바꿔 다시 만들었다.
 annotated-doc==0.0.7 \
     --hash=sha256:0a30ef8f5322a4173720ae6712dc9a5e58f5a19868f3f167b4b5778db066c2b5 \
     --hash=sha256:6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6
@@ -21,13 +23,6 @@ certifi==2026.11.20 \
 click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 \
     --hash=sha256:9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4
-deno==2.9.8 \
-    --hash=sha256:338245af268724ae55ebebdb81270a0553b665affde8bdd80b01b8f1c07c7163 \
-    --hash=sha256:3e286918a36f436134336c5c6ef37dfe3a27f16ea22cd6af452ab7daa4ef1da4 \
-    --hash=sha256:60dd97e612b8bab67c8080712646a821071e3809909489f853763cea19617700 \
-    --hash=sha256:b1d1318e7deda8efd593aefa8b565a827fe71cf83aeff09d3a5ceb047444ca18 \
-    --hash=sha256:b82eac91d3e3f6fe37d94a12f833550e05029274cb9020b1e3f0f61e1678dc24 \
-    --hash=sha256:f050f14d259f1e6f39a86aa8dd85f787df2311fc8ceb0be57485a127567ae137
 fastapi==0.162.4 \
     --hash=sha256:4abdb1ef367090678d8bc664631df432ae7a1bfe7709c37547d3606e667650e3 \
     --hash=sha256:f093bc306d3958278d30ffd14f3834ca3d9b144fbb898ab5c9b652cf6e75f869
@@ -190,9 +185,9 @@ pydantic-core==2.50.5 \
     --hash=sha256:f8fd7e9c44bb4c9214d41c3bef79cba5a513b29c3bcbfdaaf0440ca6f5fb65ea \
     --hash=sha256:fa66340c6d3e08a276803812e7665312dfc75dd24eedfa8e09f18a0f8e3e0e8f \
     --hash=sha256:feb8c87dbc4684777ddafbf37c922d9e2748272ba61e362ebf85db73ebda6234
-starlette==1.10.0 \
-    --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4 \
-    --hash=sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b
+starlette==1.11.2 \
+    --hash=sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc \
+    --hash=sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
@@ -202,9 +197,3 @@ typing-inspection==0.4.5 \
 uvicorn==0.54.0 \
     --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf \
     --hash=sha256:a2e33cbfaa0306f8e6b0c13e0cb89d7d7a2da3e62b90c66e18c33d9807b28620
-yt-dlp==2026.10.26 \
-    --hash=sha256:a05c5b5d8562f7e8a62f5334348b406af4930d56d3a65f8021d14af0e22339ae \
-    --hash=sha256:abe5c6b94c3b2f0560500add1c42e0a97641752743a5b65588ac2007a6e23eb6
-yt-dlp-ejs==0.8.0 \
-    --hash=sha256:79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f4bdb4 \
-    --hash=sha256:d5fa1639f63b5c4af8d932495f60689d5370f1a095782c944f7f62a303eb104e

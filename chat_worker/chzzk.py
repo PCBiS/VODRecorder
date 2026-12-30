@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
+from . import __version__
 from .archive import Broadcast, KST, obj
 
 
@@ -34,7 +35,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def fetch(url, cookie=None):
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    opener.addheaders = [("User-Agent", "VODRecorder-Chat/0.4.1"), ("Accept", "application/json")]
+    opener.addheaders = [("User-Agent", f"VODRecorder-Chat/{__version__}"), ("Accept", "application/json")]
     if cookie:
         opener.addheaders.append(("Cookie", cookie))
     try:

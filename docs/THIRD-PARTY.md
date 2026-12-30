@@ -48,7 +48,8 @@
 |---|---|---|
 | Google Chrome | 작업기 이미지 | Google Chrome 서비스 약관. **재배포할 수 없습니다.** 빌드할 때 Google 저장소에서 받습니다 |
 | 시청 핵심 소스 | `vendor/chzzk-log-ssalmuk/`, 이미지의 `/opt/ssalmuk/lib/chzzk_log_ssalmuk` | [MIT](../vendor/chzzk-log-ssalmuk/LICENSE). 이미지의 `/usr/share/licenses/chzzk-log-ssalmuk/`에도 있습니다 |
-| Playwright(파이썬) | 작업기 이미지 | Apache-2.0. 꾸러미에 든 Node.js와 드라이버의 고지는 꾸러미 안에 있습니다 |
+| Playwright(파이썬) | 작업기 이미지 | Apache-2.0. 드라이버의 고지는 꾸러미 안에 있습니다 |
+| Node.js | 작업기 이미지 | MIT와 포함된 구성요소의 라이선스. [공식 배포본](https://nodejs.org/en/blog/release/v26.15.1)의 고지는 이미지의 `/usr/share/licenses/nodejs/LICENSE`에 있습니다 |
 | greenlet | 작업기 이미지 | MIT, PSF-2.0 |
 | Xvfb, PulseAudio, tini, Noto CJK 글꼴 | 작업기 이미지 | Debian 꾸러미. 각 고지는 이미지의 `/usr/share/doc/<패키지>/copyright` |
 | Squid | 프록시 이미지 | GPL 2 이상. Debian 꾸러미 |
@@ -56,7 +57,7 @@
 
 ## 기반 이미지 (Debian, Python)
 
-이미지는 Docker 공식 이미지 `python:3.15.2-slim-trixie`를 바탕으로 합니다. 여기에는 Debian 13의 기본 패키지(GNU C 라이브러리, coreutils, bash, OpenSSL, zlib 등)와 CPython이 들어 있습니다. 이미지를 만들 때 `apt-get upgrade`로 그 시점까지 나온 Debian 보안 갱신을 받습니다.
+이미지는 Docker 공식 이미지 `python:3.15.3-slim-trixie`를 바탕으로 합니다. 여기에는 Debian 13의 기본 패키지(GNU C 라이브러리, coreutils, bash, OpenSSL, zlib 등)와 CPython이 들어 있습니다. 이미지를 만들 때 `apt-get upgrade`로 그 시점까지 나온 Debian 보안 갱신을 받습니다.
 
 - 패키지마다 라이선스가 다릅니다(GPL, LGPL, BSD, Apache-2.0 등). 패키지별 저작권과 라이선스 고지는 이미지 안의 `/usr/share/doc/<패키지>/copyright`에 있습니다.
 - 소스는 Debian이 제공합니다: <https://sources.debian.org>. 이미지에 든 패키지 목록과 판은 `docker run --rm --entrypoint dpkg <이미지> -l`로 볼 수 있습니다.
@@ -73,9 +74,9 @@
 | Starlette, Uvicorn, httpx, httpcore, click, idna | BSD-3-Clause |
 | typing_extensions | PSF-2.0 |
 | certifi | MPL-2.0 |
-| yt-dlp | Unlicense |
-| yt-dlp-ejs | Unlicense, MIT, ISC |
-| deno (PyPI 꾸러미에 든 Deno 실행 파일) | MIT. Deno가 포함하는 구성요소(V8 등)는 각자의 라이선스 |
+| yt-dlp (유튜브 포함 이미지·`[youtube]` 선택 설치) | Unlicense |
+| yt-dlp-ejs (유튜브 포함 이미지·`[youtube]` 선택 설치) | Unlicense, MIT, ISC |
+| deno (PyPI 꾸러미에 든 Deno 실행 파일, 유튜브 포함 이미지·`[youtube]` 선택 설치) | MIT. Deno가 포함하는 구성요소(V8 등)는 각자의 라이선스 |
 
 정확한 목록과 판은 `docker run --rm --entrypoint /opt/venv/bin/pip <이미지> list`로 볼 수 있습니다.
 

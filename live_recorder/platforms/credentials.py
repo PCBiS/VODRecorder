@@ -1,7 +1,7 @@
 """플랫폼별 자격 저장소. 권한 0600인 플랫폼별 파일에만 둔다.
 
-파일은 `<데이터 폴더>/secrets/<플랫폼 ID>-cookies.json`이다. 예전 쿠키 파일(같은 폴더의 기본 플랫폼 파일)은
-이름이 같아서 그대로 기본 플랫폼의 몫으로 읽힌다.
+파일은 `<데이터 폴더>/secrets/<플랫폼 ID>-cookies.json`이다. 플랫폼 역할에서는 `<데이터 폴더>/<플랫폼 ID>/secrets/cookies.json`이다.
+예전 쿠키 파일(같은 폴더의 기본 플랫폼 파일)은 이름이 같아서 그대로 기본 플랫폼의 몫으로 읽힌다.
 """
 
 from __future__ import annotations
@@ -11,11 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from ..core import secretstore
+from ..instance import scope
 from . import registry
 
 
 def path(cfg: Any, platform_id: str | None = None) -> Path:
-    return cfg.data_dir / "secrets" / f"{platform_id or registry.DEFAULT}-cookies.json"
+    pid = scope.select(platform_id, registry.DEFAULT)
+    if hasattr(cfg, "cookie_path"):
+        return cfg.cookie_path(pid)
+    return cfg.data_dir / "secrets" / f"{pid}-cookies.json"
 
 
 def names(platform_id: str | None = None) -> tuple[str, ...]:

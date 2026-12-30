@@ -1,4 +1,4 @@
-"""녹화기 쪽 대기열 클라이언트 시험: 작업기가 쓴 파일을 믿지 않는지. tests/test_reencode.py가 부른다.
+"""녹화기 쪽 대기열 클라이언트 시험: 작업기가 쓴 파일을 믿지 않는지. tests/common/test_reencode.py가 부른다.
 x264·x265가 든 FFmpeg가 필요하다(REENCODE_TEST_FFMPEG·REENCODE_TEST_FFPROBE).
 
 python tests/reencode_checks/client_check.py <빈 폴더> [옛 확장 자료 폴더(읽기 전용)]
@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from live_recorder.ext.reencode.client import Client, JobError, check_template
+from live_recorder.postproc.client import Client, JobError, check_template
 from reencode_worker import media
 from reencode_worker.protocol import STAGING_NAME, ProtocolError, check_request, ensure_dirs, key, read_json, write_json
 

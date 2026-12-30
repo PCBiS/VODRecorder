@@ -6,6 +6,7 @@
 줄의 순서:
 - FRONT(앞줄): 녹화 중인 방송의 주소 갱신, 끊긴 뒤 같은 방송에 다시 붙기 위한 확인, "지금 확인", 채널 추가 때의 조회,
   같은 채널의 이어지는 요청(빠른 재확인, 짧은 재조회). 간격의 3분의 1(최소 1초)만 지킨다
+- USER: 사람이 화면에서 눌러 답을 기다리는 조회. 앞줄과 같은 간격으로 감시보다 먼저 나가지만 멈춘 동안에는 나가지 않는다
 - WATCH: 감시 확인
 - EXTRA: 같은 플랫폼의 다른 기능(목록 수집, 분석). 감시 뒤에 서고 각자의 더 긴 간격도 지킨다
 
@@ -24,8 +25,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-FRONT, WATCH, EXTRA = 0, 1, 2
-RANK_NAMES = {FRONT: "front", WATCH: "watch", EXTRA: "extra"}
+FRONT, WATCH, EXTRA, USER = 0, 1, 2, 3  # 값은 이름일 뿐이다. 서는 순서는 ORDER가 정한다
+RANK_NAMES = {FRONT: "front", USER: "user", WATCH: "watch", EXTRA: "extra"}
+ORDER = {FRONT: 0, USER: 1, WATCH: 2, EXTRA: 3}
 # 플랫폼마다 둘: 스캔 주기(한 바퀴를 시작하는 간격)와 채널 사이 간격(요청 사이 간격)
 DEFAULT_SCAN, SCAN_RANGE, SCAN_WARN_AT_OR_BELOW = 60.0, (10.0, 3600.0), 30.0
 DEFAULT_GAP, GAP_RANGE, GAP_WARN_BELOW = 15.0, (1.0, 600.0), 5.0  # 기본 15초, 경고는 5초 미만
@@ -122,7 +124,7 @@ class Gate:
 
     def _gap(self, w: _Waiter) -> float:
         interval = max(0.0, float(self.interval()))
-        if w.rank == FRONT:
+        if w.rank in (FRONT, USER):
             return max(self.front_floor, interval / 3.0) if interval > 0 else 0.0
         gap = interval * (1.0 + 0.1 * w.jitter)
         return max(gap, w.min_gap)
@@ -145,7 +147,7 @@ class Gate:
             if self.paused() and self.pause_until is not None and now < self.pause_until:
                 return self.pause_until - now
             return None
-        head = min(eligible, key=lambda w: (w.rank, w.seq))
+        head = min(eligible, key=lambda w: (ORDER[w.rank], w.seq))
         if head is not me:
             return None
         start = (self._last_end + self._gap(me)) if self._last_end is not None else now

@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import re
 import string
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..platforms import registry
+from .pathguard import Busy, Reservation
 
 KST = timezone(timedelta(hours=9), "KST")
 
@@ -171,7 +173,7 @@ def token_values(*, title: str, channel_name: str, quality: str, frame_rate: str
         "broadcast_time": fmt_compact(broadcast_start),
         "start_time": broadcast_start.astimezone(KST).strftime("%Y-%m-%d"),
         "channel_name": sanitize(channel_name),
-        "platform": sanitize(platform or registry.DEFAULT),
+        "platform": sanitize(platform or registry.default_id()),
         "safe_live_title": sanitize(title),
         "record_quality": sanitize(quality),
         "frame_rate": sanitize(frame_rate),
@@ -226,19 +228,45 @@ def render(
     return stem + ext
 
 
-def unique_path(folder: Path, name: str) -> Path:
-    """같은 이름(완성본·녹화 중·남겨 둔 원본)이 있으면 ` (1)`, ` (2)`를 붙인다."""
+def unique_path(folder: Path, name: str, *, extra_dirs: Iterable[Path] = (),
+                reservation: Reservation | None = None) -> Path:
+    """원본 목록만 밖에서 읽고, 이름을 고를 때 현재 파일과 잡힌 자리를 다시 본다."""
+    try:
+        originals = {p.name.split(".raw.", 1)[0] for p in folder.iterdir() if ".raw." in p.name}
+    except OSError:
+        originals = set()
+
+    def select(busy: Busy) -> tuple[Path, ...]:
+        final = _unique(folder, name, extra_dirs, originals, busy)
+        part = Path(str(final) + PART_SUFFIX)
+        return final, part, audio_part(part)
+
+    if reservation is not None:
+        return reservation.choose(select)
+    return select(lambda _: False)[0]
+
+
+def _unique(folder: Path, name: str, extra_dirs: Iterable[Path], originals: set[str], busy: Busy) -> Path:
     stem, ext = os.path.splitext(name)
+    extras = tuple(extra_dirs)
     n = 0
     while True:
         cand_stem = stem if n == 0 else f"{stem} ({n})"
         cand = folder / (cand_stem + ext)
-        clash = cand.exists() or Path(str(cand) + PART_SUFFIX).exists()
-        if not clash:
-            try:
-                clash = any(p.name.startswith(cand_stem + ".raw.") for p in folder.glob(glob_escape(cand_stem) + ".raw.*"))
-            except OSError:
-                clash = False
+        part = Path(str(cand) + PART_SUFFIX)
+        clash = cand_stem in originals or any(
+            p.exists() or busy(p) for p in (cand, part, audio_part(part),
+                                           folder / (cand_stem + ".raw.ts"), folder / (cand_stem + ".raw.mp4"))
+        )
+        if not clash and extras:
+            cand_name = cand_stem + ext
+            for extra in extras:
+                try:
+                    os.lstat(extra / cand_name)
+                except OSError:
+                    continue
+                clash = True
+                break
         if not clash:
             return cand
         n += 1

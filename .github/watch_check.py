@@ -17,6 +17,8 @@ import urllib.request
 
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.watch.yaml"]
 BASE = "http://127.0.0.1:8080"
+CHZZK = "/p/chzzk"                              # 치지직 화면과 API는 허브의 이 주소 아래에 있다
+UP = ("hub", "chzzk", "ssalmuk-proxy", "ssalmuk-worker")  # 시청에 필요한 것만 띄운다
 NAME = "chzzk_log_ssalmuk"
 bad = []
 
@@ -70,7 +72,7 @@ def direct(h, p):
         return "open"
     except Exception as e:
         return type(e).__name__
-out["direct"] = {f"{h}:{p}": direct(h, p) for h, p in [("1.1.1.1", 443), ("172.17.0.1", 22), ("172.17.0.1", 80), ("vodrecorder", 8080)]}
+out["direct"] = {f"{h}:{p}": direct(h, p) for h, p in [("1.1.1.1", 443), ("172.17.0.1", 22), ("172.17.0.1", 80), ("hub", 8080), ("chzzk", 8080)]}
 print(json.dumps(out))
 """
 
@@ -98,12 +100,19 @@ def queue_files():
 
 
 def main():
+    names = ("hub", "chzzk", "youtube", "cime")
+    # compose는 빌드할 때도 이 값을 찾는다
+    if not os.path.exists(".env"):
+        with open(os.open(".env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.writelines(f"LINK_SECRET_{n.upper()}={os.urandom(32).hex()}\n" for n in names[1:])
     if "--skip-build" not in sys.argv:
         run([*COMPOSE, "build", "--pull", "--build-arg", f"REFRESH={int(time.time())}", "ssalmuk-worker", "ssalmuk-proxy"])
     sudo = [] if os.getuid() == 0 else ["sudo"]
-    for d in ("data", "logs", "recordings", "watchq", "watch-data"):
+    for d in [f"vodrecorder/{kind}/{n}" for kind in ("data", "logs") for n in names] + [f"recordings/{n}" for n in names[1:]]:
+        os.makedirs(d, exist_ok=True)
+    for d in ("watchq", "watch-data"):
         os.makedirs(d, mode=0o700, exist_ok=True)
-        run([*sudo, "chown", "10001:10001", d])
+    run([*sudo, "chown", "-R", "10001:10001", "vodrecorder", "recordings", "watchq", "watch-data"])
     check = run([*COMPOSE, "run", "--rm", "--no-deps", "--entrypoint", "tini -- python -m ssalmuk_worker.selfcheck", "ssalmuk-worker"],
                 check=False)
     try:
@@ -112,11 +121,11 @@ def main():
         raise SystemExit(f"자체 점검 출력이 없습니다\n{check.stdout[-2000:]}\n{check.stderr[-2000:]}")
     ok("자체 점검(샌드박스·권한·쓰기 경로·프록시 환경)", doc.get("pass") is True, f"{doc.get('fail')} {doc.get('sandbox')} {doc.get('chrome')}")
 
-    run([*COMPOSE, "up", "-d"])
-    ids = {s: run([*COMPOSE, "ps", "-q", s]).stdout.strip() for s in ("vodrecorder", "ssalmuk-worker", "ssalmuk-proxy")}
+    run([*COMPOSE, "up", "-d", *UP])
+    ids = {s: run([*COMPOSE, "ps", "-q", s]).stdout.strip() for s in UP}
     health = lambda: {s: run(["docker", "inspect", "-f", "{{.State.Health.Status}}", i]).stdout.strip() for s, i in ids.items()}  # noqa: E731
     wait("컨테이너 상태", lambda: set(health().values()) == {"healthy"}, 150)
-    ok("컨테이너 셋 모두 healthy", set(health().values()) == {"healthy"}, health())
+    ok("컨테이너 넷 모두 healthy", set(health().values()) == {"healthy"}, health())
     caps = worker_py("print(' '.join(l.split()[1] for l in open('/proc/1/status') if l.startswith(('CapEff', 'CapBnd', 'NoNewPrivs'))))")
     ok("작업기 권한 0, no-new-privileges", caps == "0000000000000000 0000000000000000 1", caps)
 
@@ -127,38 +136,43 @@ def main():
     ok("프록시 없이는 아무 데도 닿지 않음", "open" not in direct.values(), direct)
 
     web = Web()
-    wait("녹화기 응답", lambda: web.call("GET", "/api/mode")[0] == 200, 60)
-    code = run([*COMPOSE, "exec", "-T", "vodrecorder", "python", "-m", "live_recorder", "account", "setup-code"]).stdout.split()[-1]
+    wait("허브 응답", lambda: web.call("GET", "/api/mode")[0] == 200, 60)
+    code = run([*COMPOSE, "exec", "-T", "hub", "python", "-m", "live_recorder", "account", "setup-code"]).stdout.split()[-1]
     pw = os.urandom(12).hex() + "Aa1!"
     st, _ = web.call("POST", "/api/setup", {"code": code, "username": "checker", "password": pw, "password_confirm": pw})
     ok("관리자 계정 만들기", st == 201, st)
     web.csrf = web.call("GET", "/api/session")[1]["csrf"]
-    rows = {e["name"]: e for e in web.call("GET", "/api/extensions")[1]["extensions"]}
+
+    def chzzk_open():
+        return web.call("GET", CHZZK + "/api/channels")[0] == 200
+
+    # 플랫폼이 허브에 한 번 연결된 뒤에야 켤 수 있다
+    turned = wait("치지직 켜기", lambda: web.call("POST", "/api/platforms/chzzk/enable", {"agree": True})[0] == 200, 60)
+    ok("치지직 켜기", turned and wait("치지직 열림", chzzk_open, 60))
+    rows = {e["name"]: e for e in web.call("GET", CHZZK + "/api/extensions")[1]["extensions"]}
     ok("시청 확장이 목록에 있고 꺼져 있음", NAME in rows and not rows[NAME].get("enabled") and not rows[NAME].get("active"), rows.get(NAME))
     before = queue_files()
     ok("꺼진 동안 설정·쿠키를 보내지 않음", not {"config.json", "cookie.inbox", "busy.json"} & set(before), before)
-    ok("꺼진 동안 시청 API가 없음", web.call("GET", "/api/watch/state")[0] == 404)
+    ok("꺼진 동안 시청 API가 없음", web.call("GET", CHZZK + "/api/watch/state")[0] == 404)
     chrome = "import os; print(sum(b'chrome' in open(f'/proc/{p}/cmdline','rb').read().split(b'\\0')[0] for p in os.listdir('/proc') if p.isdigit()))"
     ok("꺼진 동안 Chrome이 돌지 않음", worker_py(chrome) == "0")
 
     enabled = [n for n, e in rows.items() if e.get("enabled")]
     for on in (True, False):
-        st, _ = web.call("PUT", "/api/extensions", {"enabled": enabled + ([NAME] if on else [])})
+        st, _ = web.call("PUT", CHZZK + "/api/extensions", {"enabled": enabled + ([NAME] if on else [])})
         ok(f"확장 {'켜기' if on else '끄기'} 저장", st == 200, st)
-        run([*COMPOSE, "restart", "vodrecorder"])
-        wait("녹화기 다시 뜸", lambda: web.call("GET", "/api/mode")[0] == 200, 90)
-        st, _ = web.call("POST", "/api/login", {"username": "checker", "password": pw})
-        web.csrf = web.call("GET", "/api/session")[1]["csrf"]
+        run([*COMPOSE, "restart", "chzzk"])
+        wait("치지직 다시 뜸", chzzk_open, 90)
         if on:
             def linked():
-                s, d = web.call("GET", "/api/watch/state")
+                s, d = web.call("GET", CHZZK + "/api/watch/state")
                 return d if s == 200 and d["link"]["state"] == "ok" and (d.get("config") or {}).get("applied_rev") else None
             d = wait("작업기 연결", linked, 60)
             ok("작업기와 연결되고 설정이 전달됨", d is not None, d and {"link": d["link"]["state"], "worker": d["worker"] and d["worker"].get("worker"),
                                                                         "state": (d.get("status") or {}).get("state")})
             ok("로그인이 없으면 시청하지 않음", worker_py(chrome) == "0")
         else:
-            ok("끄면 시청 API가 없음", web.call("GET", "/api/watch/state")[0] == 404)
+            ok("끄면 시청 API가 없음", web.call("GET", CHZZK + "/api/watch/state")[0] == 404)
     if bad:
         print(run([*COMPOSE, "logs", "--no-color", "--tail", "60"]).stdout)
     run([*COMPOSE, "down"])

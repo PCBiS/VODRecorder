@@ -1,4 +1,4 @@
-"""작업기 단독 시험(live_recorder 없이). tests/test_reencode.py가 부른다: python tests/reencode_checks/worker_check.py <빈 작업 폴더>
+"""작업기 단독 시험(live_recorder 없이). tests/common/test_reencode.py가 부른다: python tests/reencode_checks/worker_check.py <빈 작업 폴더>
 x264·x265가 든 FFmpeg가 필요하다(REENCODE_TEST_FFMPEG·REENCODE_TEST_FFPROBE).
 
 녹화기 대신 이 스크립트가 busy.json을 쓰고 요청을 넣는다. 능력 표는 시험 인코딩 없이 소프트웨어 H.264·HEVC만 넣는다.

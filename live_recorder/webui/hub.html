@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PROGRAM_NAME}}</title>
+<link rel="stylesheet" href="/static/style.css">
+<meta id="lr-scripts" name="lr-scripts" content="/static/views/platforms.js /static/views/files.js">
+<meta id="lr-styles" name="lr-styles" content="">
+<meta id="lr-prefix" name="lr-prefix" content="">
+<script src="/static/theme.js"></script>
+<script src="/static/boot.js"></script>
+</head>
+<body data-role="hub">
+<header class="topbar">
+  <div class="brand"><span class="brand-dot"></span><span class="brand-name">{{PROGRAM_NAME}}</span></div>
+  <div class="tabs-wrap">
+    <button class="tabs-scroll prev" type="button" aria-label="이전 탭 보기" hidden>‹</button>
+    <nav class="tabs" role="tablist">
+      <button class="tab" data-view="platforms" role="tab">홈</button>
+      <span id="platform-tabs" class="platform-tabs"></span>
+      <!-- lr-include:files-tab -->
+      <button class="tab" data-view="logs" role="tab">로그</button>
+      <button class="tab" data-view="settings" role="tab">전역설정</button>
+    </nav>
+    <button class="tabs-scroll next" type="button" aria-label="다음 탭 보기" hidden>›</button>
+  </div>
+  <div class="who">
+    <span id="app-version" class="app-version" title="프로그램 버전" hidden></span>
+    <button id="theme" class="btn ghost small theme-btn" type="button" title="색: 자동" aria-label="색: 자동" data-state="auto">
+      <!-- 색 구성 그림(글자색을 따른다): 어둡게는 달, 밝게는 해, 자동은 해 그림과 오른쪽 아래의 동그란 A 표지 -->
+      <svg class="theme-icon" data-icon="dark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z"/></svg>
+      <svg class="theme-icon" data-icon="light" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></svg>
+      <svg class="theme-icon" data-icon="auto" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <defs>
+          <!-- 해에서 표지 둘레를 비운다 -->
+          <mask id="theme-auto-ring"><rect width="24" height="24" fill="#fff"/><circle cx="17.5" cy="17.5" r="6.6" fill="#000"/></mask>
+          <!-- 표지 원에서 A 모양을 뚫는다(어떤 배경에서도 보인다) -->
+          <mask id="theme-auto-badge"><rect width="24" height="24" fill="#fff"/><path d="M15.3 20.2l2.2-5.6 2.2 5.6M16.1 18.4h2.8" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></mask>
+        </defs>
+        <g mask="url(#theme-auto-ring)" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <circle cx="10" cy="10" r="3.6"/>
+          <path d="M10 2.6v1.6M10 15.8v1.6M2.6 10h1.6M15.8 10h1.6M4.8 4.8l1.1 1.1M14.1 14.1l1.1 1.1M4.8 15.2l1.1-1.1M14.1 5.9l1.1-1.1"/>
+        </g>
+        <circle cx="17.5" cy="17.5" r="5.4" fill="currentColor" mask="url(#theme-auto-badge)"/>
+      </svg>
+    </button>
+    <span id="who"></span><button id="logout" class="btn ghost small">로그아웃</button>
+  </div>
+</header>
+<div id="toast" class="toast" role="status" hidden></div>
+<div id="view-only-banner" class="banner" role="note" hidden><span id="view-only-text"></span><a href="/setup">첫 설정 화면으로</a></div>
+<main class="hub-main">
+  <section id="boot-failed" class="boot-failed" role="alert" hidden>
+    <p>화면을 불러오지 못했습니다. 새로고침(Ctrl+Shift+R)하십시오.</p>
+    <button id="boot-retry" class="btn primary" type="button">다시 불러오기</button>
+  </section>
+  <section id="view-platforms" class="view" data-boot-hide hidden>
+    <div class="section-head hub-head">
+      <h1>홈</h1>
+      <span id="hub-refreshed" class="muted"></span>
+      <div id="hub-downloads" class="hub-downloads" hidden>
+        <button id="hub-pause-all" class="btn small" type="button">다운로드 모두 멈춤</button>
+        <button id="hub-resume-all" class="btn small" type="button">다운로드 모두 이어서</button>
+      </div>
+    </div>
+    <p id="hub-error" class="form-error" role="alert" hidden></p>
+    <ul id="hub-download-result" class="hub-download-result" aria-live="polite" hidden></ul>
+    <p id="hub-none" class="muted hub-none" hidden>켜진 플랫폼이 없습니다. <a href="#settings/platforms">전역설정 &gt; 플랫폼</a>에서 사용할 플랫폼을 켜 주십시오.</p>
+    <div id="hub-list" class="hub-list" aria-live="polite"></div>
+  </section>
+
+  <!-- lr-include:files-view -->
+  <!-- lr-include:files-end -->
+
+  <section id="view-logs" class="view" data-boot-hide hidden>
+    <!-- lr-include:logs-head -->
+    <form id="logs-filter" class="panel" role="search" autocomplete="off">
+      <!-- lr-include:logs-filters -->
+    </form>
+    <!-- lr-include:logs-viewer -->
+  </section>
+
+  <section id="view-settings" class="view" data-boot-hide hidden>
+    <div class="section-head"><h1>전역설정</h1></div>
+    <div id="settings-tabs" class="subtabs" role="tablist" aria-label="전역설정 분류">
+      <button class="subtab" id="stab-platforms" type="button" role="tab" data-stab="platforms" aria-controls="spanel-platforms" aria-selected="false" tabindex="-1">플랫폼</button>
+      <!-- lr-include:notify-tab -->
+      <button class="subtab" id="stab-files" type="button" role="tab" data-stab="files" aria-controls="spanel-files" aria-selected="false" tabindex="-1">파일 관리자</button>
+      <!-- lr-slot:reencode-tab -->
+      <button class="subtab" id="stab-general" type="button" role="tab" data-stab="general" aria-controls="spanel-general" aria-selected="false" tabindex="-1">화면</button>
+      <!-- lr-include:account-tab -->
+      <button class="subtab" id="stab-about" type="button" role="tab" data-stab="about" aria-controls="spanel-about" aria-selected="false" tabindex="-1">정보</button>
+    </div>
+    <div id="spanel-platforms" class="subpanel" role="tabpanel" aria-labelledby="stab-platforms" tabindex="0" hidden>
+    <section class="panel">
+      <h2>플랫폼</h2>
+      <p class="muted">켜거나 끄면 바로 적용됩니다. 켠 플랫폼은 위쪽 줄에 이름으로 나옵니다.</p>
+      <p id="platform-switch-error" class="form-error" role="alert" hidden></p>
+      <div id="platform-switches" class="platform-switches" aria-live="polite"></div>
+    </section>
+    </div>
+    <!-- lr-include:notify-panel -->
+    <div id="spanel-files" class="subpanel" role="tabpanel" aria-labelledby="stab-files" tabindex="0" hidden>
+    <form id="settings-files-form" class="panel" data-part="files" autocomplete="off">
+      <!-- lr-include:files-fields -->
+      <div class="row form-actions">
+        <button class="btn primary" type="submit">이 탭 저장</button>
+        <span id="settings-files-result" class="muted" data-result></span>
+      </div>
+    </form>
+    </div>
+    <!-- lr-slot:reencode-panel -->
+    <div id="spanel-general" class="subpanel" role="tabpanel" aria-labelledby="stab-general" tabindex="0" hidden>
+    <form id="settings-general-form" class="panel" data-part="general" autocomplete="off">
+      <!-- lr-include:display-fields -->
+      <div class="row form-actions">
+        <button class="btn primary" type="submit">이 탭 저장</button>
+        <span id="settings-general-result" class="muted" data-result></span>
+      </div>
+    </form>
+    </div>
+    <!-- lr-include:account-panel -->
+    <div id="spanel-about" class="subpanel" role="tabpanel" aria-labelledby="stab-about" tabindex="0" hidden>
+    <!-- lr-include:about-tabs -->
+    <div id="abspanel-main" class="subpanel inner-subpanel" role="tabpanel" aria-labelledby="abstab-main" tabindex="0">
+      <!-- lr-include:about-panel -->
+    </div>
+    <!-- lr-include:about-export -->
+    </div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

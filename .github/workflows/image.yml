@@ -1,6 +1,9 @@
 # 컨테이너 이미지(linux/amd64, linux/arm64)를 만든다.
-# - vX.Y.Z 태그를 푸시하면(release): 이미지를 ghcr.io/<소유자>/vodrecorder:X.Y.Z, :latest로 올리고,
-#   GitHub 릴리스를 만든 뒤 이미지에 든 FFmpeg 소스 묶음을 해시를 확인해 첨부한다(docs/THIRD-PARTY.md).
+# 이미지는 넷이다: vodrecorder(허브), vodrecorder-chzzk, vodrecorder-youtube, vodrecorder-cime. 여기에 채팅 작업기 vodrecorder-chat을 더한다.
+# 한 job에서 차례로 빌드해 FFmpeg와 공통 층을 다시 만들지 않는다.
+# - vX.Y.Z 태그를 푸시하면(release): 이미지를 모두 :X.Y.Z로 올려 점검한 뒤 :latest를 차례로 옮긴다.
+#   옮기는 중 실패하면 일부 latest만 바뀔 수 있다. Compose 예시는 다섯 이미지를 같은 판 태그로 고정한다.
+#   점검과 태그 이동이 끝나면 GitHub 릴리스를 만든 뒤 이미지에 든 FFmpeg 소스 묶음을 해시를 확인해 첨부한다(docs/THIRD-PARTY.md).
 #   태그 이름이 vX.Y.Z 꼴이 아니면 아무것도 올리지 않고 멈춘다.
 # - 손으로 실행하면(build): 두 아키텍처로 빌드만 하고 올리지 않는다. 쓰기 권한이 없다.
 name: image
@@ -24,13 +27,44 @@ jobs:
           persist-credentials: false  # 저장소 토큰을 작업 폴더의 git 설정에 남기지 않는다
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - name: 빌드만(올리지 않음)
+      - name: 허브 빌드
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
           build-args: |
+            PLATFORMS=
+            SOURCE_URL=https://github.com/${{ github.repository }}
+
+      - name: 치지직 빌드
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            PLATFORMS=chzzk
+            SOURCE_URL=https://github.com/${{ github.repository }}
+
+      - name: 유튜브 빌드
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            PLATFORMS=youtube
+            SOURCE_URL=https://github.com/${{ github.repository }}
+
+      - name: 씨미 빌드
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            PLATFORMS=cime
             SOURCE_URL=https://github.com/${{ github.repository }}
 
       - name: 채팅 작업기 빌드
@@ -75,17 +109,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 빌드와 올리기
+      - name: 허브 빌드와 올리기
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
+            PLATFORMS=
             SOURCE_URL=https://github.com/${{ github.repository }}
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
-            ${{ steps.meta.outputs.image }}:latest
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+
+      - name: 치지직 빌드와 올리기
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            PLATFORMS=chzzk
+            SOURCE_URL=https://github.com/${{ github.repository }}
+          tags: ${{ steps.meta.outputs.image }}-chzzk:${{ steps.meta.outputs.version }}
+
+      - name: 유튜브 빌드와 올리기
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            PLATFORMS=youtube
+            SOURCE_URL=https://github.com/${{ github.repository }}
+          tags: ${{ steps.meta.outputs.image }}-youtube:${{ steps.meta.outputs.version }}
+
+      - name: 씨미 빌드와 올리기
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            PLATFORMS=cime
+            SOURCE_URL=https://github.com/${{ github.repository }}
+          tags: ${{ steps.meta.outputs.image }}-cime:${{ steps.meta.outputs.version }}
 
       - name: 채팅 작업기 빌드와 올리기
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -94,9 +160,7 @@ jobs:
           file: Dockerfile.chat
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.image }}-chat:${{ steps.meta.outputs.version }}
-            ${{ steps.meta.outputs.image }}-chat:latest
+          tags: ${{ steps.meta.outputs.image }}-chat:${{ steps.meta.outputs.version }}
 
       - name: FFmpeg 소스 묶음 받기와 해시 확인
         run: |
@@ -108,6 +172,18 @@ jobs:
           echo "${sha}  ffmpeg-${version}.tar.xz" | sha256sum -c -
           echo "FFMPEG_TARBALL=ffmpeg-${version}.tar.xz" >> "$GITHUB_ENV"
 
+      - name: latest 옮기기
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          # 이미지마다 든 플랫폼이 이름과 맞는지 본 뒤에 옮긴다
+          for name in "" chzzk youtube cime; do
+            got="$(docker run --rm --entrypoint python "${IMAGE}${name:+-$name}:${VERSION}" -c 'import json; print(" ".join(json.load(open("/app/live_recorder/assembly.json"))["platforms"]))')"
+            if [ "$got" != "$name" ]; then echo "이미지에 든 플랫폼이 다릅니다: '${name}' 자리에 '${got}'" >&2; exit 1; fi
+          done
+          for name in "" -chzzk -youtube -cime -chat; do docker buildx imagetools create --tag "${IMAGE}${name}:latest" "${IMAGE}${name}:${VERSION}"; done
+
       - name: 릴리스 만들기
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -117,4 +193,4 @@ jobs:
         run: |
           gh release create "$TAG" "$FFMPEG_TARBALL" \
             --title "$TAG" \
-            --notes "Docker 이미지는 \`${IMAGE}:${VERSION}\`(linux/amd64, linux/arm64)로 받으실 수 있습니다. 이미지에 포함된 FFmpeg의 소스 묶음을 이 릴리스에 함께 첨부했습니다(\`docs/THIRD-PARTY.md\` 참고)."
+            --notes "Docker 이미지는 허브 \`${IMAGE}:${VERSION}\`와 플랫폼별 \`${IMAGE}-chzzk\`·\`${IMAGE}-youtube\`·\`${IMAGE}-cime\`(같은 판, linux/amd64, linux/arm64)로 받으실 수 있습니다. 이미지에 포함된 FFmpeg의 소스 묶음을 이 릴리스에 함께 첨부했습니다(\`docs/THIRD-PARTY.md\` 참고)."

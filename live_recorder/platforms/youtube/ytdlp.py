@@ -28,6 +28,8 @@ os.environ.setdefault("YTDLP_NO_PLUGINS", "1")
 log = logging.getLogger("live_recorder.youtube")
 
 TIMEOUT = 30.0  # 한 번에
+# 연결·읽기 하나의 제한. 주소 하나가 답하지 않아도 TIMEOUT 안에 다음 주소로 넘어가게 훨씬 짧게 둔다
+SOCKET_TIMEOUT = 8.0
 MAX_CONCURRENT = 2  # 동시에
 DIST = "yt-dlp"
 
@@ -134,7 +136,7 @@ def js_runtimes() -> dict[str, Any]:
 def build_opts(cookies_text: str | None = None, *, flat: bool = False) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True, "no_warnings": False, "logger": _Logger(), "skip_download": True, "noplaylist": True,
-        "socket_timeout": TIMEOUT, "cachedir": False, "noprogress": True, "color": "no_color",
+        "socket_timeout": SOCKET_TIMEOUT, "cachedir": False, "noprogress": True, "color": "no_color",
         "js_runtimes": js_runtimes(),
     }
     if flat:

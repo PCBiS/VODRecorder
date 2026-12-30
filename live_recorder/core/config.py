@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import stat
 import sys
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -16,12 +17,27 @@ from typing import Any
 from unicodedata import category
 
 from . import naming
+from ..instance import scope
 
 MIN_CHECK_INTERVAL = 10
 
 
 class ConfigError(ValueError):
     pass
+
+
+def check_socket(path: str, *, directory: bool = True) -> None:
+    if (not Path(path).is_absolute() or len(os.fsencode(path)) > 103 or "," in path
+            or any(ord(c) < 32 for c in path) or path != path.rstrip()):
+        raise ConfigError("접점 소켓에는 쉼표 없는 절대 경로를 103바이트 안으로 주십시오")
+    if directory:
+        try:
+            info = Path(path).parent.lstat()
+            if stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.getuid():
+                return
+        except OSError:
+            pass
+        raise ConfigError("접점 소켓 폴더는 실행 사용자 소유이고 권한이 0700이어야 합니다")
 
 
 @dataclass(frozen=True)
@@ -40,37 +56,125 @@ class AppConfig:
     notify_label: str = ""
     user_status_url: str | None = None
     log_dir_override: Path | None = None  # LIVE_RECORDER_LOG_DIR
+    platform: str | None = field(default_factory=scope.platform)  # 플랫폼 역할일 때만 채운다
+    hub: bool = field(default_factory=scope.is_hub)               # 허브 역할
+    attached: bool = field(default_factory=scope.attached)        # 허브에 물린 플랫폼 역할
+
+    @property
+    def split(self) -> bool:
+        """역할별로 나뉜 방식(허브나 플랫폼 역할)인가. 역할 없는 실행이면 거짓이다."""
+        return bool(self.platform) or self.hub
+
+    @property
+    def instance_dir(self) -> Path:
+        """플랫폼 역할이면 `<자료>/<플랫폼>`, 허브 역할이면 `<자료>/hub`, 아니면 `<자료>` 그대로다."""
+        if self.platform:
+            return self.data_dir / self.platform
+        return self.data_dir / "hub" if self.hub else self.data_dir
+
+    @property
+    def hub_secrets_dir(self) -> Path:
+        """허브 몫 비밀 파일 폴더. 나뉜 방식이면 `<자료>/hub/secrets`다."""
+        return self.data_dir / "hub" / "secrets" if self.split else self.data_dir / "secrets"
+
+    @property
+    def hub_db_path(self) -> Path:
+        """허브 DB(고른 플랫폼과 변경 번호, 허브의 설정)."""
+        return self.data_dir / "hub" / "hub.sqlite3"
+
+    @property
+    def secrets_dir(self) -> Path:
+        return self.instance_dir / "secrets"
 
     @property
     def db_path(self) -> Path:
+        return self.instance_dir / "recorder.sqlite3"
+
+    @property
+    def legacy_db_path(self) -> Path:
         return self.data_dir / "recorder.sqlite3"
+
+    def has_legacy_data(self) -> bool:
+        """나뉜 방식에서 자기 새 자리 DB는 없는데 옛 자리 DB가 남아 있으면 참."""
+        own = self.hub_db_path if self.hub else self.db_path
+        return self.split and not own.exists() and self.legacy_db_path.exists()
+
+    def split_data_marks(self, platform_ids: tuple[str, ...]) -> tuple[Path, ...]:
+        """자료 뿌리에 있는 나뉜 방식의 DB. 역할 없는 실행은 이것이 있으면 뜨지 않는다.
+
+        허브 폴더와 알려진 플랫폼 폴더의 정해진 이름만 본다(뿌리 아래에 사람이 둔 사본 폴더를 잘못 짚지 않게).
+        """
+        marks = [self.hub_db_path, *(self.data_dir / pid / "recorder.sqlite3" for pid in platform_ids)]
+        return tuple(path for path in marks if path.exists())
+
+    @property
+    def extensions_dir(self) -> Path:
+        return self.instance_dir / "ext"
+
+    @property
+    def hub_extensions_dir(self) -> Path:
+        """허브 몫 공용 확장 자료 폴더. 나뉜 방식이면 `<자료>/hub/ext`다."""
+        return self.data_dir / "hub" / "ext" if self.split else self.data_dir / "ext"
 
     @property
     def account_path(self) -> Path:
-        return self.data_dir / "secrets" / "account.json"
+        return self.hub_secrets_dir / "account.json"
 
     @property
     def setup_code_path(self) -> Path:
         """계정이 없는 동안만 있는 첫 설정 코드(0600)."""
-        return self.data_dir / "secrets" / "setup-code"
+        return self.hub_secrets_dir / "setup-code"
 
     @property
     def api_keys_path(self) -> Path:
         """접근 키의 해시(0600)."""
-        return self.data_dir / "secrets" / "api-keys.json"
+        return self.hub_secrets_dir / "api-keys.json"
 
     @property
     def telegram_path(self) -> Path:
-        return self.data_dir / "secrets" / "telegram.json"
+        return self.hub_secrets_dir / "telegram.json"
 
     @property
     def lock_path(self) -> Path:
-        return self.data_dir / "instance.lock"
+        """이 역할의 단일 실행 잠금. 명령줄이 "서버가 도는 중인가"를 볼 때도 이것을 본다.
+
+        역할 폴더에 둔다: 컨테이너는 자기 자료 폴더만 붙이므로 자료 뿌리의 파일은 보이지 않을 수 있다.
+        역할 없는 실행은 역할 폴더가 뿌리라 지금과 같은 `<자료>/instance.lock`이다.
+        """
+        return self.instance_dir / "instance.lock"
+
+    @property
+    def lock_paths(self) -> tuple[Path, ...]:
+        """서버가 쥐는 잠금 전부. 앞에서부터 쥔다.
+
+        허브에 물리지 않은 플랫폼 역할은 허브 몫(계정·알림 비밀·후처리)까지 자기가 쥐므로 뿌리와 허브의 잠금도 쥔다:
+        한 뿌리에 혼자 뜨는 방식은 하나뿐이고, 허브나 같은 플랫폼의 물린 프로세스와 함께 뜨지 못한다.
+        """
+        if self.platform and not self.attached:
+            return (self.data_dir / "instance.lock", self.data_dir / "hub" / "instance.lock", self.lock_path)
+        return (self.lock_path,)
+
+    def cookie_path(self, platform_id: str) -> Path:
+        if self.platform:
+            return self.secrets_dir / "cookies.json"
+        return self.secrets_dir / f"{platform_id}-cookies.json"
 
     @property
     def log_dir(self) -> Path:
         """따로 지정하지 않으면 데이터 폴더 아래 logs다."""
         return self.log_dir_override or self.data_dir / "logs"
+
+    @property
+    def instance_log_dir(self) -> Path:
+        if self.platform:
+            return self.log_dir / self.platform
+        return self.log_dir / "hub" if self.hub else self.log_dir
+
+    @property
+    def log_filename(self) -> str:
+        if self.platform:
+            return f"{self.platform}.log"
+        return "hub.log" if self.hub else "live-recorder.log"
 
     @classmethod
     def from_env(cls, data_dir: str | None = None, record_root: str | None = None,
@@ -240,6 +344,31 @@ DISPLAY_TIME_SHAPES = ("HH:MM", "HH:MM:SS", "오전/오후 H:MM")
 MERGE_PAUSE_MODES = ("global", "channel", "none")
 
 
+# 허브에 물린 배치에서 허브가 맡아 읽는 설정과 저장된 값의 형. 허브 DB, 그 씨앗을 만드는 자료 이전 도구,
+# 물린 플랫폼의 거절이 모두 이 목록을 쓴다
+HUB_SETTING_TYPES: dict[str, type] = {
+    "notify_enabled": bool,
+    "notify_dedupe_seconds": int,
+    **{f"notify_{name}": bool for name in (
+        "start_failed", "abnormal_end", "timemachine_fallback", "codec_changed", "finalize_failed",
+        "disk_low", "cookie_expired", "record_start", "record_end", "user_stop", "finalize_done",
+        "merge_done", "merge_failed")},
+    "trusted_proxies": list,
+    "session_minutes": int,
+    "login_limit_enabled": bool,
+    "fm_enabled": bool,
+    "fm_roots": list,
+    "fm_readonly": bool,
+    "fm_trash": bool,
+    "fm_show_hidden": bool,
+    "fm_zip_max_gib": int,
+    "dotdir_quarantine_enabled": bool,
+}
+
+# 허브 DB에 두는 설정 전부. 화면의 날짜·시각 모양은 허브와 플랫폼이 저마다 갖는다(플랫폼에서도 바꾼다)
+HUB_STORED_SETTING_TYPES: dict[str, type] = {**HUB_SETTING_TYPES, "display_date_format": str, "display_time_format": str}
+
+
 # 기본값은 실제 방송을 녹화해 본 값에 맞췄다.
 @dataclass(frozen=True)
 class Settings:
@@ -253,6 +382,8 @@ class Settings:
     display_time_format: str = DISPLAY_TIME_SHAPES[0]
     timemachine_enabled: bool = True
     rewind_seconds: int = 3600
+    past_fill_seconds: int = 0
+    past_start_hours: int = 0  # 방송 처음부터 녹화. 거슬러 받을 최대 시간
     remux_enabled: bool = True
     delete_original: bool = True
     merge_auto: bool = False  # 방송이 끝나면 나뉜 파일 자동 합치기(기본 꺼짐)
@@ -303,6 +434,8 @@ class Settings:
         "display_time_format": _choice(DISPLAY_TIME_SHAPES, "화면 시각 모양"),
         "timemachine_enabled": _bool,
         "rewind_seconds": _int_range(0, 3600),
+        "past_fill_seconds": _int_range(0, 3600),
+        "past_start_hours": _int_range(0, 24),
         "remux_enabled": _bool,
         "delete_original": _bool,
         "merge_auto": _bool,

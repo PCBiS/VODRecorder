@@ -11,61 +11,36 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
-
-from urllib.parse import quote
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
 
-from .. import files
-from ..core import secretstore
+from ..core import store as st
 from ..core.config import AppConfig, Settings
 from ..core.extensions import ExtensionHost
+from ..instance import scope
 from ..platforms import registry
 from ..recording.engine import Engine
-from ..core import apikeys
-from .auth import LoginLimiter, Sessions, VerifyQueue
-from .keyauth import RateLimiter
-
-
-def stream_file(fd: int, size: int, name: str) -> StreamingResponse:
-    """열린 파일을 내려받기로 보낸다(파일 관리자)."""
-    disposition = "attachment; filename*=UTF-8''" + quote(name, safe="")
-    return StreamingResponse(files.iter_fd(fd), media_type="application/octet-stream",
-                             headers={"Content-Disposition": disposition, "Content-Length": str(size)})
+from ..streaming import stream_file  # noqa: F401  (경로 묶음이 여기서 가져간다)
+from .authstate import AuthState
 
 
 @dataclass
-class WebContext:
+class WebContext(AuthState):
     cfg: AppConfig
     engine: Engine
     app: FastAPI
     extensions: ExtensionHost
-    sessions: Sessions = field(default_factory=Sessions)
-    limiter: LoginLimiter = field(default_factory=LoginLimiter)
-    # 첫 설정의 코드 실패는 로그인 제한을 꺼 두어도 따로 제한한다(같은 주소 10분 5번, 전체 10분 20번)
-    setup_limiter: LoginLimiter = field(default_factory=lambda: LoginLimiter(limit=5, window=600.0, global_limit=20))
-    limiter_state: dict[str, bool] = field(default_factory=lambda: {"enabled": True})
-    # 틀린 접근 키는 로그인과 같은 주소별 규칙(주소 10분 5번)으로 따로 센다(서로를 막지 않는다).
-    # 접근 키는 256비트라 전체 한도를 두지 않는다. 실패했을 때만 센다
-    key_limiter: LoginLimiter = field(default_factory=lambda: LoginLimiter(global_limit=None))
-    verify_queue: VerifyQueue = field(default_factory=VerifyQueue)  # 비밀번호·설정 코드 검증은 한 번에 하나씩(대기 수 상한)
-    key_limiter_state: dict[str, bool] = field(default_factory=lambda: {"enabled": True})
     file_manager: Any = None
     zip_semaphore: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(2))
-    keys: Any = None  # 접근 키 저장소(core.apikeys.KeyStore). 기능을 끄면 None
-    key_rates: RateLimiter = field(default_factory=RateLimiter)
     _settings_cache: dict[str, Any] = field(default_factory=lambda: {"at": 0.0, "value": None})
-    _account_cache: dict[str, Any] = field(default_factory=lambda: {"mtime": None, "generation": None})
 
     @property
     def store(self):
         return self.engine.store
 
-    @staticmethod
-    def db(fn: Callable, *args: Any, **kwargs: Any):
-        return asyncio.to_thread(fn, *args, **kwargs)
+    def account_path(self) -> Path:
+        return self.cfg.account_path
 
     async def current_settings(self) -> Settings:
         """요청마다 저장소를 읽지 않도록 1초 동안 재사용한다."""
@@ -79,36 +54,22 @@ class WebContext:
     def forget_settings(self) -> None:
         self._settings_cache["value"] = None
 
-    async def account_generation(self) -> str | None:
-        """CLI가 다른 프로세스에서 비밀번호를 바꿔도 알아챈다(파일 수정 시각으로 다시 읽음)."""
-        import os
-
-        cache = self._account_cache
-        try:
-            mtime = (await asyncio.to_thread(os.stat, self.cfg.account_path)).st_mtime_ns
-        except FileNotFoundError:
-            mtime = None
-        if mtime != cache["mtime"]:
-            cache["generation"] = await asyncio.to_thread(secretstore.account_generation, self.cfg.account_path)
-            cache["mtime"] = mtime
-        return cache["generation"]
-
-    def forget_account(self) -> None:
-        self._account_cache["mtime"] = None
-
     async def disk_info(self) -> dict[str, int] | None:
         """녹화 디스크의 여유 공간."""
         def work() -> dict[str, int]:
-            total = shutil.disk_usage(self.cfg.record_root).total
-            return {"free": int(self.engine.disk_free(self.cfg.record_root)), "total": int(total)}
+            probe = st.output_root(self.cfg.record_root)
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            total = shutil.disk_usage(probe).total
+            return {"free": int(self.engine.disk_free(probe)), "total": int(total)}
         try:
             return await asyncio.to_thread(work)
-        except OSError:
+        except (OSError, st.ValidationError):
             return None
 
     @staticmethod
     def need_platform(platform: str | None):
-        found = registry.find(platform or registry.DEFAULT)
+        found = registry.find(scope.select(platform, registry.DEFAULT))
         if found is None:
             raise HTTPException(404, "없는 플랫폼")
         return found

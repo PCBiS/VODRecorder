@@ -31,7 +31,7 @@ def all_js() -> str:
 
 def index_html(enabled=None) -> str:
     """서버가 내려 주는 화면 문서. enabled(기본: 들어 있는 확장 전부)의 조각을 자리에 넣는다."""
-    from live_recorder.web.app import render_slots
+    from live_recorder.web.page import render_slots
 
     fragments: dict[str, str] = {}
     seen = set()

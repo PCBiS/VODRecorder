@@ -67,6 +67,7 @@ def merge_payload(row: dict[str, Any], stat_cache: dict[str, bool] | None = None
         "ended_at": row.get("ended_at"),
         "fragments_deleted": bool(row.get("fragments_deleted_at")),
         "file_missing_at": row.get("file_missing_at"),
+        "archived_at": row.get("archived_at"),
         "deleted_in_app_at": row.get("deleted_in_app_at"),
     }
 
@@ -121,6 +122,7 @@ def build(ctx: "WebContext") -> APIRouter:
             "eligible": elig.eligible,
             "auto_eligible": elig.auto_eligible,
             "reason": elig.reason,
+            "held": elig.reason == merge_mod.PAST_HOLD_REASON,  # 지난 부분을 받는 동안에는 단추를 내지 않는다
             "warning": elig.warning,
             "gaps": elig.gaps,
             "overlaps": elig.overlaps,

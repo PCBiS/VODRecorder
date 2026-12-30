@@ -10,6 +10,7 @@ const LOG_LEVEL_TEXT = { DEBUG: "DEBUG", INFO: "INFO ", WARNING: "WARN ", ERROR:
 const LOG_LEVEL_CLASS = { DEBUG: "debug", WARNING: "warn", ERROR: "bad", CRITICAL: "bad" };
 const LOG_NEAR_BOTTOM = 40; // 맨 아래에서 이만큼(px) 안이면 새 줄을 따라 내려간다
 
+const isHubLogs = () => document.body.dataset.role === "hub";
 const logState = { older: null, newer: null, rows: 0, generation: 0, busy: false, channels: new Map(), typing: null };
 
 function logQuery(extra) {
@@ -77,6 +78,7 @@ async function loadChannelNames() {
 
 // 첫 쪽부터 다시 읽는다(화면을 열 때, 거르기를 바꿀 때). 다 읽으면 맨 아래(가장 새 줄)를 보인다
 async function reloadLogs() {
+  if (isHubLogs()) return reloadHubLogs();
   const generation = ++logState.generation;
   logState.busy = true;
   $("logs-note").textContent = "읽는 중…";
@@ -101,6 +103,7 @@ async function reloadLogs() {
 
 // 위쪽에 더 오래된 줄을 붙인다. 보던 자리는 그대로 둔다
 async function olderLogs() {
+  if (isHubLogs()) return logState.busy ? undefined : readHubLogPages("older", logState.generation);
   if (!logState.older || logState.busy) return;
   const generation = logState.generation;
   logState.busy = true;
@@ -128,6 +131,7 @@ async function olderLogs() {
 // 주기 갱신: "새 줄 자동으로 보기"가 켜져 있으면 newer 뒤에 쓰인 줄을 아래에 붙인다.
 // 맨 아래를 보고 있었으면 따라 내려가고, 위쪽을 읽는 중이면 자리를 그대로 둔다
 async function newerLogs() {
+  if (isHubLogs()) return pollHubLogs();
   if (!$("logs-follow").checked || !logState.newer || logState.busy) return;
   const generation = logState.generation;
   logState.busy = true;
@@ -154,6 +158,7 @@ async function newerLogs() {
 }
 
 async function loadLogs() {
+  if (isHubLogs()) return reloadHubLogs();
   await loadChannelNames();
   await reloadLogs();
 }
@@ -163,12 +168,18 @@ function applyLogWrap() {
 }
 
 function bindLogs() {
+  if (isHubLogs()) {
+    const select = el("select", { id: "logs-source" });
+    select.addEventListener("change", () => renderHubLogs("first"));
+    document.querySelector(".logs-filter").prepend(el("label", { class: "inline" }, "출처", select));
+  }
   $("logs-filter").addEventListener("submit", (e) => { e.preventDefault(); reloadLogs(); });
   $("logs-level").addEventListener("change", reloadLogs);
   $("logs-channel").addEventListener("change", reloadLogs);
   $("logs-q").addEventListener("input", () => {
     clearTimeout(logState.typing);
-    logState.typing = setTimeout(reloadLogs, 400);
+    if (isHubLogs()) ++logState.generation;
+    logState.typing = setTimeout(() => { logState.typing = null; reloadLogs(); }, 400);
   });
   $("logs-follow").addEventListener("change", () => { if ($("logs-follow").checked) newerLogs(); });
   $("logs-wrap").addEventListener("change", applyLogWrap);
@@ -179,3 +190,196 @@ function bindLogs() {
 }
 
 registerView("logs", { load: loadLogs, tick: newerLogs, bind: bindLogs });
+
+// 허브에서는 출처별로 자리표를 관리하고, 합친 줄만 공용 로그 뷰어에 그린다.
+const hubLogState = { sources: new Map(), checkingSources: false };
+const HUB_LOG_SOURCE = { id: "@hub", name: "허브", url: "" };
+
+async function hubLogSources() {
+  const data = await rawApi("GET", lrHub("/api/platforms"));
+  const open = data.platforms.filter(p => p.open === true && /^\/p\/[a-z][a-z0-9_]{0,31}$/.test(p.prefix));
+  return [HUB_LOG_SOURCE, ...open.map(p => ({ id: p.id, name: p.name || p.id, url: p.prefix }))];
+}
+
+function setOptionsIfChanged(select, items, keep) {
+  const sig = JSON.stringify(items);
+  if (select.dataset.optionsSig === sig) return;
+  select.dataset.optionsSig = sig;
+  select.replaceChildren(...items.map(([value, text]) => el("option", { value, text })));
+  select.value = items.some(([value]) => value === keep) ? keep : "";
+}
+
+function updateHubLogChoices(sources) {
+  const select = document.querySelector("#logs-source");
+  setOptionsIfChanged(select, [["", "모든 출처"], ...sources.map(({ id, name }) => [id, name])], select.value);
+
+  const channels = $("logs-channel");
+  const channel = channels.value;
+  const ids = new Set(channel ? [channel] : []);
+  for (const source of sources) {
+    for (const { entry } of source.state.rows) if (entry.channel_id) ids.add(String(entry.channel_id));
+  }
+  setOptionsIfChanged(channels, [["", "모든 채널"], ...Array.from(ids).sort().map(id => [id, id])], channel);
+}
+
+function renderHubLogs(mode) {
+  const sources = Array.from(hubLogState.sources.values());
+  updateHubLogChoices(sources);
+  const selected = document.querySelector("#logs-source").value;
+  const shown = selected ? sources.filter(source => source.id === selected) : sources;
+  const rows = logMerge.visible(shown.map(source => source.state));
+  const box = $("logs-body");
+  const top = box.getBoundingClientRect().top;
+  const anchor = Array.from(box.children).find(node => node.dataset.logRow && node.getBoundingClientRect().bottom > top);
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  const follow = mode === "first" || (mode === "newer" && nearBottom(box));
+  const previous = new Map(Array.from(box.children, node => [node.dataset.logRow, node]));
+  let keep = null;
+  const content = document.createDocumentFragment();
+  for (const row of rows) {
+    const source = shown[row.source];
+    const id = `${source.id}:${row.order}`;
+    const line = previous.get(id) || logLine(row.entry);
+    line.dataset.source = source.id;
+    line.dataset.logRow = id;
+    const label = line.querySelector(".lso") || el("span", { class: "lso" });
+    label.textContent = source.name;
+    if (!label.parentElement) line.querySelector(".ls").before(label, " ");
+    content.append(line);
+    if (line === anchor) keep = line;
+  }
+  box.replaceChildren(rows.length ? content : logEmpty("맞는 줄이 없습니다."));
+  if (follow) box.scrollTop = box.scrollHeight;
+  else if (keep) box.scrollTop += keep.getBoundingClientRect().top - anchorTop;
+
+  const notes = sources.filter(source => source.state.failed || source.missed).map(source => `${source.name}: 받지 못함`);
+  const bad = shown.reduce((sum, source) => sum + (source.page?.bad_lines || 0), 0);
+  if (bad) notes.push(`읽지 못한 줄 ${bad}개는 건너뛰었습니다.`);
+  if (shown.some(source => source.page?.stopped)) notes.push("읽기 상한에 닿았습니다.");
+  $("logs-status").textContent = notes.join(" · ");
+  $("logs-older").hidden = !shown.some(source => source.state.older);
+}
+
+async function askHubLogs(url, args) {
+  try {
+    const data = await rawApi("GET", `${url}${lrHub("/api/logs")}?${logQuery(args)}`);
+    const readable = Array.isArray(data?.entries) && data.entries.every(row => row && typeof row === "object" && !Array.isArray(row));
+    return readable ? { data } : {};
+  } catch (error) {
+    return { off: error.data?.code === "platform_off" };
+  }
+}
+
+async function readHubLogPages(mode, generation) {
+  logState.busy = true;
+  $("logs-older").disabled = true;
+  try {
+    const list = Array.from(hubLogState.sources.values());
+    const selected = document.querySelector("#logs-source").value;
+    const readings = await Promise.all(list.map(async (source) => {
+      const { id, url, state } = source;
+      const cursor = state[mode];
+      if (mode !== "first" && (!cursor || (mode === "older" && selected && selected !== id))) return null;
+      const args = mode === "first" ? {} : { [mode === "older" ? "before" : "after"]: cursor };
+      return { source, ...await askHubLogs(url, args) };
+    }));
+    if (generation !== logState.generation) return;
+    let restart = false;
+    let changed = false;
+    for (const result of readings) {
+      if (!result || hubLogState.sources.get(result.source.id) !== result.source) continue;
+      const { source, data, off } = result;
+      const wasMissed = Boolean(source.missed);
+      const wasFailed = Boolean(source.state.failed);
+      source.missed = !data;
+      if (off && source.url) {
+        hubLogState.sources.delete(source.id);
+        changed = true;
+      } else if (!data && mode === "newer") {
+        if (source.missed !== wasMissed) changed = true;
+        continue; // 보던 줄과 자리표를 두고 다음 주기에 이어서 묻는다
+      } else if (!data) {
+        source.state = logMerge.failed();
+        changed = true;
+      } else if (mode === "newer" && (data.reset || data.more)) {
+        restart = true;
+      } else {
+        if (mode === "newer") {
+          if (data.entries.length || source.missed !== wasMissed || wasFailed) changed = true;
+          source.state = logMerge.newer(source.state, data);
+          if (data.entries.length || !source.page) source.page = data;
+        } else {
+          source.state = logMerge.older(source.state, data);
+          source.page = data;
+          changed = true;
+        }
+      }
+    }
+    if (mode === "newer") {
+      let totalRows = 0;
+      for (const source of hubLogState.sources.values()) totalRows += source.state.rows.length;
+      if (totalRows > LOG_MAX_ROWS) restart = true;
+    }
+    if (restart) return reloadHubLogs();
+    if (mode === "newer" && !changed) return;
+    renderHubLogs(mode);
+    $("logs-note").textContent = `${formatWhen(Date.now(), { seconds: true })}에 읽음`;
+  } finally {
+    if (generation === logState.generation) {
+      logState.busy = false;
+      $("logs-older").disabled = false;
+    }
+  }
+}
+
+async function reloadHubLogs(found) {
+  const generation = ++logState.generation;
+  logState.busy = true;
+  $("logs-note").textContent = "읽는 중…";
+  try {
+    const sources = found ?? await hubLogSources();
+    if (generation !== logState.generation) return;
+    hubLogState.sources = new Map(sources.map(source => [source.id, { ...source, state: logMerge.source() }]));
+    $("logs-body").replaceChildren();
+    await readHubLogPages("first", generation);
+  } catch (error) {
+    if (generation === logState.generation) $("logs-note").textContent = "로그를 읽지 못했습니다.";
+  } finally {
+    if (generation === logState.generation) logState.busy = false;
+  }
+}
+
+async function pollHubLogs() {
+  if (hubLogState.checkingSources || logState.typing) return;
+  hubLogState.checkingSources = true;
+  const generation = logState.generation;
+  try {
+    const sources = await hubLogSources();
+    if (generation !== logState.generation) return;
+    const open = new Map(sources.map(source => [source.id, source]));
+    let changed = false;
+    for (const [id, source] of hubLogState.sources) {
+      const live = open.get(id);
+      if (!live) {
+        hubLogState.sources.delete(id);
+        changed = true;
+      } else if (source.name !== live.name) {
+        source.name = live.name;
+        changed = true;
+      }
+    }
+    if (changed) renderHubLogs("older");
+    if (sources.some(source => !hubLogState.sources.has(source.id))) return reloadHubLogs(sources);
+    if (!$("logs-follow").checked || logState.busy) return;
+    // 읽다가 빠진 출처가 다시 답하면 전체를 다시 읽는다(보인 줄 사이에 옛 줄을 끼우지 않는다)
+    const failed = Array.from(hubLogState.sources.values()).filter(source => source.state.failed);
+    const answers = await Promise.all(failed.map(source => askHubLogs(source.url, { limit: 1 })));
+    if (generation !== logState.generation || logState.busy) return;
+    if (answers.some(answer => answer.data)) return reloadHubLogs(sources);
+    return readHubLogPages("newer", generation);
+  } catch (error) {
+    if (generation === logState.generation) $("logs-note").textContent = "출처를 확인하지 못했습니다.";
+  } finally {
+    hubLogState.checkingSources = false;
+  }
+}
