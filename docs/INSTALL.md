@@ -79,61 +79,113 @@ for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io
 
 옛 설치에서 `LIVE_RECORDER_YOUTUBE=off` 또는 `LIVE_RECORDER_CIME=off`로 플랫폼을 껐다면, 아래 변환과 대조에 같은 옵션을 넣습니다. 두 플랫폼 모두 껐다면 예시의 `#`을 뗍니다. 하나만 껐다면 그 플랫폼의 `--disable-platform <이름>`만 남깁니다.
 
-**Docker Compose**: 옛 `compose.yaml`이 있는 폴더(`data`, `logs`, `recordings`가 있는 곳)에서 합니다. 옛 `.env`가 있으면 따로 보관합니다.
+#### Docker로 쓰던 경우
+
+`docker run`으로 띄웠든 Compose로 띄웠든 아래 순서로 올립니다. 올린 뒤에는 Compose로 씁니다(`docker compose version`이 답해야 합니다). 명령은 `bash`에서 실행합니다. macOS처럼 기본 셸이 다르면 먼저 `bash`를 입력하고, `docker` 앞에 `sudo`를 붙여 쓰던 분은 `sudo bash`를 입력합니다. 윈도우의 Docker Desktop은 WSL 안에서 합니다.
+
+**1. 옛 자료의 위치를 확인하고 새 이미지를 받습니다.** 옛 서버는 켜 둔 채로 합니다. 컨테이너 이름이 `vodrecorder`가 아니면 아래에서도 바꿉니다.
+
+```sh
+docker inspect -f '{{range .Mounts}}{{.Destination}} = {{.Source}}{{println}}{{end}}' vodrecorder
+docker port vodrecorder
+for i in vodrecorder vodrecorder-chzzk vodrecorder-youtube vodrecorder-cime; do docker pull ghcr.io/pcbis/$i:0.5.0; done
+```
+
+`/data`와 `/recordings`의 오른쪽에 나온 폴더를 3단계에서 씁니다.
+
+**2. 옛 서버를 끝냅니다.** 옛 자료가 있는 폴더(Compose로 띄웠다면 옛 `compose.yaml`이 있는 폴더)로 옮겨 갑니다. 띄운 방법에 맞는 것 하나만 실행합니다.
+
+`docker run`으로 띄웠다면 옛 컨테이너를 지우지 않고 이름만 바꿔 둡니다.
+
+```sh
+docker update --restart=no vodrecorder
+docker stop -t 120 vodrecorder
+docker rename vodrecorder vodrecorder-0.4.1
+```
+
+Compose로 띄웠다면 다음과 같이 합니다. 작업기를 함께 띄웠다면 그때 쓴 `-f` 옵션을 `down` 앞에 그대로 붙입니다. 빠뜨리면 옛 작업기가 남아 새 작업기와 함께 돕니다.
+
+```sh
+docker compose down
+mv compose.yaml compose-0.4.1.yaml
+```
+
+이제 옛 자료 폴더를 통째로 복사해 백업해 둡니다(예: `sudo cp -a data data-backup`).
+
+**3. 자료를 옮기고 새 `compose.yaml`을 만듭니다.** 같은 폴더에서 실행합니다. 맨 위의 두 폴더를 1단계에서 확인한 값으로 고칩니다.
 
 ```sh
 (
   set -e
+  old_data="$PWD/data"            # 1단계에서 /data 오른쪽에 나온 폴더
+  recordings="$PWD/recordings"    # 1단계에서 /recordings 오른쪽에 나온 폴더(예: /srv/recordings)
   set --
   # set -- --disable-platform youtube --disable-platform cime
-  if [ -e compose-0.4.1.yaml ]; then
-    echo 'compose-0.4.1.yaml이 이미 있습니다. 기존 사본을 확인합니다.' >&2
+  if ! sudo test -d "$old_data" || ! sudo test -d "$recordings"; then
+    echo '옛 자료 폴더나 녹화 폴더가 없습니다. 맨 위의 두 줄을 고칩니다.' >&2
     exit 1
   fi
-  docker compose down
-  mv compose.yaml compose-0.4.1.yaml
-  curl -fsSL -o compose.yaml https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.0/compose.yaml
+  if [ -e compose.yaml ]; then
+    echo 'compose.yaml이 이미 있습니다. 2단계를 마쳤는지 보고, 필요 없는 파일이면 이름을 바꿉니다.' >&2
+    exit 1
+  fi
+  curl -fsSL -o compose.yaml.new https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.0/compose.yaml
   mkdir -p vodrecorder
   sudo chown 10001:10001 vodrecorder
-  docker run --rm -v "$PWD/data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
     -m live_recorder.splitmigrate convert --source /old --out /new/data "$@"
-  docker run --rm -v "$PWD/data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
     -m live_recorder.splitmigrate verify --source /old --out /new/data "$@"
   for p in hub chzzk youtube cime; do
     sudo mkdir -p "vodrecorder/data/$p" "vodrecorder/logs/$p"
   done
-  sudo mkdir -p recordings/chzzk recordings/youtube recordings/cime
-  sudo chown -R 10001:10001 vodrecorder recordings
+  sudo chown -R 10001:10001 vodrecorder
+  for p in chzzk youtube cime; do
+    sudo mkdir -p "$recordings/$p"
+    sudo chown 10001:10001 "$recordings/$p"
+  done
+  if [ -e .env ]; then mv .env .env-0.4.1; fi
   umask 077
   for p in CHZZK YOUTUBE CIME; do
     secret="$(openssl rand -hex 32)"
     echo "LINK_SECRET_$p=$secret"
   done > .env
+  umask 022
+  sed "s|- \./recordings|- $recordings|" compose.yaml.new > compose.yaml
+  rm compose.yaml.new
+  echo '옮기기를 마쳤습니다.'
 )
 ```
 
-`verify`가 `결과=통과`라고 답하고 위 명령이 성공한 뒤에만 새 서버를 띄웁니다. 변환이나 대조가 실패하면 원인을 해결하고 위 묶음에서 `docker compose down`, `mv`, `curl`과 그 직전의 사본 확인을 빼고 다시 실행합니다. 기존 자료는 `data`에 있으며, 변환이 만든 새 자료의 위치는 `vodrecorder/data`입니다.
+`결과=통과`와 `옮기기를 마쳤습니다.`가 모두 나온 뒤에만 다음으로 갑니다. 도중에 멈추면 까닭을 해결하고 `sudo rm -rf vodrecorder/data`로 새로 만든 자료만 지운 뒤 같은 묶음을 다시 실행합니다. 옛 자료는 읽기만 하므로 그대로 있습니다.
 
-옛 `compose.yaml`에 직접 적은 환경변수는 용도에 맞는 서비스에 옮깁니다.
-
-- 웹 접속·역방향 프록시 관련 값(`LIVE_RECORDER_ALLOWED_WEB_HOSTS`, `LIVE_RECORDER_TRUSTED_PROXIES`, `LIVE_RECORDER_PROXY_SECRET`)과 알림 이름(`LIVE_RECORDER_NOTIFY_LABEL`)은 `hub`에 적습니다.
-- 녹화에 쓰는 값은 해당 플랫폼 서비스에 적습니다. 예를 들어 `LIVE_RECORDER_API_BASE`와 `LIVE_RECORDER_USER_STATUS_URL`은 `chzzk`에 적습니다. 녹화 폴더를 바꿔 썼다면 새 Compose의 볼륨에 맞춥니다.
-- `LIVE_RECORDER_YOUTUBE=off`와 `LIVE_RECORDER_CIME=off`는 앞에서 지정한 변환 옵션으로 반영합니다. 이후에는 허브의 전역설정 > 플랫폼에서 켜거나 끕니다.
-
-채팅·시청·후처리 작업기를 쓰고 있었다면 그 덧붙임 파일을 같은 판의 것으로 바꾸고, 아래 두 명령에 같은 `-f` 옵션을 넣습니다. 작업기의 자료 폴더는 그대로 씁니다. 시청·후처리 작업기는 각 설치 안내에 따라 먼저 빌드합니다. 이 경우 `pull`에는 `--ignore-buildable`을 더합니다.
-
-```sh
-docker compose pull && docker compose up -d
-```
-
-치지직 자동 시청을 쓰고 있었다면 `convert`가 `ext/chzzk_log_ssalmuk`에 정리되지 않은 DB가 있다며 멈출 수 있습니다. 0.4.1은 정상으로 끝나도 시청 기록 일부를 옆 파일에 남기기 때문입니다. 아래 명령으로 합친 뒤 변환이 만든 `vodrecorder/data`만 정리하고, 위의 실패 시 재실행 방법을 따릅니다. `(0, 0, 0)`이 나와야 합니다. 옛 자료를 고치는 명령이므로 먼저 `data` 폴더를 복사해 두기를 권합니다.
+치지직 자동 시청을 쓰고 있었다면 `convert`가 `ext/chzzk_log_ssalmuk`에 정리되지 않은 DB가 있다며 멈출 수 있습니다. 0.4.1은 정상으로 끝나도 시청 기록 일부를 옆 파일에 남기기 때문입니다. 아래 명령으로 합친 뒤 3단계를 다시 실행합니다. `(0, 0, 0)`이 나와야 합니다. 옛 자료를 고치는 명령이므로 먼저 2단계의 백업을 해 둡니다. `$PWD/data`는 3단계의 `old_data`와 같은 폴더로 고칩니다.
 
 ```sh
 docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
   -c 'import sqlite3; print(sqlite3.connect("/old/ext/chzzk_log_ssalmuk/watch.sqlite3").execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())'
 ```
 
-**직접 설치**: 서버를 끝내고 새 판을 설치한 뒤, 옛 자료 폴더의 이름을 바꾸고 그것을 원본으로 옮깁니다. 서비스로 등록했다면 서비스 파일도 새 것으로 바꿉니다([갱신과 제거](#갱신과-제거)). 아래는 리눅스의 기본 위치입니다.
+**4. 설정을 옮기고 새 서버를 띄웁니다.** 1단계에서 본 포트가 `127.0.0.1:8080`이 아니었다면 `compose.yaml`의 `ports`를 옛 값으로 고칩니다. 아래의 환경변수와 작업기도 확인합니다.
+
+옛 `compose.yaml`이나 `docker run -e`에 직접 적은 환경변수는 용도에 맞는 서비스에 옮깁니다.
+
+- 웹 접속·역방향 프록시 관련 값(`LIVE_RECORDER_ALLOWED_WEB_HOSTS`, `LIVE_RECORDER_TRUSTED_PROXIES`, `LIVE_RECORDER_PROXY_SECRET`)과 알림 이름(`LIVE_RECORDER_NOTIFY_LABEL`)은 `hub`에 적습니다.
+- 녹화에 쓰는 값은 해당 플랫폼 서비스에 적습니다. 예를 들어 `LIVE_RECORDER_API_BASE`와 `LIVE_RECORDER_USER_STATUS_URL`은 `chzzk`에 적습니다. 녹화 폴더는 3단계에서 새 Compose에 넣었습니다.
+- `LIVE_RECORDER_YOUTUBE=off`와 `LIVE_RECORDER_CIME=off`는 앞에서 지정한 변환 옵션으로 반영합니다. 이후에는 허브의 전역설정 > 플랫폼에서 켜거나 끕니다.
+
+채팅·시청·후처리 작업기를 쓰고 있었다면 그 덧붙임 파일을 같은 판의 것으로 바꾸고, 아래 두 명령에 같은 `-f` 옵션을 넣습니다. 작업기의 자료 폴더는 그대로 씁니다. 시청·후처리 작업기는 각 설치 안내에 따라 먼저 빌드합니다. 후처리 작업기의 덧붙임 파일에 적힌 `./recordings`도 3단계의 녹화 폴더로 바꿉니다.
+
+다 맞췄으면 띄웁니다. 로그인은 옛 계정 그대로입니다.
+
+```sh
+docker compose up -d
+docker compose ps          # 넷이 모두 healthy가 되는지 봅니다
+```
+
+#### 직접 설치해 쓰던 경우
+
+서버를 끝내고 새 판을 설치한 뒤, 옛 자료 폴더의 이름을 바꾸고 그것을 원본으로 옮깁니다. 서비스로 등록했다면 서비스 파일도 새 것으로 바꿉니다([갱신과 제거](#갱신과-제거)). 아래는 리눅스의 기본 위치입니다.
 
 ```sh
 (
@@ -147,13 +199,31 @@ docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorde
 )
 ```
 
-직접 설치한 서버도 `verify`가 `결과=통과`라고 답한 뒤에 띄웁니다. 올린 뒤 달라지는 것은 다음과 같습니다.
+직접 설치한 서버도 `verify`가 `결과=통과`라고 답한 뒤에 띄웁니다.
+
+#### 올린 뒤 달라지는 것
 
 - 계정, 알림 설정, 접근 키, 채널, 녹화 기록, 쿠키는 그대로 이어집니다. 플랫폼은 이전의 켜짐·꺼짐 상태로 뜹니다. 옛 로그 파일은 옮기지 않습니다.
 - API를 쓰는 프로그램은 주소를 바꿔야 합니다. `/api/channels`가 `/p/chzzk/api/channels`처럼 플랫폼마다 나뉩니다([API 안내](API.md)).
 - 새 다운로드는 `recordings/<플랫폼>/downloads/`에 저장합니다. 예전에 받은 파일은 그 자리에 남습니다. 허브의 **전역설정 > 파일 관리자 > 추가 폴더**에 옛 다운로드 폴더(기본 `/recordings/replay`)를 넣어야 허브의 파일 탭과 아카이브 후보에 나옵니다. 추가 폴더에 녹화 폴더 전체(예: `/recordings`)를 넣어 뒀다면 그 항목을 빼야 설정을 저장할 수 있습니다. 플랫폼의 작업 목록에서도 내려받으려면 옛 다운로드 폴더(기본 `recordings/replay`)를 `- ./recordings/replay:/recordings/replay:ro`처럼 그 플랫폼의 `volumes`에 더합니다.
 
-되돌리려면 새 서버를 `docker compose down`으로 끝내고 보관한 옛 `.env`가 있으면 복원하고, 옛 `compose-0.4.1.yaml`의 이미지를 `:0.4.1`로 고쳐 띄웁니다. 그 사이의 녹화 파일은 남지만 새 기록은 옛 자료에 없습니다.
+#### 0.4.1로 되돌리기
+
+그 사이의 녹화 파일은 남지만 새 기록과 설정 변경은 옛 자료에 없습니다. `docker run`으로 쓰던 서버는 이름만 바꿔 둔 옛 컨테이너를 다시 띄웁니다.
+
+```sh
+docker compose down
+docker start vodrecorder-0.4.1
+```
+
+Compose로 쓰던 서버는 먼저 `compose-0.4.1.yaml`의 이미지를 `:0.4.1`로 고칩니다. 보관한 `.env-0.4.1`이 있으면 `.env`로 되돌립니다.
+
+```sh
+docker compose down
+docker compose -f compose-0.4.1.yaml up -d
+```
+
+새 판을 계속 쓰기로 했으면 옛 컨테이너(`docker rm vodrecorder-0.4.1`)와 옛 자료, 백업을 지웁니다.
 
 ### 치지직 채팅 작업기
 
