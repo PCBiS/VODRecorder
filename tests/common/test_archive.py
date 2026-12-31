@@ -346,14 +346,20 @@ def test_trash_and_settings(archive):
     local = old(a.local / "w.ts")
     a.s.store.set_settings({"fm_trash": True})
     x, y = listing(a)["items"]
-    denied, ok = delete(a, x["id"], y["id"]).json()["results"]
-    assert denied["reason"] == "refused" and src.exists()
-    assert ok["ok"] and ok["mode"] == "trash" and not local.exists()
-    assert any(p.is_file() for p in (a.local / ".trash").rglob("*"))
+    first, second = delete(a, x["id"], y["id"]).json()["results"]
+    assert first["ok"] and first["mode"] == "permanent" and not src.exists()
+    assert second["ok"] and second["mode"] == "permanent" and not local.exists()
+    assert not (a.owner.folder / ".trash").exists() and not (a.local / ".trash").exists()
+    assert (a.owner.folder / ".recorder-trash-pending").is_dir() and not list((a.owner.folder / ".recorder-trash-pending").iterdir())
+    assert (a.local / ".recorder-trash-pending").is_dir() and not list((a.local / ".recorder-trash-pending").iterdir())
     a.owner.settings.fm_trash = True
-    row, = listing(a)["items"]
-    done, = delete(a, row["id"]).json()["results"]
-    assert done["ok"] and done["mode"] == "trash" and not src.exists()
+    src2 = old(a.folder / "v2.mp4")
+    local2 = old(a.local / "w2.ts")
+    x2, y2 = listing(a)["items"]
+    done1, done2 = delete(a, x2["id"], y2["id"]).json()["results"]
+    assert done1["ok"] and done1["mode"] == "permanent" and not src2.exists()
+    assert done2["ok"] and done2["mode"] == "permanent" and not local2.exists()
+    assert not (a.owner.folder / ".trash").exists() and not (a.local / ".trash").exists()
 
 
 def test_delete_input_expiry_and_limit(archive, monkeypatch):
@@ -508,12 +514,71 @@ def test_interrupted_delete_keeps_its_first_request(archive, monkeypatch):
         item["stamp"] = dict(dev=st.st_dev, ino=st.st_ino, size=st.st_size, mtime_ns=st.st_mtime_ns)
         a.s.store._db.execute("UPDATE archive_candidates SET item=? WHERE id=?", (json.dumps(item), y["id"]))
     a.s.store.set_settings({"fm_trash": True})
+    a.owner.settings.fm_trash = True
     first, second = delete(a, x["id"], y["id"]).json()["results"]
     assert first["ok"] and first["mode"] == "permanent" and a.owner.bodies[0] == a.owner.bodies[1]
+    assert not (a.owner.folder / ".trash").exists()
     assert second["reason"] == "unknown" and local.exists()
 
 
-def test_delete_mode_changed_while_deleting_is_refused(archive, monkeypatch):
+def test_unfinished_legacy_trash_attempt_never_becomes_permanent(archive):
+    """이전 판에서 trash로 적힌 채 끝나지 않은 번호는 재요청해도 영구 삭제로 바뀌지 않는다."""
+    from live_recorder.hub import archive as api
+
+    a = archive
+    p_trash = old(a.folder / "a_trash.ts")
+    p_refuse = old(a.folder / "b_refuse.ts")
+    p_done = old(a.folder / "c_done.ts")
+    h_item = old(a.local / "d_hub.ts")
+    rows = {row["path"]: row for row in listing(a)["items"]}
+    r_trash = rows["chzzk/가/a_trash.ts"]
+    r_refuse = rows["chzzk/가/b_refuse.ts"]
+    r_done = rows["chzzk/가/c_done.ts"]
+    r_hub = rows[str(h_item)]
+
+    # 플랫폼에는 이미 trash로 끝난 뒤 허브가 결과를 못 적은 경우를 만든다
+    a.owner.settings.fm_trash = True
+    done_reply = a.owner.send(link.FILE_CHANGE.build(
+        actor="archive", op="delete", request_id=r_done["id"], path=r_done["path"],
+        expected=r_done["stamp"], delete_mode="trash"))
+    assert done_reply["ok"] and not p_done.exists() and (a.owner.folder / ".trash" / "c_done.ts").exists()
+    a.owner.bodies.clear()
+
+    # 이전 판이 archive_attempts.mode='trash'만 적고 결과 없이 끝난 상태를 심는다
+    now_ts = time.time()
+    with a.s.store._tx():
+        a.s.store._db.executemany(
+            "INSERT INTO archive_attempts(id, started, mode) VALUES(?,?,?)",
+            [(r["id"], now_ts, "trash") for r in (r_trash, r_refuse, r_done, r_hub)],
+        )
+
+    # 1) 허브 폴더: 끊긴 작업은 unknown, 원본 유지(휴지통 설정이 켜져 있어도 trash 직접 실행은 거부)
+    a.s.store.set_settings({"fm_trash": True})
+    res_hub, = delete(a, r_hub["id"]).json()["results"]
+    assert not res_hub["ok"] and res_hub["mode"] == "trash" and res_hub["reason"] == "unknown"
+    assert h_item.exists() and not (a.local / ".trash").exists()
+    assert api.local_delete(a.s.ctx.desk, r_hub, "trash") == "refused" and h_item.exists()
+
+    # 2) 플랫폼(fm_trash=True, 미실행): trash 그대로 보내 휴지통으로 옮긴다(영구 삭제 아님)
+    res_trash, = delete(a, r_trash["id"]).json()["results"]
+    assert res_trash["ok"] and res_trash["mode"] == "trash"
+    assert not p_trash.exists() and (a.owner.folder / ".trash" / "a_trash.ts").exists()
+    assert a.owner.bodies[-1]["delete_mode"] == "trash"
+
+    # 3) 플랫폼(fm_trash=False, 미실행): trash 그대로 보내 거부, 원본 유지
+    a.owner.settings.fm_trash = False
+    res_refuse, = delete(a, r_refuse["id"]).json()["results"]
+    assert not res_refuse["ok"] and res_refuse["mode"] == "trash" and res_refuse["reason"] == "refused"
+    assert p_refuse.exists() and a.owner.bodies[-1]["delete_mode"] == "trash"
+
+    # 4) 플랫폼(fm_trash=False, 이미 trash로 완료됨): 같은 본문 재조회로 충돌 없이 기존 성공을 돌려준다
+    res_done, = delete(a, r_done["id"]).json()["results"]
+    assert res_done["ok"] and res_done["mode"] == "trash"
+    assert (a.owner.folder / ".trash" / "c_done.ts").exists()
+    assert a.owner.bodies[-1]["delete_mode"] == "trash"
+
+
+def test_trash_toggle_while_deleting_still_deletes_permanently(archive, monkeypatch):
     a = archive
     local = old(a.local / "b.ts")
     row, = listing(a)["items"]
@@ -525,7 +590,9 @@ def test_delete_mode_changed_while_deleting_is_refused(archive, monkeypatch):
         return jobs
 
     monkeypatch.setattr(a.s.store, "prepare_archive", change)
-    assert delete(a, row["id"]).json()["results"][0]["reason"] == "refused" and local.exists()
+    result, = delete(a, row["id"]).json()["results"]
+    assert result["ok"] and result["mode"] == "permanent" and not local.exists()
+    assert not (a.local / ".trash").exists()
 
 
 def test_new_listing_keeps_the_earlier_numbers(archive):

@@ -7,6 +7,7 @@
 - 연도를 고르면 그 해 1~12월 단추가 한 줄에 나오고 영상 없는 달은 누를 수 없다
 - 작업 줄은 한 줄이고, 눌러 펼치면 상세와 로그가 보인다. 대기 줄마다 "기다리는 이유"를 되풀이하지 않는다
 - 채널 추가·지우기는 "채널 관리"를 눌러야 보인다
+- 표 위의 "지금 받는 작업" 칸, 전체 일시정지 중의 재개, 회선 대기 안내
 """
 
 import json
@@ -18,8 +19,8 @@ from urllib.parse import parse_qs, urlparse
 from test_settings_tabs import browser_site, open_page, until  # noqa: F401 - 같은 시험 서버를 쓴다
 
 CID = "0123456789abcdef0123456789abcdef"
-VIEWPORTS = ((945, 940), (1265, 1300), (1905, 940), (750, 750), (390, 844))  # 마지막은 휴대폰(가로 넘침 없음)
-NO_SCROLL = ((945, 940), (750, 750))
+VIEWPORTS = ((945, 940), (1149, 1168), (1265, 1300), (1905, 940), (750, 750), (390, 844))  # 마지막은 휴대폰(가로 넘침 없음)
+NO_SCROLL = ((945, 940), (1149, 1168), (750, 750))
 SHOTS = os.environ.get("DLUI_SHOTS")  # 주면 화면을 찍어 둔다(사람이 보는 용도)
 
 
@@ -343,4 +344,199 @@ def test_icon_buttons(browser_site):
     page.click("#replay-mode-jobs")
     page.hover('#jobs-body tr[data-job="job071"] [data-action="resume"]')
     shot(page, "icons-jobs-945x940")
+    assert not page.errors, page.errors
+
+
+GIB = 1024 ** 3
+BIG = {"progress": 46.5, "downloaded_bytes": int(22.6 * GIB), "total_bytes": int(48.5 * GIB), "quality_label": "1080p60"}
+
+
+def running_job(i=0, **extra):
+    return job(i, "running", **{"stage": "downloading", "speed_bps": 40_000_000, "eta_seconds": 6850, **BIG, **extra})
+
+
+def open_jobs(page, site, state):
+    """작업 탭을 연다. state의 jobs·gate·solo_jobs를 바꾸면 다음 읽기부터 따른다. 조작 요청은 state["posts"]에 모은다."""
+    fake_replay(page)
+
+    def reply(route, body):
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    def status(route):
+        body = {"enabled": True, "ready": True, "error": None, "folder": "replay", "connections": 4, "busy": True,
+                "active": len(state["jobs"]), "paused_jobs": 0, "admission": state["gate"]}
+        if "solo_jobs" in state:
+            body["solo_jobs"] = state["solo_jobs"]
+        reply(route, body)
+
+    def jobs(route):
+        wanted = parse_qs(urlparse(route.request.url).query)["status"][0]
+        rows = [j for j in state["jobs"] if (j["status"] == "completed") == (wanted == "completed") and wanted != "failed"]
+        reply(route, {"jobs": rows, "counts": {"attention": len(rows), "active": len(rows), "failed": 0, "completed": 0}})
+
+    def post(route):
+        state["posts"].append(urlparse(route.request.url).path.split("/api/replay/")[1])
+        reply(route, {"notice": None})
+
+    state.setdefault("posts", [])
+    state.setdefault("gate", {"open": True, "paused": False})
+    page.route(re.compile(r".*/api/replay/status$"), status)
+    page.route(re.compile(r".*/api/replay/jobs\?.*"), jobs)
+    page.route(re.compile(r".*/api/replay/jobs/[^/]+/(pause|resume|cancel)$"), post)
+    page.goto(site["url"] + "/#replay/jobs")
+    until(page, f"document.querySelectorAll('#jobs-body tr.job-row').length === {len(state['jobs'])}")
+
+
+def card_buttons(page):
+    return page.eval_on_selector_all("#replay-now .now-actions button:not([hidden])", "els => els.map(e => e.textContent.trim())")
+
+
+def row_actions(page, ident):
+    return page.eval_on_selector_all(f'#jobs-body tr[data-job="{ident}"] .actions > *', "els => els.map(e => e.getAttribute('aria-label'))")
+
+
+def first_row(page):
+    return page.get_attribute("#jobs-body tr.job-row >> nth=0", "data-job")
+
+
+def refresh(page):
+    page.evaluate("Promise.all([loadJobs(), loadReplayState()])")
+
+
+def wait_posts(page, state, count):
+    for _ in range(100):
+        if len(state["posts"]) >= count:
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(state["posts"])
+
+
+def test_now_job_card_follows_running_then_stopped_job(browser_site):
+    page = open_page(browser_site, width=945)
+    stopped = job(5, "paused", pause_reason="window", partial_bytes=2 * GIB, progress=30.0)
+    state = {"jobs": [job(3, "queued"), job(2, "queued"), stopped, running_job(1)]}  # 새 작업이 앞이다
+    open_jobs(page, browser_site, state)
+    assert page.is_visible("#replay-now") and page.inner_text("#replay-now-title") == "지금 받는 작업"
+    assert "작업 영상 1" in page.inner_text("#replay-now-name")
+    assert page.inner_text("#replay-now-note") == "46.5% · 22.6 GiB / 48.5 GiB · 38.1 MiB/s · 남은 1:54:10"
+    assert card_buttons(page) == ["일시정지", "취소"]
+    assert first_row(page) == "job001"  # 칸의 작업은 표에서도 맨 위, 나머지 차례는 그대로
+    assert page.eval_on_selector_all("#jobs-body tr.job-row", "els => els.map(e => e.dataset.job)") == ["job001", "job003", "job002", "job005"]
+    # 갱신해도 단추는 같은 요소라 초점이 남는다
+    page.focus("#replay-now-pause")
+    page.evaluate("window.__pause = document.getElementById('replay-now-pause')")
+    state["jobs"][3] = running_job(1, progress=47.0)
+    refresh(page)
+    until(page, "document.getElementById('replay-now-note').textContent.startsWith('47.0%')")
+    assert page.evaluate("document.activeElement === window.__pause")
+    page.click("#replay-now-pause")
+    wait_posts(page, state, 1)
+    page.click("#replay-now-cancel")
+    wait_posts(page, state, 2)
+    assert state["posts"] == ["jobs/job001/pause", "jobs/job001/cancel"]
+    # 실패·완료 거르기에서도 받는 작업은 보인다
+    page.click("[data-filter=completed]")
+    until(page, "document.querySelectorAll('#jobs-body tr.job-row').length === 0")
+    refresh(page)
+    assert page.is_visible("#replay-now") and "작업 영상 1" in page.inner_text("#replay-now-name")
+    page.click("[data-filter=attention]")
+    # 받는 작업이 없으면 부분 파일이 있는 멈춘 작업
+    state["jobs"] = [job(3, "queued"), stopped]
+    refresh(page)
+    until(page, "document.getElementById('replay-now-title').textContent === '멈춘 작업'")
+    assert card_buttons(page) == ["이어받기", "취소"]
+    assert page.inner_text("#replay-now-note") == "시간대 밖 · 30.0% · 부분 파일 2.0 GiB"
+    assert first_row(page) == "job005"
+    page.click("#replay-now-resume")
+    wait_posts(page, state, 3)
+    assert state["posts"][-1] == "jobs/job005/resume"
+    # 둘 다 없으면 감춘다(부분 파일이 없는 멈춤은 넣지 않는다)
+    state["jobs"] = [job(3, "queued"), job(4, "paused", pause_reason="user")]
+    refresh(page)
+    until(page, "document.getElementById('replay-now').hidden")
+    assert first_row(page) == "job003" and not page.is_visible("#replay-now")
+    assert not page.errors, page.errors
+
+
+def test_only_this_job_while_all_paused(browser_site):
+    page = open_page(browser_site, width=945)
+    state = {"jobs": [job(3, "queued"), job(2, "paused", pause_reason="user"), job(1, "paused", pause_reason="global", partial_bytes=GIB, progress=10.0)],
+             "gate": {"open": False, "reason": "global", "paused": True}, "solo_jobs": 0}
+    open_jobs(page, browser_site, state)
+    assert "받던 작업은 부분 파일을 남겼고" in page.inner_text("#replay-admission")
+    for ident in ("job001", "job002", "job003"):
+        assert row_actions(page, ident) == ["재개(이어받기)", "취소"], ident  # 단추 이름은 늘 같다
+    assert card_buttons(page) == ["이어받기", "취소"]
+    page.click('#jobs-body tr[data-job="job003"] [data-action="resume"]')
+    wait_posts(page, state, 1)
+    page.click("#replay-now-resume")
+    wait_posts(page, state, 2)
+    assert state["posts"] == ["jobs/job003/resume", "jobs/job001/resume"]
+    # 고른 작업: 다른 줄과 같은 상태 이름을 쓰고, 다시 멈출 수 있다
+    state["solo_jobs"] = 2
+    state["jobs"][0] = job(3, "queued", run_while_paused=True)
+    state["jobs"][2] = running_job(1, run_while_paused=True)
+    refresh(page)
+    until(page, "document.getElementById('replay-admission').textContent === '전체 일시정지 중입니다. 고른 2개만 받습니다.'")
+    until(page, "document.querySelector('#jobs-body tr[data-job=job003] .badge').textContent === '재개 대기'")
+    assert page.inner_text('#jobs-body tr[data-job="job001"] .badge') == "진행 중"
+    assert row_actions(page, "job003") == ["일시정지", "취소"] == row_actions(page, "job001")
+    assert card_buttons(page) == ["일시정지", "취소"]
+    assert not page.errors, page.errors
+
+
+def test_network_wait_notice(browser_site):
+    page = open_page(browser_site, width=945)
+    state = {"jobs": [job(2, "queued"), job(1, "paused", pause_reason="network", partial_bytes=GIB, progress=10.0)],
+             "gate": {"open": False, "reason": "network", "paused": False, "retry_at": "2026-12-31T00:05:00+00:00"}}
+    open_jobs(page, browser_site, state)
+    assert page.inner_text("#replay-admission") == "외부 회선에 연결하지 못했습니다. 09:05에 다시 시도합니다. 받은 부분은 남겨 두었습니다."
+    assert page.inner_text('#jobs-body tr[data-job="job001"] .badge') == "회선 대기"
+    assert "외부 회선 연결 실패" in page.inner_text('#jobs-body tr[data-job="job001"] .job-note')
+    assert card_buttons(page) == ["일시정지", "이어받기", "취소"]  # 바로 시도하거나 그만 시도하게 할 수 있다
+    assert "회선 대기 · 09:05에 다시 시도" in page.inner_text("#replay-now-note")
+    assert row_actions(page, "job001") == ["재개(이어받기)", "취소"]
+    for vw in (1149, 945, 750):  # 줄 단추는 진행 칸을 덮지 않고, 위 칸 단추 셋은 창 안에 있다
+        page.set_viewport_size({"width": vw, "height": 900})
+        page.wait_for_timeout(80)
+        gap, right = page.evaluate("""() => { const b = [...document.querySelectorAll('#jobs-body tr[data-job="job001"] .ico-btn, #replay-now button')].filter(n => n.offsetParent).map(n => n.getBoundingClientRect());
+          const first = document.querySelector('#jobs-body tr[data-job="job001"] .ico-btn').getBoundingClientRect();
+          const note = document.querySelector('#jobs-body tr[data-job="job001"] .job-note').getBoundingClientRect();
+          return [first.left - note.right, Math.max(...b.map(x => x.right))]; }""")
+        assert gap >= 0 and right <= vw, (vw, gap, right)
+    # 전체 일시정지 중에 고른 작업이 회선을 기다리면 두 까닭을 함께 보인다
+    state["gate"].update(reason="global", reasons=["global", "network"], paused=True)
+    state["solo_jobs"] = 1
+    refresh(page)
+    until(page, "document.getElementById('replay-admission').textContent === '전체 일시정지 중입니다. 고른 1개만 받습니다. 외부 회선에 연결하지 못했습니다. 09:05에 다시 시도합니다. 받은 부분은 남겨 두었습니다.'")
+    # 멈춰 있던 작업이 칸에 보이고 있어도 고른 작업이 칸과 표의 맨 위로 온다
+    state["jobs"] = [job(3, "queued"), job(2, "paused", pause_reason="network", partial_bytes=GIB, run_while_paused=True), job(1, "paused", pause_reason="user", partial_bytes=GIB)]
+    refresh(page)
+    until(page, "document.querySelector('#jobs-body tr.job-row').dataset.job === 'job002'")
+    assert not page.errors, page.errors
+
+
+def test_quality_progress_and_buttons_fit(browser_site):
+    page = open_page(browser_site, width=945)
+    state = {"jobs": [job(2, "queued", quality_label="1080p60"), running_job(1)],
+             "gate": {"open": False, "reason": "window", "paused": False}}
+    open_jobs(page, browser_site, state)
+    # 받은 것이 없는 대기 줄에는 막대가 없고 줄 높이는 같다
+    assert page.locator('#jobs-body tr[data-job="job002"] .bar').count() == 0
+    assert page.locator('#jobs-body tr[data-job="job001"] .bar').count() == 1
+    heights = page.eval_on_selector_all("#jobs-body tr.job-row", "els => els.map(e => Math.round(e.getBoundingClientRect().height))")
+    assert max(heights) - min(heights) <= 2, heights
+    assert page.inner_text('#jobs-body tr[data-job="job001"] .job-note') == "46.5% · 22.6 GiB / 48.5 GiB"
+    for vw, vh in ((1149, 1168), (945, 940), (861, 900), (750, 750), (1300, 900)):
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(80)
+        cut = page.evaluate("""() => [...document.querySelectorAll('#jobs-body tr.job-row td.jq, #jobs-body tr[data-job="job001"] .job-note')]
+          .filter(n => n.offsetParent && n.scrollWidth > n.clientWidth).map(n => n.textContent)""")
+        assert not cut, (vw, vh, cut)
+        out = page.evaluate("""() => ['replay-pause-all', 'jobs-cancel-all', 'jobs-remove-unfinished', 'replay-now-pause', 'replay-now-cancel']
+          .filter(id => { const r = document.getElementById(id).getBoundingClientRect(); return !r.width || r.left < 0 || r.right > window.innerWidth; })""")
+        assert not out, (vw, vh, out)
+        card = page.evaluate("document.getElementById('replay-now').getBoundingClientRect().height")
+        assert card <= 84, (vw, vh, card)  # 약 5rem
+        shot(page, f"now-job-{vw}x{vh}")
     assert not page.errors, page.errors

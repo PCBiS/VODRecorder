@@ -249,7 +249,7 @@ class HubStore:
         jobs: dict[str, dict[str, Any]] = {}
         with self._tx():
             new = []
-            mode = "trash" if self.settings()["fm_trash"] else "permanent"
+            mode = "permanent"
             for ident in dict.fromkeys(ids):
                 row = self._db.execute(
                     "SELECT c.item, c.expires, c.result, a.mode FROM archive_candidates c "

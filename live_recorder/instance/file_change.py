@@ -471,7 +471,8 @@ class FileChanges:
                 settings = self.settings()
                 if user and (not settings.fm_enabled or settings.fm_readonly):
                     raise Denied()
-                if op == "delete" and body.get("delete_mode") != ("trash" if settings.fm_trash else "permanent"):
+                if (op == "delete" and not (body["actor"] == "archive" and body.get("delete_mode") == "permanent")
+                        and body.get("delete_mode") != ("trash" if settings.fm_trash else "permanent")):
                     raise Denied()
             locked = self.fm._locks(held)
             if op == "mkdir":

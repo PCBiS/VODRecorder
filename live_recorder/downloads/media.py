@@ -28,7 +28,7 @@ import httpx
 from ..core import httpread, streamhost
 
 from . import hls_transport, resume, segments
-from .errors import ReplayFailure, ResumeVerificationFailure, classify_exception, record_diagnostic
+from .errors import NETWORK_CODES, ReplayFailure, ResumeVerificationFailure, classify_exception, record_diagnostic
 
 MPD_NS = "urn:mpeg:dash:schema:mpd:2011"
 MAX_ITEMS = 50
@@ -407,6 +407,7 @@ class RangeDownloader:
         self.done = 0
         self.total: int | None = None
         self._lock = threading.Lock()
+        self._stop = threading.Event()
         self._error: BaseException | None = None
         self._tasks: list[tuple[int, int]] = []
         self.part = self.MIN_PART
@@ -446,7 +447,7 @@ class RangeDownloader:
         if r.status_code == 200:
             size = r.headers.get("content-length")
             return (int(size) if size and size.isdigit() else None), False, validators
-        raise ReplayFailure({401: "http_401", 403: "http_403", 400: "http_400", 410: "http_410"}.get(
+        raise ReplayFailure({401: "http_401", 403: "http_403", 400: "http_400", 410: "http_410", 429: "rate_limited"}.get(
             r.status_code, "engine_operation_failed"))
 
     def _report(self, pos: int, n: int) -> None:
@@ -484,7 +485,7 @@ class RangeDownloader:
     def _fetch_range(self, client: httpx.Client, fd: int, start: int, end: int) -> None:
         pos = start
         for attempt in range(self.attempts):
-            if pos > end:
+            if pos > end or self._error is not None:
                 return
             try:
                 headers = self._headers(Range=f"bytes={pos}-{end}")
@@ -504,9 +505,11 @@ class RangeDownloader:
                 if pos > end:
                     return
             except httpx.HTTPError as e:  # 네트워크 오류는 받은 자리부터 다시 받는다. 디스크 오류(OSError)는 그대로 올린다
+                if self._error is not None:
+                    return
                 if attempt == self.attempts - 1:
                     raise ReplayFailure(classify_exception(e)) from None
-                time.sleep(min(10.0, 0.5 * 2 ** attempt))
+                self._stop.wait(min(10.0, 0.5 * 2 ** attempt))
         raise ReplayFailure("network_timeout")
 
     def _worker(self, fd: int) -> None:
@@ -520,6 +523,7 @@ class RangeDownloader:
         except BaseException as e:  # noqa: BLE001
             with self._lock:
                 self._error = self._error or e
+            self._stop.set()
 
     # ---- 이어받기 ----
     def _flush(self, fd: int) -> None:
@@ -657,7 +661,13 @@ class RangeDownloader:
 
     def run(self) -> None:
         with _client(self.timeout) as client:
-            self.total, ranged, validators = self._probe(client)
+            try:
+                self.total, ranged, validators = self._probe(client)
+            except Exception as exc:  # noqa: BLE001
+                code = exc.code if isinstance(exc, ReplayFailure) else classify_exception(exc)
+                if resume.has_prior(self.work) and code not in NETWORK_CODES:
+                    raise ResumeVerificationFailure(code) from None
+                raise ReplayFailure(code) from None
             done = self._resume(client, ranged, validators)
         if done is not None:
             fd = os.open(self.path, os.O_WRONLY | os.O_NOFOLLOW)
@@ -922,7 +932,13 @@ def download_split(video: Video, variant: Variant, out: str, ffmpeg: str, connec
                 refreshed["n"] += 1
                 if on_event:
                     on_event("refresh", reason=e.code, count=refreshed["n"])
-                fresh = reanalyze()
+                try:
+                    fresh = reanalyze()
+                except Exception as err:  # noqa: BLE001
+                    code = err.code if isinstance(err, ReplayFailure) else classify_exception(err)
+                    if resume.has_prior(work) and code not in NETWORK_CODES:
+                        raise ResumeVerificationFailure(code) from None
+                    raise ReplayFailure(code) from None
                 new = pick_variant(fresh.variants, variant.id)
                 video.expires_at = fresh.expires_at
                 video.max_request, video.max_connections = fresh.max_request or video.max_request, fresh.max_connections or video.max_connections
@@ -966,7 +982,13 @@ def download(video: Video, quality_id: str, section: tuple[float, float] | None,
         resume.restart(work, on_event, "not_resumable")  # ffmpeg 구간 받기는 이어받을 수 없다
         job.section_from_file(variant.url, out, *section)  # type: ignore[misc]
         return
-    media = resolve_media_playlist(variant.url, variant.height, variant.signed, auth=video.auth)
+    try:
+        media = resolve_media_playlist(variant.url, variant.height, variant.signed, auth=video.auth)
+    except Exception as exc:  # noqa: BLE001
+        code = exc.code if isinstance(exc, ReplayFailure) else classify_exception(exc)
+        if resume.has_prior(work) and code not in NETWORK_CODES:
+            raise ResumeVerificationFailure(code) from None
+        raise ReplayFailure(code) from None
     signed = variant.signed and hls_transport.is_signed_hls(media)  # 다른 출처의 재생목록에는 서명을 물려주지 않았다
     try:
         segments.SegmentDownloader(media, work, ffmpeg, section, signed, variant.id, media_headers(),

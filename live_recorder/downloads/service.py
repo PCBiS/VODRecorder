@@ -140,6 +140,11 @@ class ReplayService:
         self._admission[target] = (moment, state)
         return state
 
+    def clear_solo(self) -> None:
+        """전체 일시정지 스위치를 바꾸거나 다시 눌렀을 때 단독 실행 표시를 지운다."""
+        if self.manager is not None:
+            self.manager.clear_solo()
+
     def poke(self) -> None:
         """설정을 바꾼 뒤: 입장 상태를 바로 다시 따지고 대기열을 깨운다."""
         self._admission.clear()

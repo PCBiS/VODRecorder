@@ -19,6 +19,19 @@
     <div class="row end" id="enqueue-row" hidden><button class="btn primary btn-icon" id="enqueue"><svg class="dl-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>선택한 영상 받기</button></div>
     </div>
     <div id="replay-jobs-pane" class="replay-pane" role="tabpanel" aria-labelledby="replay-mode-jobs" hidden>
+    <!-- 대기열이 길어도 받는 작업(없으면 멈춘 작업)이 늘 보이게 표 위에 둔다. 단추는 다시 만들지 않고 감추기만 한다(초점 유지) -->
+    <section id="replay-now" class="panel now-job" aria-labelledby="replay-now-title" hidden>
+      <div class="now-main">
+        <div class="now-head"><span id="replay-now-title" class="muted">지금 받는 작업</span><strong id="replay-now-name"></strong></div>
+        <div class="bar" id="replay-now-bar"><span id="replay-now-fill"></span></div>
+        <div id="replay-now-note" class="muted now-note"></div>
+      </div>
+      <div class="now-actions">
+        <button class="btn small btn-icon" id="replay-now-pause" type="button" hidden><span>일시정지</span></button>
+        <button class="btn small btn-icon primary" id="replay-now-resume" type="button" hidden><span>이어받기</span></button>
+        <button class="btn small btn-icon danger" id="replay-now-cancel" type="button" hidden><span>취소</span></button>
+      </div>
+    </section>
     <div class="row jobs-bar">
       <div class="seg" id="job-filters" role="tablist" aria-label="작업 상태">
         <button class="seg-btn" type="button" data-filter="attention" aria-selected="true">확인 필요 <span data-count="attention"></span></button>

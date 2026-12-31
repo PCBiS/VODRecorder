@@ -435,6 +435,9 @@ class FakeChzzk:
                 if server.extra_get is not None:
                     try:
                         handled = server.extra_get(self.path, self.headers)
+                    except (BrokenPipeError, ConnectionResetError):
+                        self.close_connection = True
+                        return
                     except Exception as e:  # noqa: BLE001
                         handled = (500, {}, [str(e).encode()])
                     if handled is not None:
@@ -453,7 +456,7 @@ class FakeChzzk:
                             for chunk in body:
                                 self.wfile.write(chunk)
                         except (BrokenPipeError, ConnectionResetError, OSError):
-                            pass
+                            self.close_connection = True
                         return
                 parts = path.strip("/").split("/")
                 try:

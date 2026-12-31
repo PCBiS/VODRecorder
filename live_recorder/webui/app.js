@@ -254,7 +254,7 @@ function formatWhen(value, opts) {
   const h = k.getUTCHours(), mi = k.getUTCMinutes(), sec = k.getUTCSeconds();
   const days = {
     "YYYY-MM-DD": `${Y}-${pad(M)}-${pad(D)}`, "YYYY.MM.DD": `${Y}.${pad(M)}.${pad(D)}`, "YYYY/MM/DD": `${Y}/${pad(M)}/${pad(D)}`,
-    "YY.MM.DD": `${pad(Y % 100)}.${pad(M)}.${pad(D)}`, "MM/DD": `${pad(M)}/${pad(D)}`, "M월 D일": `${M}월 ${D}일`,
+    "YY.MM.DD": `${pad(Y % 100)}.${pad(M)}.${pad(D)}`, "YY/MM/DD": `${pad(Y % 100)}/${pad(M)}/${pad(D)}`, "MM/DD": `${pad(M)}/${pad(D)}`, "M월 D일": `${M}월 ${D}일`,
   };
   const withSec = (text) => (seconds || shapes.time === "HH:MM:SS" ? `${text}:${pad(sec)}` : text);
   let clock;
@@ -566,12 +566,56 @@ function bindTabsScroll() {
   updateTabsScroll();
 }
 
+// ---- 잘린 글자 풍선 도움말 ----
+// 화면마다 title을 붙이지 않고 문서 하나의 mouseover 처리로 전체 글자를 보인다.
+// 원래 title이 있는 요소(와 그 안쪽)는 건드리지 않고, 스스로 넣은 title만 표시해 갱신·제거한다.
+const AUTO_TITLE_ATTR = "data-auto-title";
+const ELLIPSIS_DEPTH = 4;
+let ellipsisBound = false;
+
+function _hasOwnTitle(node) {
+  return node.hasAttribute("title") && (!node.hasAttribute(AUTO_TITLE_ATTR) || node.getAttribute("title") !== node.getAttribute(AUTO_TITLE_ATTR));
+}
+
+function updateEllipsisTitle(target) {
+  let node = target instanceof Element ? target : (target && target.parentElement);
+  if (!node) return;
+  for (let cur = node; cur; cur = cur.parentElement) {
+    if (_hasOwnTitle(cur)) return;
+  }
+  for (let depth = 0; node && depth < ELLIPSIS_DEPTH; depth += 1, node = node.parentElement) {
+    const style = getComputedStyle(node);
+    const isAuto = node.hasAttribute(AUTO_TITLE_ATTR) && node.getAttribute("title") === node.getAttribute(AUTO_TITLE_ATTR);
+    if (style.textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth) {
+      const text = (node.textContent || "").trim();
+      if (text) {
+        if (node.getAttribute("title") !== text) node.setAttribute("title", text);
+        if (node.getAttribute(AUTO_TITLE_ATTR) !== text) node.setAttribute(AUTO_TITLE_ATTR, text);
+        return;
+      }
+    }
+    if (isAuto) {
+      node.removeAttribute("title");
+      node.removeAttribute(AUTO_TITLE_ATTR);
+    } else if (node.hasAttribute(AUTO_TITLE_ATTR) && !node.hasAttribute("title")) {
+      node.removeAttribute(AUTO_TITLE_ATTR);
+    }
+  }
+}
+
+function bindEllipsisTitles() {
+  if (ellipsisBound) return;
+  ellipsisBound = true;
+  document.addEventListener("mouseover", (ev) => updateEllipsisTitle(ev.target));
+}
+
 function bindCommon() {
   showThemeButton(currentTheme());
   $("theme").addEventListener("click", () => {
     const i = THEMES.findIndex((x) => x[0] === currentTheme());
     applyTheme(THEMES[(i + 1) % THEMES.length][0]);
   });
+  bindEllipsisTitles();
   bindTabsScroll();
   for (const spec of Object.values(VIEWS)) if (spec.bindCommon) spec.bindCommon();
 }

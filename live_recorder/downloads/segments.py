@@ -35,7 +35,7 @@ import httpx
 from ..core import httpread
 
 from . import hls_transport, resume
-from .errors import ReplayFailure, ResumeVerificationFailure, classify_exception, record_diagnostic
+from .errors import NETWORK_CODES, ReplayFailure, ResumeVerificationFailure, classify_exception, record_diagnostic
 
 SEG_DIR = "seg"
 NAME = re.compile(r"(\d{6})-(\d{1,15})\.(ts|m4s)\Z")
@@ -245,7 +245,11 @@ class SegmentDownloader:
             except httpx.HTTPError as e:
                 if attempt == self.attempts - 1:
                     raise ReplayFailure(classify_exception(e)) from None
-                time.sleep(min(10.0, 0.5 * 2 ** attempt))
+                delay = min(10.0, 0.5 * 2 ** attempt)
+                if stop is not None:
+                    stop.wait(delay)
+                else:
+                    time.sleep(delay)
         raise ReplayFailure("network_timeout")
 
     def _fetch_bytes(self, client: httpx.Client, url: str, *, verify: bool = False) -> bytes:
@@ -339,6 +343,7 @@ class SegmentDownloader:
 
     # ---- 실행 ----
     def run(self, out: str) -> None:
+        prior = resume.has_prior(self.work)
         try:
             if self.auth is not None:
                 with self._client() as client:
@@ -350,11 +355,17 @@ class SegmentDownloader:
                 hls_transport._checked_origin(self.url, self.host_check)
                 raw = hls_transport._fetch_manifest(self.url, self.headers)
                 payload = hls_transport.rewrite_media_playlist(raw, self.url, self.signed, self.host_check)
-        except ReplayFailure:
-            raise
         except Exception as exc:  # noqa: BLE001
-            raise ReplayFailure(classify_exception(exc)) from None
-        playlist = Playlist(payload)  # Unsupported면 작업 폴더를 건드리기 전에 나간다
+            code = exc.code if isinstance(exc, ReplayFailure) else classify_exception(exc)
+            if prior and code not in NETWORK_CODES:
+                raise ResumeVerificationFailure(code) from None
+            raise ReplayFailure(code) from None
+        try:
+            playlist = Playlist(payload)  # Unsupported면 작업 폴더를 건드리기 전에 나간다
+        except ReplayFailure as exc:
+            if prior and exc.code not in NETWORK_CODES:
+                raise ResumeVerificationFailure(exc.code) from None
+            raise
         chosen, offset = playlist.select(self.section)
         total_seconds = sum(playlist.segments[i]["duration"] for i in chosen) or 1.0
         with self._client() as client:

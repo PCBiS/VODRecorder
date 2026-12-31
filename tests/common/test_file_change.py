@@ -166,6 +166,41 @@ def test_delete_mode(env, trash):
     assert not src.exists() and (env.own / ".trash/a").exists() == trash
 
 
+def test_delete_mode_archive_permanent_ignores_trash_only(env):
+    """archive의 permanent만 휴지통 설정과 무관하게 허용하고, 다른 주체와 그 밖의 방식은 그대로 검사한다."""
+    src = env.own / "a"
+    src.write_bytes(b"video")
+    env.settings.fm_trash = True
+    exp = expected(src)
+    # user·reencode는 휴지통이 켜져 있으면 permanent가 여전히 거부된다
+    assert send(env, "delete", actor="user", number="u1", delete_mode="permanent")["reason"] == "refused"
+    assert send(env, "delete", actor="reencode", number="r1", expected=exp, delete_mode="permanent")["reason"] == "refused"
+    assert send(env, "delete", actor="archive", number="a0", expected=exp)["reason"] == "refused"
+    assert src.exists()
+    # archive의 permanent는 휴지통이 켜져 있어도 바로 지우고 .trash에 남기지 않는다
+    assert send(env, "delete", actor="archive", number="a1", expected=exp, delete_mode="permanent")["ok"]
+    assert not src.exists() and not (env.own / ".trash").exists()
+    # user의 trash는 그대로 휴지통으로 간다
+    user_file = env.own / "u"
+    user_file.write_bytes(b"user")
+    assert send(env, "delete", path="own/u", actor="user", number="u2", delete_mode="trash")["ok"]
+    assert not user_file.exists() and (env.own / ".trash/u").exists()
+    # archive의 trash는 휴지통 설정을 그대로 따른다(켜짐이면 휴지통, 꺼짐이면 거부)
+    legacy_on = env.own / "legacy_on"
+    legacy_on.write_bytes(b"old")
+    assert send(env, "delete", path="own/legacy_on", actor="archive", number="a2",
+                expected=expected(legacy_on), delete_mode="trash")["ok"]
+    assert not legacy_on.exists() and (env.own / ".trash/legacy_on").exists()
+    env.settings.fm_trash = False
+    legacy_off = env.own / "legacy_off"
+    legacy_off.write_bytes(b"old2")
+    assert send(env, "delete", path="own/legacy_off", actor="archive", number="a3",
+                expected=expected(legacy_off), delete_mode="trash")["reason"] == "refused"
+    assert send(env, "delete", path="own/legacy_off", actor="reencode", number="r2",
+                expected=expected(legacy_off), delete_mode="trash")["reason"] == "refused"
+    assert legacy_off.exists()
+
+
 def reserve(env, dest="own/b", *, number="reserve", rid="r"):
     src = env.own / "a"
     if not src.exists():

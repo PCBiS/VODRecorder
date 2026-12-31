@@ -39,7 +39,7 @@ from ..core import naming
 from ..core.gate import EXTRA
 from ..core.pathguard import guard
 from . import admission as adm
-from .errors import ERROR_MESSAGES, ReplayError, ReplayFailure, ResumeVerificationFailure, classify_exception, safe_code
+from .errors import ERROR_MESSAGES, NETWORK_CODES, ReplayError, ReplayFailure, ResumeVerificationFailure, classify_exception, safe_code
 from . import resume as resume_state  # #17. 부분 파일의 받은 양(이어받기 기록). 메서드 resume와 이름이 겹치지 않게
 from .resume import has_prior
 from ..instance import scope
@@ -58,6 +58,7 @@ RESUME_WAIT = {
     'global': '전체 일시정지 중이라 지금은 받지 않습니다. 전체 재개를 누르면 이어받습니다.',
 }
 RESUME_WAIT_OTHERS = '다른 플랫폼이 녹화 중이라 지금은 받지 않습니다. 녹화와 마무리가 끝나면 자동으로 이어받습니다.'
+RESUME_SOLO = '전체 일시정지는 그대로 두고 이 작업만 받습니다.'
 RESUME_START = {
     'recording': '녹화와 마무리가 끝나 재개한 작업을 시작합니다.',
     'window': '다운로드 시간대가 열려 재개한 작업을 시작합니다.',
@@ -89,6 +90,7 @@ MAX_SELECT = 30
 JOB_FILTERS = {'attention': ('queued', 'running', 'finalizing', 'cancelling', 'paused', 'failed', 'interrupted'),
                'active': ACTIVE, 'failed': ('failed', 'interrupted', 'cancelled'), 'completed': ('completed',)}
 SPEED_WINDOW = 10.0  # 속도·남은 시간을 재는 구간(초)
+NETWORK_BACKOFF = (30.0, 60.0, 120.0, 300.0)  # 회선 단절 연속 실패 대기 간격(초)
 RESUME_MESSAGES = {  # 이어받기·처음부터 받기를 작업에 적는 문장
     'not_resumable': '구간 받기는 이어받을 수 없어 처음부터 다시 받습니다.',
     'no_range': '영상 서버가 범위 요청을 받지 않아 처음부터 다시 받습니다.',
@@ -157,7 +159,8 @@ class ReplayManager:
                  low_priority: Callable[[], bool] | None = None, admission: Callable[[], dict] | None = None,
                  poll: float = 1.0, monitor_interval: float = .5, request_gate: Callable[[str], Any] | None = None,
                  preallocate: Callable[[], bool] | None = None, peers: Alone | None = None,
-                 db_name: str = DB_NAME, lock_name: str = LOCK_NAME):
+                 db_name: str = DB_NAME, lock_name: str = LOCK_NAME,
+                 network_backoff: tuple[float, ...] | list[float] = NETWORK_BACKOFF):
         self.request_gate = request_gate  # 플랫폼 요청 창구(중심부의 것을 확장 접점으로 받는다)
         self.root = safe_path(download_root)
         self.download_base = safe_path(download_base) if download_base is not None else self.root.parent
@@ -209,6 +212,11 @@ class ReplayManager:
         self.held = set()  # 부분 파일을 남겨 둔 일시정지 작업(잠금)
         self.reserve = {}  # 받는 중인 작업 ID → 앞으로 더 쓸 공간
         self.claim_need = 0  # 차례가 된 작업이 시작하려면 더 있어야 하는 공간
+        self.network_backoff = tuple(max(0.0, float(x)) for x in network_backoff) or NETWORK_BACKOFF
+        self._net_streak = 0  # 회선 단절 연속 실패 수
+        self._net_until = 0.0
+        self._net_retry_at = None
+        self._net_fails = {}  # 작업 ID → 연속 회선 실패 수
         self.close_task = None
         self.stopping = False
         self.closed = False
@@ -227,7 +235,7 @@ class ReplayManager:
                 data = json.loads(row['payload'])
                 data.update(status='interrupted', updated_at=now(), error='서버가 중단되었습니다. 다시 시도해 주세요.')
                 if row['kind'] == 'job':
-                    data.update(stage='interrupted', can_download=False, speed_bps=0, eta_seconds=None)
+                    data.update(stage='interrupted', can_download=False, speed_bps=0, eta_seconds=None, run_while_paused=False)
                 self.store.save(row['kind'], row['owner'], data)
                 if row['kind'] == 'analysis' and data.get('_auto'):
                     self._auto_fail(row['owner'], data, 'interrupted', None, '서버가 중단되었습니다. 다시 시도해 주세요.')
@@ -365,7 +373,7 @@ class ReplayManager:
     def duplicates(self, entries):
         """(열쇠, 제목) 목록 가운데 이미 받았거나 대기·진행 중인 것의 제목."""
         states = self.video_states(key for key, _ in entries)
-        return [title for key, title in entries if states.get(key) in ('downloaded', 'missing', 'queued', 'running')]
+        return [title for key, title in entries if states.get(key) not in (None, 'failed')]
 
     def _check_duplicates(self, entries, confirm):
         if confirm is True:
@@ -512,6 +520,37 @@ class ReplayManager:
         return paths
 
     # ---- 입장과 일시정지 ----
+    def _network_retry_at(self):
+        if self._net_until and time.monotonic() < self._net_until:
+            return self._net_retry_at
+        self._net_until = 0.0
+        self._net_retry_at = None
+        return None
+
+    def _net_failed(self, ident):
+        self._net_streak += 1
+        self._net_fails[ident] = self._net_fails.get(ident, 0) + 1
+        delay = self.network_backoff[min(self._net_streak - 1, len(self.network_backoff) - 1)]
+        self._net_until = time.monotonic() + delay
+        self._net_retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+
+    def _net_reset(self):
+        self._net_streak = 0
+        self._net_until = 0.0
+        self._net_retry_at = None
+        self._net_fails.clear()
+
+    def _net_wake(self, ident=None):
+        self._net_until = 0.0
+        self._net_retry_at = None
+        if ident is not None:
+            self._net_fails.pop(ident, None)
+
+    def _order_jobs(self, rows):
+        if not self._net_fails:
+            return rows
+        return sorted(rows, key=lambda r: self._net_fails.get(json.loads(r['payload'])['id'], 0) // 5)
+
     def _free_to_start(self):
         """새로 시작할 때 볼 여유 공간: 직접 잰 값에서 다른 플랫폼이 쓰겠다고 알린 양을 뺀다."""
         return self.peers.free_to_start(int(self.disk_free(safe_path(self.root))), self.min_free_bytes)
@@ -538,7 +577,7 @@ class ReplayManager:
         except (OSError, ValueError):
             low = True
         state['space_need'] = max(0, int(need))
-        return adm.with_space(state, low)
+        return adm.with_network(adm.with_space(state, low), self._network_retry_at())
 
     @staticmethod
     def space_need(job, on_disk=None, prealloc=True):
@@ -564,6 +603,26 @@ class ReplayManager:
 
     def paused_count(self):
         return self.db.execute("SELECT count(*) FROM records WHERE kind='job' AND status='paused'").fetchone()[0]
+
+    def solo_count(self):
+        """전체 일시정지를 무시하고 받기로 표시한 끝나지 않은 작업 수."""
+        return self.db.execute(
+            "SELECT count(*) FROM records WHERE kind='job' "
+            "AND status NOT IN ('completed','failed','cancelled','interrupted') "
+            "AND json_extract(payload,'$.run_while_paused')=1").fetchone()[0]
+
+    def clear_solo(self):
+        """전체 일시정지 스위치를 바꾸거나 다시 눌렀을 때 모든 작업의 단독 실행 표시를 지운다."""
+        with self.db:
+            rows = self.db.execute(
+                "SELECT owner,payload FROM records WHERE kind='job' "
+                "AND status NOT IN ('completed','failed','cancelled','interrupted') "
+                "AND json_extract(payload,'$.run_while_paused')=1").fetchall()
+            for row in rows:
+                data = json.loads(row['payload'])
+                data.update(run_while_paused=False, updated_at=now())
+                self.store.save('job', row['owner'], data)
+        return len(rows)
 
     @staticmethod
     def _partial_size(work, allocated=False):
@@ -614,12 +673,12 @@ class ReplayManager:
         status = job['status']
         if status == 'queued':
             job.update(status='paused', stage='paused', pause_reason='user', paused_at=now(), updated_at=now(),
-                       speed_bps=0, eta_seconds=None, resume_wait=None)
+                       speed_bps=0, eta_seconds=None, resume_wait=None, run_while_paused=False)
             self._save('job', owner, job)
             self._log(ident, '일시정지했습니다.')
         elif status == 'paused':
-            if job.get('pause_reason') != 'user':
-                job.update(pause_reason='user', updated_at=now(), resume_wait=None)
+            if job.get('pause_reason') != 'user' or job.get('run_while_paused'):
+                job.update(pause_reason='user', updated_at=now(), resume_wait=None, run_while_paused=False)
                 self._save('job', owner, job)
                 self._log(ident, '일시정지했습니다. 재개할 때까지 다시 시작하지 않습니다.')
         elif status == 'running' and ident in self.done:
@@ -636,13 +695,19 @@ class ReplayManager:
         return self.get_job(owner, ident)
 
     async def resume(self, owner, ident):
-        """일시정지한 작업을 대기열 순서대로 다시 받는다. 부분 파일이 있으면 이어받는다."""
+        """일시정지한 작업을 대기열 순서대로 다시 받는다. 부분 파일이 있으면 이어받는다.
+        전체 일시정지 중에는 대기(queued) 작업도 허용하고, 이 작업만 전체 일시정지를 무시한다."""
         self._available()
         job = self._get('job', owner, ident)
-        if job['status'] != 'paused':
+        state = self.gate(self.space_need(job, prealloc=self.preallocate()), job.get('policy_target'))
+        global_paused = 'global' in (state.get('reasons') or ())
+        if job['status'] not in ('paused', 'queued') or (job['status'] == 'queued' and not global_paused):
             raise ReplayError(409, '일시정지한 작업만 재개할 수 있습니다.')
+        self._net_wake(ident)  # 사용자가 재개하면 회선 대기 시각을 기다리지 않고 바로 시도한다
         if api.find_kind(job.get('kind') or 'video') is None:
             job.update(pause_reason=EXTENSION_OFF, updated_at=now())  # 확장을 다시 켜면 차례대로 이어 받는다
+        elif job['status'] == 'queued':
+            job['updated_at'] = now()
         elif has_prior(self.work_root / ident):
             job.update(pause_reason='queue', updated_at=now())  # 부분 파일을 지키려고 일시정지 상태로 차례를 기다린다
         else:
@@ -650,15 +715,18 @@ class ReplayManager:
             self.held.discard(ident)
         # 입장이 닫혀 있으면(녹화 중 등) 바로 받지 않는다. 그 이유를 작업 로그와 응답에 남겨 왜 기다리는지 알린다
         wait = None
+        notice = None
         if job.get('pause_reason') != EXTENSION_OFF:
-            state = self.gate(self.space_need(job, prealloc=self.preallocate()), job.get('policy_target'))
-            if not state['open'] and not state.get('error') and state.get('reason') in RESUME_WAIT:
-                wait = state['reason']
+            effective = adm.without_global(state) if global_paused else state
+            if global_paused:
+                job['run_while_paused'] = True
+            if not effective['open'] and not effective.get('error') and effective.get('reason') in RESUME_WAIT:
+                wait = effective['reason']
+                notice = RESUME_WAIT_OTHERS if wait == 'recording' and effective.get('others_recording') else RESUME_WAIT[wait]
+            elif global_paused:
+                notice = RESUME_SOLO
         job['resume_wait'] = wait
         self._save('job', owner, job)
-        notice = RESUME_WAIT[wait] if wait else None
-        if wait == 'recording' and state.get('others_recording'):
-            notice = RESUME_WAIT_OTHERS
         self._log(ident, '재개를 요청했습니다.' + (' ' + notice if notice else ''))
         self.wake['job'].set()
         result = self.get_job(owner, ident)
@@ -764,7 +832,7 @@ class ReplayManager:
         return dict(status='queued', stage='queued', progress=None, speed_bps=0, eta_seconds=None, downloaded_bytes=0,
                     total_bytes=None, updated_at=now(), queued_at=now(), error=None, error_code=None, filename=None,
                     can_download=False, pause_reason=None, paused_at=None, partial_bytes=None, resume_note=None, resume_wait=None,
-                    allocated_bytes=None, prealloc_need=None, _download_root=str(self.root))
+                    run_while_paused=False, allocated_bytes=None, prealloc_need=None, _download_root=str(self.root))
 
     def _capacity(self, owner, amount, *, new_records=True):
         if self.db.execute("SELECT count(*) FROM records WHERE kind='job' AND status NOT IN ('completed','failed','cancelled','interrupted')").fetchone()[0] + amount > 100:
@@ -868,6 +936,7 @@ class ReplayManager:
     @staticmethod
     def _with_block(job):
         """꺼진 확장의 작업: 목록에 두되 진행하지 않는다는 표시를 붙인다(취소·삭제는 된다)."""
+        job['run_while_paused'] = bool(job.get('run_while_paused'))
         if job.get('status') not in TERMINAL and api.find_kind(job.get('kind') or 'video') is None:
             job['blocked'] = api.BLOCKED
         return job
@@ -894,11 +963,13 @@ class ReplayManager:
         job = self._get('job', owner, ident)
         if job['status'] in TERMINAL:
             return self.get_job(owner, ident)
+        self._net_fails.pop(ident, None)
         finished = self.done.get(ident)
         active = finished is not None
         if active:
             self.cancel_requested.add(ident)
-        job.update(status='cancelling' if active else 'cancelled', stage='cancelling' if active else 'cancelled', updated_at=now())
+        job.update(status='cancelling' if active else 'cancelled', stage='cancelling' if active else 'cancelled',
+                   run_while_paused=False, updated_at=now())
         self._save('job', owner, job)
         self._log(ident, '취소를 요청했습니다.')
         if not active:
@@ -1127,6 +1198,7 @@ class ReplayManager:
         reported = {}  # 수신 프로세스가 알린 받은 양과 전체 크기
         settled = False  # 미리 잡기를 지났다: 시작할 때 알린 예산 대신 실제로 더 쓸 양을 알린다
         allocated = False  # 저장 공간을 잡아 두었다: 받는 동안 여유가 더 줄지 않는다
+        net_baseline = int(data.get('partial_bytes') or 0) if kind == 'job' else 0
 
         def remaining():
             if 'estimate' in reported:  # HLS형은 영상 크기의 두 배가 든다
@@ -1134,7 +1206,7 @@ class ReplayManager:
             return 0 if allocated else max(0, reported.get('total', 0) - reported.get('bytes', 0))
 
         async def reader():
-            nonlocal result, worker_error, settled, allocated
+            nonlocal result, worker_error, settled, allocated, net_baseline
             async for raw in proc.stdout:
                 event = json.loads(raw)
                 if not isinstance(event, dict):
@@ -1172,6 +1244,9 @@ class ReplayManager:
                         amount, total = event.get('bytes'), event.get('total')
                         if type(amount) is int and amount >= 0:
                             reported['bytes'] = amount
+                            if amount > net_baseline:
+                                net_baseline = amount
+                                self._net_reset()
                         if type(total) is int and total > 0:
                             reported['total'] = total
                         settled = settled or bool(reported.get('bytes'))
@@ -1196,6 +1271,10 @@ class ReplayManager:
                         settled = True
                         self.peers.hold(ident, remaining(), tell=True)
                     if name == 'resume':
+                        if event.get('mode') == 'restart':
+                            net_baseline = 0
+                        elif event.get('mode') in ('range', 'segments') and type(event.get('bytes')) is int:
+                            net_baseline = max(net_baseline, event['bytes'])
                         self._resume_event(ident, job, event)
                     if name == 'meta' and job.get('quality') is None:
                         self._meta_event(job, event)
@@ -1204,6 +1283,7 @@ class ReplayManager:
             return await proc.wait()
 
         async def monitor():
+            nonlocal net_baseline
             samples = deque()
             while True:
                 await asyncio.sleep(self.monitor_interval)
@@ -1219,6 +1299,8 @@ class ReplayManager:
                         if settled:
                             self.peers.hold(ident, remaining())
                         state = self.gate(self.reserve.get(ident, 0), data.get('policy_target'), running=True)
+                        if self._get('job', owner, ident).get('run_while_paused'):
+                            state = adm.without_global(state)
                         if state['suspend']:
                             reason = self.suspend_requests[ident] = state['reason']
                             self.suspend_labels[ident] = state.get('reason_label')
@@ -1230,6 +1312,9 @@ class ReplayManager:
                         amount = 0  # 미리 잡은 파일 크기는 받은 양이 아니다
                     else:
                         amount = self._bytes(work)
+                    if amount > net_baseline:
+                        net_baseline = amount
+                        self._net_reset()
                     job = self._get('job', owner, ident)
                     if job['status'] != 'cancelling' and not self.stopping:
                         moment = time.monotonic()
@@ -1448,6 +1533,7 @@ class ReplayManager:
             f"AND COALESCE(json_extract(payload,'$.kind'),'video') IN ({','.join('?' * len(active))}) "
             "ORDER BY COALESCE(json_extract(payload,'$.queued_at'), json_extract(payload,'$.updated_at')), rowid LIMIT 200",
             active).fetchall()
+        rows = self._order_jobs(rows)
         # 대기열 순서대로 본다. 시간대는 작업의 채널마다 다를 수 있어(채널에 자기 규칙이 있으면 그것을 따른다)
         # 시간대 밖인 작업은 건너뛰고 다음 작업을 본다. 다른 이유(전체 정지·여유 공간·녹화 중)로 닫혀 있으면 아무것도 시작하지 않는다
         for row in rows:
@@ -1455,10 +1541,13 @@ class ReplayManager:
             # 크기를 아는 HLS형(이어받을 작업)은 앞으로 쓸 공간까지 있어야 시작한다. 모르면 0이다
             self.claim_need = self.space_need(job, prealloc=self.preallocate())
             state = self.gate(self.claim_need, job.get('policy_target'))
+            solo = bool(job.get('run_while_paused'))
+            if solo:
+                state = adm.without_global(state)
             if state['open']:
                 self.claim_need = 0
                 return row
-            if state.get('reason') != 'window':
+            if state.get('reason') != 'window' and not (not solo and state.get('reason') == 'global'):
                 return None  # 기다리는 몫(claim_need)은 남겨 둔다: 상태 조회가 여유 공간 부족을 같은 값으로 보인다
         self.claim_need = 0
         return None
@@ -1538,10 +1627,11 @@ class ReplayManager:
                     target = publish.result()
                     data.update(status='completed', stage='completed', completed_at=now(), filename=target.name, can_download=True,
                                 progress=100, downloaded_bytes=target.stat().st_size, speed_bps=0, eta_seconds=None,
-                                partial_bytes=None, media_seconds=round(duration, 3))
+                                partial_bytes=None, media_seconds=round(duration, 3), run_while_paused=False)
                     with self.db:
                         self._remember(data)
                     self._log(ident, '검증을 마친 영상 파일을 저장했습니다.')
+                    self._net_reset()
                 data['updated_at'] = now()
                 self._save(kind, owner, data)
                 if cancelled_during_publish:
@@ -1553,8 +1643,12 @@ class ReplayManager:
                 label = self.suspend_labels.pop(ident, None)
                 if reason is None and isinstance(failure, JobSuspended):
                     reason = failure.reason
-                if reason is None and kind == 'job' and isinstance(failure, ReplayFailure) and failure.code == 'space_wait':
-                    reason = 'space'  # 미리 잡을 공간이 모자라다: 실패가 아니라 기다린다
+                if reason is None and kind == 'job' and isinstance(failure, ReplayFailure):
+                    if failure.code == 'space_wait':
+                        reason = 'space'  # 미리 잡을 공간이 모자라다: 실패가 아니라 기다린다
+                        self._net_reset()
+                    elif failure.code in NETWORK_CODES:
+                        reason = 'network'  # 수신 프로세스가 알린 회선 오류: 부분 파일을 남기고 기다린다
                 if reason is not None and data['status'] == 'running':
                     # 일시정지: 부분 파일을 남기고 이유를 적는다. 취소가 함께 왔으면 취소가 이긴다
                     keep = True
@@ -1563,12 +1657,18 @@ class ReplayManager:
                     data.update(status='paused', stage='paused', pause_reason=reason, paused_at=now(), updated_at=now(),
                                 speed_bps=0, eta_seconds=None, partial_bytes=partial, allocated_bytes=allocated,
                                 error=None, error_code=None)
+                    if reason in ('user', 'global'):
+                        data['run_while_paused'] = False
                     self.held.add(ident)
                     self._save(kind, owner, data)
                     kept = f"받은 부분({_size(partial)})을 남겼습니다." if partial else "아직 받은 부분이 없습니다."  # 공간 부족 대기는 받기 전에 멈춘다
                     self._log(ident, f"일시정지했습니다({label or adm.REASON_LABELS.get(reason, reason)}). {kept}")
+                    if reason == 'network':
+                        self._net_failed(ident)
                 else:
                     status = 'interrupted' if self.stopping else 'cancelled' if data['status'] == 'cancelling' else 'failed'
+                    if kind == 'job' and status == 'failed':
+                        self._net_reset()
                     code = safe_code(classify_exception(failure))
                     owner_kind = api.registered_kind(data.get('kind')) if kind == 'job' else None
                     message = ('서버 종료로 작업이 중단되었습니다.' if status == 'interrupted' else
@@ -1583,7 +1683,7 @@ class ReplayManager:
                     data.update(status=status, updated_at=now(), error=None if status == 'cancelled' else message,
                                 error_code=code if status == 'failed' else None)
                     if kind == 'job':
-                        data.update(stage=status, speed_bps=0, eta_seconds=None, can_download=False)
+                        data.update(stage=status, speed_bps=0, eta_seconds=None, can_download=False, run_while_paused=False)
                         self._log(ident, {'interrupted': '서버 종료로 작업이 중단되었습니다.', 'cancelled': '작업을 취소했습니다.'}.get(status, message), 'info' if status == 'cancelled' else 'error')
                     if kind == 'analysis' and data.get('_auto') and status in ('failed', 'interrupted'):
                         with self.db:  # 고른 영상이 조용히 빠지지 않게 한다
@@ -1633,7 +1733,7 @@ class ReplayManager:
                 data = json.loads(row['payload'])
                 data.update(status='interrupted', updated_at=now(), error='서버 종료로 작업이 중단되었습니다.')
                 if row['kind'] == 'job':
-                    data.update(stage='interrupted', speed_bps=0, eta_seconds=None, can_download=False)
+                    data.update(stage='interrupted', speed_bps=0, eta_seconds=None, can_download=False, run_while_paused=False)
                 self.store.save(row['kind'], row['owner'], data)
                 if row['kind'] == 'analysis' and data.get('_auto'):
                     self._auto_fail(row['owner'], data, 'interrupted', None, '서버 종료로 작업이 중단되었습니다.')

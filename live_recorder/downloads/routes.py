@@ -64,17 +64,20 @@ def build(ctx: ExtensionContext) -> APIRouter:
                 "busy": bool(manager and manager.has_active_work()),
                 "active": manager.active_count() if manager else 0,  # 배지
                 "paused_jobs": manager.paused_count() if manager else 0,
+                "solo_jobs": manager.solo_count() if manager else 0,
                 "admission": admission_view(manager.gate() if manager else replay.admission())}  # 위쪽 안내
 
     def admission_view(state: dict[str, Any]) -> dict[str, Any]:
         keys = ("open", "reason", "reason_label", "reasons", "suspend", "paused", "window_enabled", "end_action",
-                "pause_while_recording", "recording", "finalizing", "others_recording", "closes_at", "next_open_at", "error", "space_need")
+                "pause_while_recording", "recording", "finalizing", "others_recording", "closes_at", "next_open_at",
+                "retry_at", "error", "space_need")
         return {k: state.get(k) for k in keys}
 
     @r.put("/api/replay/control")
     async def replay_control(body: ControlBody):
         """전체 일시정지 스위치. 설정(replay_paused)에 두므로 재시작 뒤에도 유지한다."""
         await asyncio.to_thread(ctx.store.set_extra, {"ext:downloads:replay_paused": body.paused})
+        replay.clear_solo()  # 이미 켜져 있어도 다시 누르면 모두 멈춘다
         replay.poke()
         return await replay_status()
 

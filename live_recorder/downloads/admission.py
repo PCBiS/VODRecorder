@@ -23,6 +23,7 @@ REASON_LABELS = {
     "recording": "실시간 녹화 중",
     "window": "다운로드 시간대 밖",
     "queue": "재개 대기",
+    "network": "회선 연결 대기",
 }
 OTHERS_LABEL = "다른 플랫폼 녹화 중"  # 까닭은 "recording"이고 자기 플랫폼의 녹화가 없을 때의 글이다
 AUTO_REASONS = ("global", "space", "recording", "window")
@@ -104,3 +105,33 @@ def with_space(state: dict[str, Any], space_low: bool) -> dict[str, Any]:
     reasons.insert(1 if reasons[:1] == ["global"] else 0, "space")
     reason = reasons[0]
     return dict(state, open=False, reason=reason, suspend=True, reasons=reasons, reason_label=REASON_LABELS[reason])
+
+
+def without_global(state: dict[str, Any]) -> dict[str, Any]:
+    """전체 일시정지(global)만 빼고 남은 이유로 입장 상태를 다시 정한다. 순수 함수다."""
+    old = state.get("reasons", ())
+    if "global" not in old:
+        return dict(state)
+    reasons = [r for r in old if r != "global"]
+    if not reasons:
+        return dict(state, open=True, reason=None, suspend=False, reasons=[], reason_label=None)
+    reason = reasons[0]
+    suspend = False if reason == "network" else (reason != "window" or state.get("end_action") == "pause")
+    out = dict(state, open=False, reason=reason, suspend=suspend, reasons=reasons)
+    out["reason_label"] = label(out)
+    return out
+
+
+def with_network(state: dict[str, Any], retry_at: str | None) -> dict[str, Any]:
+    """회선 연결 대기. 다른 이유로 닫혀 있어도 reasons 끝과 retry_at을 채운다(solo가 global을 뺄 때 쓴다).
+    열려 있을 때만 닫고(suspend=False), 받는 중인 작업은 멈추지 않는다. error가 있는 상태는 건드리지 않는다."""
+    if state.get("error"):
+        return state
+    out = dict(state, retry_at=None)
+    if not retry_at:
+        return out
+    reasons = [r for r in out.get("reasons", []) if r != "network"] + ["network"]
+    if out.get("open"):
+        return dict(out, open=False, reason="network", suspend=False, reasons=reasons,
+                    reason_label=REASON_LABELS["network"], retry_at=retry_at)
+    return dict(out, reasons=reasons, retry_at=retry_at)

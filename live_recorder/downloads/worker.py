@@ -21,8 +21,8 @@ from pathlib import Path
 
 import importlib
 
-from . import hls_transport, media
-from .errors import ReplayFailure, ResumeVerificationFailure, classify_exception, safe_code
+from . import hls_transport, media, resume
+from .errors import NETWORK_CODES, ReplayFailure, ResumeVerificationFailure, classify_exception, safe_code
 
 
 _EMIT = threading.Lock()  # 여러 연결(스레드)이 함께 알린다. 줄이 섞이지 않게 한다
@@ -80,9 +80,16 @@ def run_analyze(task: dict) -> dict:
 
 def run_download(task: dict, work: Path) -> dict:
     emit("stage", stage="analyzing")
+    prior = resume.has_prior(work)
     module = handler(task.get("handler"))
     extra = _context(task.get("context"))
-    video = module.analyze(task["url"], *_api_args(task), **extra)  # 새 주소를 받는다
+    try:
+        video = module.analyze(task["url"], *_api_args(task), **extra)  # 새 주소를 받는다
+    except Exception as e:  # noqa: BLE001
+        code = safe_code(classify_exception(e))
+        if prior and code not in NETWORK_CODES:
+            raise ResumeVerificationFailure(code) from None
+        raise ReplayFailure(code) from None
     section = media.parse_section(task.get("section"))
     quality = task.get("quality")
     if quality is None:

@@ -211,6 +211,8 @@ class DownloadsExtension(Extension):
 
     async def settings_applied(self, ctx: ExtensionContext, changes: dict[str, Any]) -> None:
         await ctx.service.reload()  # 저장 즉시 적용
+        if "replay_paused" in changes:  # 허브의 모두 멈춤·이어서도 이 길을 탄다
+            ctx.service.clear_solo()
         ctx.service.poke()  # 일시정지·시간대 설정도 바로 따진다
 
     # ---- 파일 관리자·로그 내려받기 ----

@@ -1,8 +1,13 @@
+import asyncio
 import gzip
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from chat_worker import catalog
 from chat_worker.__main__ import Worker
 from chat_worker.archive import Archive, Broadcast
 from chat_worker.protocol import Channel
@@ -192,3 +197,72 @@ def test_prime_ignores_other_channels(tmp_path):
         f.write(json.dumps(row) + "\n")
     b = Archive(tmp_path, CHANNEL)
     assert b.primed == 1 and b.write(LIVE, msg(2), True, NOW)
+
+
+def off_files(root):
+    return sorted(p.name for p in folder(root).glob("*_off.jsonl*"))
+
+
+def restarted(root, monkeypatch, show):
+    """The broadcast a fresh worker process settles on when its first lookup answers `show`."""
+    worker = Worker(root, root, CHANNEL)
+
+    async def lookup(urgent=False):
+        return show
+
+    async def session():
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker, "lookup", lookup)
+    monkeypatch.setattr(worker, "session", session)
+    monkeypatch.setattr(worker, "space", lambda: True)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker.run())
+    return worker
+
+
+def test_restart_off_air_continues_last_file(tmp_path, monkeypatch):
+    """ 방송 밖에서 다시 시작하면 마지막 방송 밖 파일에 이어 쓰고, 색인에서도 유효한 기록 하나로 남는다."""
+    Archive(tmp_path, CHANNEL).write(OFF, msg(1), False, OFF.start)
+    before = off_files(tmp_path)
+    for n in (2, 3):
+        later = OFF.start + timedelta(hours=8 * n)
+        worker = restarted(tmp_path, monkeypatch, replace(OFF, start=later))
+        assert worker.show.start == OFF.start
+        assert worker.archive.write(worker.show, msg(n), False, later)
+    assert off_files(tmp_path) == before and lines(tmp_path) == [3]
+    db = catalog.connect(tmp_path)
+    try:
+        assert catalog.scan(db, tmp_path) == 0
+        assert db.execute("SELECT valid FROM files").fetchall() == [(1,)]
+    finally:
+        db.close()
+
+
+def test_restart_after_next_broadcast_opens_new_file(tmp_path, monkeypatch):
+    """ 그사이 다른 방송이 있었으면 옛 방송 밖 파일에 덧붙이지 않는다."""
+    Archive(tmp_path, CHANNEL).write(OFF, msg(1), False, OFF.start)
+    day = NOW + timedelta(days=1)
+    fresh = Broadcast("room", "124", day.isoformat(), "title", "off", day + timedelta(hours=3))
+    worker = restarted(tmp_path, monkeypatch, fresh)
+    assert worker.show == fresh
+    assert worker.archive.write(worker.show, msg(2), False, fresh.start)
+    assert len(off_files(tmp_path)) == 2
+
+
+def test_resume_leaves_live_and_unsafe_files(tmp_path):
+    """ 방송 중은 그대로 두고, 잘린 줄로 끝나거나 압축된 파일에는 이어 쓰지 않는다."""
+    later = replace(OFF, start=OFF.start + timedelta(hours=5))
+    assert Archive(tmp_path, CHANNEL).resume(later) == later  # no folder yet
+    Archive(tmp_path, CHANNEL).write(OFF, msg(1), False, OFF.start)
+    archive = Archive(tmp_path, CHANNEL)
+    assert archive.resume(LIVE) == LIVE
+    assert archive.resume(later).start == OFF.start
+    assert archive.resume(replace(later, opened="2026-12-14 00:00:00")).start == later.start
+    path = next(folder(tmp_path).glob("*_off.jsonl"))
+    good = path.read_bytes()
+    path.write_bytes(good + b'{"cut')
+    assert archive.resume(later) == later
+    path.unlink()
+    path.with_suffix(".jsonl.gz").write_bytes(gzip.compress(good))
+    assert archive.resume(later) == later

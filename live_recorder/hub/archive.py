@@ -108,7 +108,7 @@ class DeleteBody(BaseModel):
 def local_delete(desk: FileDesk, item: Item, mode: str) -> str:
     path = Path(item["path"])
     with guard.change() as held:
-        if desk.store.settings()["fm_trash"] != (mode == "trash"):
+        if mode != "permanent":
             return "refused"
         roots, _ = hub_roots(desk)
         for root in roots:
@@ -123,7 +123,7 @@ def local_delete(desk: FileDesk, item: Item, mode: str) -> str:
                 st = desk.local._lstat(target)
                 if not stat.S_ISREG(st.st_mode) or stamp(st) != item["stamp"]:
                     return "changed"
-                pending = desk.local.delete_at(target, locked, mode == "trash")
+                pending = desk.local.delete_at(target, locked, False)
                 break
         else:
             return "not_owner"

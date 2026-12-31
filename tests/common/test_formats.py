@@ -196,9 +196,11 @@ def test_every_display_shape_for_a_fixed_instant():
             ["2026-11-12T15:00:00Z", {"shapes": {"date": "YYYY-MM-DD", "time": "HH:MM"}}],
             [1762963200000, {"shapes": {"date": "YYYY-MM-DD", "time": "HH:MM"}}],  # 밀리초
             ["2026-11-13 09:30:00", {"shapes": {"date": "YYYY-MM-DD", "time": "HH:MM"}}],  # 시간대 없는 한국 시각(게시 날짜)
+            ["2025-01-31 09:30:00", {"time": False, "shapes": {"date": "YY/MM/DD", "time": "HH:MM"}}],  # 고정 짧은 게시 날짜
             ["", {}], [None, {}], ["nope", {}]]
     want += ["11월 13일 오전 12:00", "11월 13일 오후 12:00", "11월 13일 오후 12:59:09", "11월 13일 오후 11:59", "2026-11-13 00:00",
-             "2025-11-13 01:00", "2026-11-13 09:30", "", "", ""]
+             "2025-11-13 01:00", "2026-11-13 09:30", "25/01/31", "", "", ""]
+    assert "YY/MM/DD" not in DISPLAY_DATE_SHAPES
     assert run_format(cases + edge) == want
 
 

@@ -8,7 +8,7 @@ services:
       - ./chatq:/chatq
       - ./chat:/chat
   chat-worker:
-    image: ghcr.io/pcbis/vodrecorder-chat:0.5.0
+    image: ghcr.io/pcbis/vodrecorder-chat:0.5.1
     # userns_mode: "keep-id:uid=10001,gid=10001"   # rootless Podman에서는 이 줄을 켭니다
     restart: unless-stopped
     init: true

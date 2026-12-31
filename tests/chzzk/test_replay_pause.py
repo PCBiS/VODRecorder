@@ -23,7 +23,7 @@ from live_recorder import web
 from live_recorder.core.config import ConfigError, Settings
 from live_recorder.downloads import admission, hls_transport, resume, schedule, segments
 from live_recorder.downloads import media as vod  # 받는 방법은 downloads의 media
-from live_recorder.downloads.manager import RESUME_START, RESUME_WAIT, ReplayManager, estimate
+from live_recorder.downloads.manager import RESUME_SOLO, RESUME_START, RESUME_WAIT, ReplayManager, estimate
 
 from conftest import CHANNEL, duration
 from conftest import REPLAY_EXTENSIONS
@@ -631,14 +631,13 @@ def test_pause_and_resume_rules(rp):
     rp.call("PUT", "/api/replay/control", json={"paused": True})
     ident = enqueue(rp, a, [{"url": DASH, "quality": FILE_Q}], key="rules-0002")[0]["id"]
     assert pause(rp, ident)["pause_reason"] == "user"
-    # 전체 일시정지 중에 재개하면 대기열로 돌리되 지금은 받지 않는 이유를 알린다
-    waiting = resume_job(rp, ident)
-    assert waiting["status"] == "queued" and waiting["resume_wait"] == "global"  # 부분 파일이 없으면 그냥 대기열로
-    assert waiting["notice"] == RESUME_WAIT["global"]
-    assert f"재개를 요청했습니다. {RESUME_WAIT['global']}" in logs(rp, ident)
-    rp.call("PUT", "/api/replay/control", json={"paused": False})
+    # 전체 일시정지 중에 재개하면 전체 일시정지는 그대로 두고 그 작업만 받는다
+    solo = resume_job(rp, ident)
+    assert solo["run_while_paused"] is True and solo["resume_wait"] is None and solo["notice"] == RESUME_SOLO
+    assert f"재개를 요청했습니다. {RESUME_SOLO}" in logs(rp, ident)
     assert wait_job(rp, ident)["status"] == "completed"
-    assert RESUME_START["global"] in logs(rp, ident)
+    assert rp.client.get("/api/replay/status").json()["admission"]["paused"] is True
+    rp.call("PUT", "/api/replay/control", json={"paused": False})
     # 입장이 열려 있으면 알림 없이 바로 대기열 순서대로 받는다
     rp.call("PUT", "/api/replay/control", json={"paused": True})
     again = enqueue(rp, a, [{"url": DASH, "quality": FILE_Q}], key="rules-0003")[0]["id"]

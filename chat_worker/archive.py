@@ -8,7 +8,7 @@ import threading
 import unicodedata
 import zlib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -142,6 +142,16 @@ def file_session(folder, filename):
 
 
 OWNER_FILES = 5
+OFF_NAME = re.compile(r"([0-9]{6}_[0-9]{2}h[0-9]{2}m[0-9]{2}s)_.+_off\.jsonl")
+
+
+def complete(directory, name):
+    """True when the file ends with a newline. Appending after a cut line would spoil the whole file."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        regular(fd)
+        size = os.fstat(fd).st_size
+        return size > 0 and os.pread(fd, 1, size - 1) == b"\n"
 
 
 def folder_owner(folder):
@@ -265,6 +275,31 @@ class Archive:
             self.primed = len(self.order)
         except (OSError, ValueError, MemoryError):
             pass
+        finally:
+            os.close(directory)
+
+    def resume(self, show: Broadcast) -> Broadcast:
+        """After a restart, keep writing to the newest off-air file while it belongs to the same broadcast."""
+        if show.kind != "off":
+            return show
+        try:
+            directory = os.open(self.root / self.name, os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return show
+        try:
+            names = set(os.listdir(directory))
+            name = max((n for n in names if OFF_NAME.fullmatch(n.removesuffix(".gz"))), default="")
+            if not name or name.endswith(".gz") or name + ".gz" in names or not complete(directory, name):
+                return show
+            row = first_row(directory, name)
+            shown = row["broadcast"]
+            if (row["streamer"]["channelId"], shown["sessionId"], shown["openedAt"], shown["kind"]) != (
+                    self.channel.channel_id, show.session, show.opened, "off"):
+                return show
+            start = datetime.strptime(OFF_NAME.fullmatch(name)[1], "%y%m%d_%Hh%Mm%Ss").replace(tzinfo=KST)
+            return replace(show, start=start)
+        except (OSError, ValueError, KeyError, TypeError):
+            return show
         finally:
             os.close(directory)
 

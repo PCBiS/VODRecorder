@@ -6,7 +6,8 @@
 // 화면은 서버가 수집해 둔 목록만 읽는다.
 const VL_MAX = 30;
 const VL_STATES = {
-  downloaded: ["받음", "ok"], missing: ["받았으나 파일 없음", "warn"], queued: ["대기", ""], running: ["받는 중", "warn"], failed: ["실패", "bad"],
+  downloaded: ["받음", "ok"],
+  missing: ["받았으나 파일 없음", "warn"], queued: ["대기", ""], running: ["받는 중", "warn"], failed: ["실패", "bad"],
 };
 const VL_NO_MONTH = "none"; // 게시 날짜가 빠진 줄
 const VL_SECONDS_PER_PAGE = 4; // 전체 다시 수집에 걸리는 시간의 어림값
@@ -308,12 +309,14 @@ function videoRow(v) {
   pick.addEventListener("change", () => { toggleVideo(v, pick.checked); renderVideos(); });
   const thumb = v.thumbnail ? el("img", { class: "vl-thumb", src: v.thumbnail, alt: "", loading: "lazy", referrerpolicy: "no-referrer" })
     : el("div", { class: "vl-thumb-empty", text: v.adult ? "성인" : "" });
+  const published = videoDate(v);
+  const fullDate = formatWhen(published);
   const state = VL_STATES[v.state];
   const tr = el("tr", { dataset: { video: v.video_no } },
     el("td", { class: "check-col" }, pick),
     el("td", {}, el("div", { class: "vl-video" }, thumb, el("div", {}, el("div", { text: v.title || `영상 ${v.video_no}` }),
       v.adult ? el("span", { class: "badge bad", text: "성인" }) : null))),
-    el("td", { class: "num", text: formatWhen(videoDate(v), { time: false }) }),
+    el("td", { class: "num vd-cell", title: fullDate || null, text: formatWhen(published, { time: false, shapes: { date: "YY/MM/DD", time: "HH:MM" } }) }),
     el("td", { class: "num", text: v.duration ? hms(v.duration) : "" }),
     el("td", { class: "vt", text: v.video_type === "replay" ? "다시보기" : "일반 업로드" }),
     el("td", {}, state ? el("span", { class: `badge ${state[1]}`, text: state[0] }) : null),

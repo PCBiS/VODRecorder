@@ -303,7 +303,10 @@ class Worker:
                     continue
                 if self.state != "switching":
                     # First lookups and recovery go ahead of routine polls, until a channel keeps failing.
+                    first = self.show is None
                     self.show = await self.lookup(urgent=self.failures < 3)
+                    if first:
+                        self.show = self.archive.resume(self.show)
                 await self.session()
                 continue
             except chzzk.Restricted as exc:

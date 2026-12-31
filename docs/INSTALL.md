@@ -35,7 +35,7 @@ docker compose logs hub          # 첫 설정 코드가 찍힙니다
 - 멈출 때는 녹화를 닫고 파일을 정리하도록 120초까지 기다립니다(`stop_grace_period`).
 - 명령줄은 다룰 컨테이너에서 씁니다. 계정은 `docker compose exec hub python -m live_recorder account status`, 채널은 `docker compose exec chzzk python -m live_recorder channel list`처럼 합니다.
 
-새 판으로 올릴 때는 릴리스에 나온 판 번호로 `compose.yaml`과 `compose.chat.yaml`(쓰는 경우)의 이미지 태그를 모두 맞춥니다. 같은 덧붙임 파일을 지정해 `docker compose pull`이 성공한 뒤 `docker compose up -d`를 실행합니다. 현재 예시는 0.5.0으로 고정되어 있습니다.
+새 판으로 올릴 때는 릴리스에 나온 판 번호로 `compose.yaml`과 `compose.chat.yaml`(쓰는 경우)의 이미지 태그를 모두 맞춥니다. 같은 덧붙임 파일을 지정해 `docker compose pull`이 성공한 뒤 `docker compose up -d`를 실행합니다. 현재 예시는 0.5.1로 고정되어 있습니다.
 
 **rootless Podman**에서는 `chown` 대신 `compose.podman.yaml`을 함께 적습니다. 폴더를 내 계정 소유 그대로 씁니다. SELinux를 쓰는 호스트에서는 처음 한 번 라벨을 맞춥니다.
 
@@ -63,8 +63,8 @@ docker logs vodrecorder   # 첫 설정 코드가 찍힙니다
 넣을 플랫폼은 빌드 인자 `PLATFORMS`로 고를 수 있습니다(기본값 `chzzk,youtube,cime`). 고르지 않은 플랫폼의 코드와 도구는 이미지에 넣지 않습니다(`youtube`를 빼면 `yt-dlp`·`yt-dlp-ejs`·`deno`도 빠집니다). 값을 비우면 허브만 든 이미지가 되고, 하나만 적으면 그 플랫폼의 이미지가 됩니다. 모르는 이름이 있으면 빌드를 거부합니다. Compose에 쓸 이미지 넷을 직접 만들려면 다음처럼 합니다.
 
 ```sh
-docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.0 .
-for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io/pcbis/vodrecorder-$p:0.5.0 .; done
+docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.1 .
+for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io/pcbis/vodrecorder-$p:0.5.1 .; done
 ```
 
 ### 0.4.1에서 올리기
@@ -88,7 +88,7 @@ for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io
 ```sh
 docker inspect -f '{{range .Mounts}}{{.Destination}} = {{.Source}}{{println}}{{end}}' vodrecorder
 docker port vodrecorder
-for i in vodrecorder vodrecorder-chzzk vodrecorder-youtube vodrecorder-cime; do docker pull ghcr.io/pcbis/$i:0.5.0; done
+for i in vodrecorder vodrecorder-chzzk vodrecorder-youtube vodrecorder-cime; do docker pull ghcr.io/pcbis/$i:0.5.1; done
 ```
 
 `/data`와 `/recordings`의 오른쪽에 나온 폴더를 3단계에서 씁니다.
@@ -129,12 +129,12 @@ mv compose.yaml compose-0.4.1.yaml
     echo 'compose.yaml이 이미 있습니다. 2단계를 마쳤는지 보고, 필요 없는 파일이면 이름을 바꿉니다.' >&2
     exit 1
   fi
-  curl -fsSL -o compose.yaml.new https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.0/compose.yaml
+  curl -fsSL -o compose.yaml.new https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.1/compose.yaml
   mkdir -p vodrecorder
   sudo chown 10001:10001 vodrecorder
-  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
     -m live_recorder.splitmigrate convert --source /old --out /new/data "$@"
-  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
     -m live_recorder.splitmigrate verify --source /old --out /new/data "$@"
   for p in hub chzzk youtube cime; do
     sudo mkdir -p "vodrecorder/data/$p" "vodrecorder/logs/$p"
@@ -162,7 +162,7 @@ mv compose.yaml compose-0.4.1.yaml
 치지직 자동 시청을 쓰고 있었다면 `convert`가 `ext/chzzk_log_ssalmuk`에 정리되지 않은 DB가 있다며 멈출 수 있습니다. 0.4.1은 정상으로 끝나도 시청 기록 일부를 옆 파일에 남기기 때문입니다. 아래 명령으로 합친 뒤 3단계를 다시 실행합니다. `(0, 0, 0)`이 나와야 합니다. 옛 자료를 고치는 명령이므로 먼저 2단계의 백업을 해 둡니다. `$PWD/data`는 3단계의 `old_data`와 같은 폴더로 고칩니다.
 
 ```sh
-docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.0 \
+docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
   -c 'import sqlite3; print(sqlite3.connect("/old/ext/chzzk_log_ssalmuk/watch.sqlite3").execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())'
 ```
 

@@ -114,6 +114,49 @@ def test_failed_resume_verification_keeps_partial_data(tmp_path, monkeypatch, mo
         assert len(calls) == requests
 
 
+@pytest.mark.parametrize("status", [503, 403, 401])
+def test_first_check_non_network_failure_keeps_partial_data(tmp_path, monkeypatch, status):
+    """부분 파일이 있을 때 첫 확인(_probe·재생목록 받기)이 5xx·인증 오류로 실패하면 ResumeVerificationFailure로 부분 파일을 남긴다."""
+    from live_recorder.downloads.errors import ResumeVerificationFailure
+
+    url = "https://media.example/video"
+    monkeypatch.setattr(media, "ALLOWED_HOSTS", ("media.example",))
+    monkeypatch.setattr(media, "_client", lambda *args: httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(status))))
+    # 1) RangeDownloader._probe
+    rdir = tmp_path / "range"
+    rdir.mkdir()
+    part = rdir / "video.mp4"
+    part.write_bytes(b"abc")
+    resume.save(rdir, {"kind": "range", "variant": "v1", "size": 3, "done": [[0, 3]]})
+    with pytest.raises(ResumeVerificationFailure):
+        media.RangeDownloader(url, str(part), 1, attempts=1, variant_id="v1").run()
+    assert part.read_bytes() == b"abc" and (rdir / resume.STATE).exists()
+
+    # 2) SegmentDownloader manifest fetch
+    hdir = tmp_path / "hls"
+    (hdir / "seg").mkdir(parents=True)
+    seg = hdir / "seg" / "000000-3.ts"
+    seg.write_bytes(b"xyz")
+    resume.save(hdir, {"kind": "hls", "variant": "v1", "section": None, "playlist": "fp", "count": 1})
+
+    def fail_manifest(*args, **kwargs):
+        req = httpx.Request("GET", url + ".m3u8")
+        raise httpx.HTTPStatusError("err", request=req, response=httpx.Response(status, request=req))
+
+    monkeypatch.setattr(hls_transport, "_fetch_manifest", fail_manifest)
+    with pytest.raises(ResumeVerificationFailure):
+        segments.SegmentDownloader(url + ".m3u8", hdir, "ffmpeg", None, False, "v1", {},
+                                   check_url=lambda u: u).run(str(hdir / "video.mp4"))
+    assert seg.read_bytes() == b"xyz" and (hdir / resume.STATE).exists()
+
+    # 3) media.download -> resolve_media_playlist
+    video = media.Video(url, "video", "1", "t", "c", None, 10.0, None, False, "hls",
+                        [media.Variant("v1", 720, 1280, 30.0, 1000, "hls", url + "/master.m3u8", signed=False)])
+    with pytest.raises(ResumeVerificationFailure):
+        media.download(video, "v1", None, str(hdir / "video.mp4"), "ffmpeg", 1)
+    assert seg.read_bytes() == b"xyz" and (hdir / resume.STATE).exists()
+
+
 def test_cime_handles_validate_and_keep_corrupt_file(tmp_path):
     handles = cime.Handles(tmp_path)
     handles.set("1", "@first")

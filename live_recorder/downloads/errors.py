@@ -5,6 +5,7 @@
 
 import errno
 import re
+import socket
 import ssl
 import subprocess
 
@@ -17,6 +18,7 @@ ERROR_MESSAGES = {
     'not_ready': '아직 다시보기를 받을 수 없는 영상입니다. 잠시 뒤 다시 분석해 주세요.',
     'invalid_url': '지원하는 치지직 다시보기나 클립 주소가 아닙니다.',
     'invalid_section': '구간은 HH:MM:SS~HH:MM:SS 형식이고 끝이 시작보다 늦어야 합니다.',
+    'network_down': '외부 회선이나 영상 서버에 연결하지 못했습니다. 연결이 돌아오면 자동으로 다시 시도합니다.',
     'network_timeout': '영상 서버 연결 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.',
     'tls_error': '영상 서버의 보안 연결을 확인하지 못했습니다.',
     'protocol_denied': '지원하지 않는 전송 주소 또는 프로토콜입니다.',
@@ -37,6 +39,8 @@ ERROR_MESSAGES = {
     'unsupported_url': '이 주소는 받지 않습니다. 영상 하나의 주소를 넣어 주십시오.',
     'login_rejected': '로그인이 필요한 영상인데 쿠키가 거부됐습니다. 쿠키가 만료됐거나 권한이 없습니다.',
 }
+
+NETWORK_CODES = frozenset(('network_down', 'network_timeout'))
 
 
 def safe_code(code):
@@ -61,9 +65,22 @@ def classify_diagnostic(value):
     for status in (401, 403, 400):
         if re.search(r'\b(?:http(?:/\d(?:\.\d)?)?(?:\s+error)?|server returned|status(?:\s+code)?|error)\s*[:=]?\s*' + str(status) + r'\b', text):
             return 'http_' + str(status)
-    if any(marker in text for marker in ('connection timed out', 'operation timed out', 'read timed out', 'connection timeout')):
+    if any(marker in text for marker in (
+        'connection timed out', 'operation timed out', 'read timed out', 'connection timeout',
+        'handshake timed out', 'handshake operation timed out',
+    )):
         return 'network_timeout'
-    if any(marker in text for marker in ('certificate verify failed', 'certificate verification failed', 'tls handshake', 'ssl handshake')):
+    if any(marker in text for marker in (
+        'unexpected_eof_while_reading', 'eof occurred in violation of protocol',
+        'failed to resolve hostname', 'temporary failure in name resolution', 'name or service not known',
+        'connection refused', 'connection reset by peer', 'network is unreachable', 'no route to host',
+    )):
+        return 'network_down'
+    if any(marker in text for marker in ('tls handshake', 'ssl handshake')):
+        if any(marker in text for marker in ('eof', 'connection reset', 'reset by peer', 'broken pipe')):
+            return 'network_down'
+        return 'tls_error'
+    if any(marker in text for marker in ('certificate verify failed', 'certificate verification failed')):
         return 'tls_error'
     if any(marker in text for marker in ('not on whitelist', 'protocol not found', 'protocol not allowed')):
         return 'protocol_denied'
@@ -92,6 +109,38 @@ def _exec_failure(exc):
 
 
 _SUBPROCESS_FILE = subprocess.__file__
+_NETWORK_ERROR_NAMES = (
+    'ConnectError', 'ReadError', 'WriteError', 'CloseError', 'NetworkError',
+    'RemoteProtocolError', 'LocalProtocolError', 'ProtocolError', 'ProxyError',
+)
+_NETWORK_ERRNOS = tuple(e for e in (
+    errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN,
+    errno.ECONNRESET, errno.ECONNREFUSED, errno.ECONNABORTED,
+    getattr(errno, 'EHOSTDOWN', None),
+) if e is not None)
+
+
+_SSL_NETWORK_ERRORS = (ssl.SSLEOFError, ssl.SSLSyscallError, ssl.SSLZeroReturnError)
+_SSL_NETWORK_MARKERS = ('unexpected_eof_while_reading', 'eof occurred in violation of protocol', 'connection reset', 'broken pipe')
+
+
+def _ssl_class(exc):
+    """SSL 예외 체인을 분류한다. EOF·Syscall·ZeroReturn 같은 회선 끊김은 network_down, 시간 초과는 network_timeout."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen and len(seen) < 16:
+        seen.add(id(cur))
+        if isinstance(cur, _SSL_NETWORK_ERRORS):
+            return 'network_down'
+        if isinstance(cur, ssl.SSLError) or type(cur).__name__ == 'SSLError':
+            msg = str(cur).lower()
+            if 'timed out' in msg or 'timeout' in msg:
+                return 'network_timeout'
+            if any(marker in msg for marker in _SSL_NETWORK_MARKERS):
+                return 'network_down'
+            return 'tls_error'
+        cur = cur.__cause__ or cur.__context__
+    return None
 
 
 def classify_exception(exc, diagnostics=None):
@@ -101,10 +150,20 @@ def classify_exception(exc, diagnostics=None):
     status = getattr(response, 'status_code', None)
     if type(status) is int and status in (400, 401, 403):
         return 'http_' + str(status)
-    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or type(exc).__name__ in ('Timeout', 'ConnectTimeout', 'ReadTimeout', 'PoolTimeout', 'WriteTimeout'):
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or type(exc).__name__ in ('Timeout', 'TimeoutException', 'ConnectTimeout', 'ReadTimeout', 'PoolTimeout', 'WriteTimeout'):
         return 'network_timeout'
-    if isinstance(exc, ssl.SSLError) or type(exc).__name__ == 'SSLError':
-        return 'tls_error'
+    ssl_code = _ssl_class(exc)
+    if ssl_code is not None:
+        return ssl_code
+    if response is None and (
+        isinstance(exc, (socket.gaierror, ConnectionResetError, ConnectionRefusedError, ConnectionAbortedError))
+        or (isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS)
+        or type(exc).__name__ in _NETWORK_ERROR_NAMES
+    ):
+        diag = classify_diagnostic(str(exc))
+        if diag in ('tls_error', 'network_timeout'):
+            return diag
+        return 'network_down'
     if isinstance(exc, FileNotFoundError):
         # 실행 파일을 띄우다 난 것만 도구 없음이다. 작업 폴더의 파일이 사라진 것 같은 나머지는 저장 경로 문제로 둔다
         return 'tool_missing' if _exec_failure(exc) else 'storage_unavailable'

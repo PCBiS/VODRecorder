@@ -1200,7 +1200,8 @@ body[data-view="replay"] main {
   padding: 1rem var(--gutter) 1rem; display: flex; flex-direction: column;
 }
 body[data-view="replay"] #view-replay:not([hidden]) { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-#view-replay > .section-head { flex: 0 0 auto; margin-bottom: .7rem; }
+#view-replay > .section-head { flex: 0 0 auto; flex-wrap: wrap; row-gap: .4rem; margin-bottom: .7rem; }
+#view-replay > .section-head .muted { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; } /* 긴 폴더 이름이 단추를 밀어내지 않게 */
 #view-replay > #replay-admission { flex: 0 0 auto; margin: 0 0 .7rem; }
 #replay-subtabs { flex: 0 0 auto; margin-bottom: .7rem; flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 #replay-subtabs::-webkit-scrollbar { display: none; }
@@ -1234,7 +1235,8 @@ body[data-view="replay"] #view-replay:not([hidden]) { flex: 1; min-height: 0; di
 .month-chip:disabled { opacity: .35; cursor: default; }
 #replay-list-pane .search-note { margin: 0; }
 .vl-table .check-col { width: 2.4rem; }
-.vl-table .vd-col { width: 6.6rem; }
+.vl-table .vd-col { width: 5.6rem; }
+.vl-table td.vd-cell { font-size: .82rem; }
 .vl-table .vl-col { width: 5.2rem; }
 .vl-table .vt-col { width: 6.4rem; }
 .vl-table .vs-col { width: 7.6rem; }
@@ -1255,15 +1257,26 @@ body[data-view="replay"] #view-replay:not([hidden]) { flex: 1; min-height: 0; di
 #replay-url-pane #analysis:empty { flex: 0 0 auto; }
 
 /* 작업: 한 줄씩, 줄을 펼치면 상세와 로그 */
-#replay-jobs-pane .jobs-bar { flex-wrap: nowrap; gap: .5rem; min-width: 0; }
+#replay-jobs-pane .jobs-bar { flex-wrap: wrap; gap: .5rem; min-width: 0; }
 #replay-jobs-pane .jobs-bar .seg { margin: 0; flex: 0 1 auto; }
-.jobs-table .jq-col { width: 7.5rem; }
+.jobs-table .jq-col { width: 9rem; }
 .jobs-table .js-col { width: 6rem; }
-.jobs-table .jp-col { width: 11rem; }
+.jobs-table .jp-col { width: 14.5rem; }
 .jobs-table .ja-col { width: 6rem; }
 .jobs-table td.file { min-width: 0; }
 .jobs-table td.jq, .job-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.jobs-table .job-note { font-size: .8rem; line-height: 1.3; height: 1.3em; margin-top: .2rem; }
+.jobs-table .job-note { font-size: .8rem; line-height: 1.3; height: 1.3em; }
+.jobs-table .job-note:empty { display: none; } /* 빈 줄이 막대를 위로 밀지 않게 */
+.jobs-table .bar + .job-note { margin-top: .2rem; }
+/* 지금 받는 작업(없으면 멈춘 작업). 표의 자리를 덜 빼앗게 낮게 둔다 */
+.replay-pane > .now-job { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .5rem .9rem; margin: 0; }
+.now-main { flex: 1 1 18rem; min-width: 0; display: flex; flex-direction: column; gap: .25rem; }
+.now-head { display: flex; align-items: baseline; gap: .6rem; min-width: 0; line-height: 1.3; }
+.now-head .muted { flex: 0 0 auto; font-size: .8rem; }
+.now-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9rem; }
+.now-job .bar { height: .7rem; }
+.now-note { font-size: .82rem; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.now-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-left: auto; }
 .jobs-table .actions { display: flex; gap: .3rem; justify-content: flex-end; flex-wrap: nowrap; }
 .jobs-table tr.job-row { cursor: pointer; }
 .jobs-table tr.job-row.open td { background: var(--ok-bg); }
@@ -1280,7 +1293,6 @@ body[data-view="replay"] #view-replay:not([hidden]) { flex: 1; min-height: 0; di
 
 @media (max-width: 860px) {
   .jobs-table .jq-col, .jobs-table td.jq, .vl-table .vt-col, .vl-table td.vt { display: none; }
-  #replay-jobs-pane .jobs-bar { flex-wrap: wrap; }
   #vl-months .m-suffix { display: none; } /* 좁으면 달 단추는 숫자만(연도 칸과 풍선 도움말에 이름이 있다) */
   #vl-channel { width: 12rem; }
 }
@@ -1296,7 +1308,7 @@ body[data-view="replay"] #view-replay:not([hidden]) { flex: 1; min-height: 0; di
   .jobs-table td.file, .vl-table td:nth-child(2) { min-width: 12rem; }
   .jobs-table .actions { flex-wrap: wrap; justify-content: flex-start; }
   #replay-url-pane #analysis { flex: none; overflow: visible; }
-  #replay-list-pane .row, #replay-jobs-pane .jobs-bar, #vl-months:not([hidden]) { flex-wrap: wrap; }
+  #replay-list-pane .row, #vl-months:not([hidden]) { flex-wrap: wrap; }
   #replay-list-pane .vl-channel-row label.inline { flex: 1 1 100%; }
   #vl-channel { width: auto; flex: 1 1 auto; }
   #vl-months .month-chips { flex: 1 1 100%; grid-template-columns: repeat(6, minmax(0, 1fr)); }
