@@ -350,3 +350,65 @@ def test_telegram_offset_never_moves_backward_and_busy_button_press_does_not_ree
         assert ran == []
     finally:
         journal.close()
+
+
+def test_telegram_allowed_users_filters_callback_sender(tmp_path, server, monkeypatch, caplog):
+    """INFO-01. LIVE_RECORDER_TELEGRAM_ALLOWED_USERS 설정 시 허용 목록 밖의 from.id는 무시·빈 응답·offset 전진."""
+    import logging
+
+    now = [1_700_000_000.0]
+    cfg, peers, store, receiver, hn = _make_hub(tmp_path, server, clock=lambda: now[0])
+    calls = _tg_mock(server)
+    delivered: list[dict] = []
+
+    def fake_send(platform: str, path: str, data: dict) -> dict:
+        delivered.append(dict(data))
+        return link.BUTTON_RESULT.build(press_id=data["press_id"], handled=True, reason="", answer="허용됨")
+
+    receiver.send = fake_send  # type: ignore[method-assign]
+    try:
+        hn.accept("chzzk", {
+            "notice_id": "btn-acl", "extension": "ext1", "title": "제목", "body": "본문",
+            "expires_at": int(now[0]) + 120, "remaining_ms": 120_000, "age_ms": 0,
+            "buttons": [{"label": "확인", "value": "val_acl"}],
+        })
+        asyncio.run(hn.process_one())
+        cb_data = next(b for name, b in calls if name == "sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+
+        monkeypatch.setenv("LIVE_RECORDER_TELEGRAM_ALLOWED_USERS", "111, 222")
+        with caplog.at_level(logging.INFO, logger="live_recorder.hub.notify"):
+            # 허용되지 않은 사용자
+            upd_bad = {"update_id": 500, "callback_query": {
+                "id": "press-bad-user", "data": cb_data, "from": {"id": 999},
+                "message": {"message_id": 61, "chat": {"id": int(CHAT)}},
+            }}
+            assert asyncio.run(hn.handle_update(TOKEN, CHAT, upd_bad)) == "other_user"
+            # from 누락
+            upd_no_from = {"update_id": 501, "callback_query": {
+                "id": "press-no-from", "data": cb_data,
+                "message": {"message_id": 62, "chat": {"id": int(CHAT)}},
+            }}
+            assert asyncio.run(hn.handle_update(TOKEN, CHAT, upd_no_from)) == "other_user"
+        assert store.telegram_offset() == 502 and delivered == []
+        answers = {b["callback_query_id"]: b["text"] for name, b in calls if name == "answerCallbackQuery"}
+        assert answers["press-bad-user"] == "" and answers["press-no-from"] == ""
+        assert sum(1 for r in caplog.records if getattr(r, "result", None) == "other_user") == 2
+
+        # 허용된 사용자
+        upd_ok = {"update_id": 502, "callback_query": {
+            "id": "press-ok-user", "data": cb_data, "from": {"id": 222},
+            "message": {"message_id": 63, "chat": {"id": int(CHAT)}},
+        }}
+        assert asyncio.run(hn.handle_update(TOKEN, CHAT, upd_ok)) == "handled"
+        assert store.telegram_offset() == 503 and len(delivered) == 1
+
+        # 잘못된 설정값은 ConfigError
+        import pytest
+        from live_recorder.core.config import ConfigError
+        for bad in ("abc", "111,xyz", ",,,"):
+            monkeypatch.setenv("LIVE_RECORDER_TELEGRAM_ALLOWED_USERS", bad)
+            with pytest.raises(ConfigError):
+                asyncio.run(hn.handle_update(TOKEN, CHAT, upd_ok))
+    finally:
+        store.close()
+

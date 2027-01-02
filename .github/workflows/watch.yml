@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false  # 저장소 토큰을 작업 폴더의 git 설정에 남기지 않는다
       - name: 허브와 치지직 이미지(이 소스로 빌드, 올리지 않음)
         run: |
-          docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.1 .
-          docker build --build-arg PLATFORMS=chzzk -t ghcr.io/pcbis/vodrecorder-chzzk:0.5.1 .
+          docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.2 .
+          docker build --build-arg PLATFORMS=chzzk -t ghcr.io/pcbis/vodrecorder-chzzk:0.5.2 .
       - name: 설치·샌드박스·프록시·켜고 끄기
         run: python3 .github/watch_check.py

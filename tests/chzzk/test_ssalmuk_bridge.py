@@ -1635,8 +1635,9 @@ def test_b20_squid_conf_shape():
     assert "ffff" not in text.lower()
     (blocked,) = [ln.split()[3:] for ln in lines if ln.startswith("acl blocked_dst dst ")]
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10",
-                "0.0.0.0/8", "::1", "fc00::/7", "fe80::/10"):
+                "0.0.0.0/8", "::/96", "fc00::/7", "fe80::/10", "2001::/32"):
         assert net in blocked, net
+    assert "::1" not in blocked and "::/128" not in blocked
     assert "max_filedescriptors 4096" in lines and "shutdown_lifetime 2 seconds" in lines
     access = [ln for ln in lines if ln.startswith("http_access ")]
     assert access.index("http_access deny blocked_dst") < access.index("http_access allow clients")

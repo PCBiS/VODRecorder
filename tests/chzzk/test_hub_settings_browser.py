@@ -112,11 +112,20 @@ def test_hub_offers_chat_reading_only_while_a_platform_can(screen: Any) -> None:
     assert page.is_enabled("#chat-key")
     page.evaluate("loadApiKeys()")
     assert page.locator("#chat-key").count() == 1
+    assert page.locator("#chat-export-key").count() == 0             # 옛 플랫폼은 내보내기 권한을 알리지 않는다
+    offer["value"] = ["chat_export", "chat_read"]
+    page.evaluate("loadApiKeys()")
+    page.check("#chat-export-key")
+    fits(page, "keys")
+    page.select_option("#apikeys-form [name=scope]", "archive")
+    assert page.is_disabled("#chat-export-key") and not page.is_checked("#chat-export-key")
+    page.select_option("#apikeys-form [name=scope]", "view")
+    assert page.is_enabled("#chat-export-key")
     offer["value"] = []
     page.evaluate("loadApiKeys()")
     _until(page, "document.getElementById('chat-key') === null")
     page.evaluate("loadApiKeys()")
-    assert page.locator("#chat-key").count() == 0
+    assert page.locator("#chat-key").count() == 0 and page.locator("#chat-export-key").count() == 0
 
 
 def test_attached_screen_leaves_hub_settings_to_the_hub(screen: Any) -> None:

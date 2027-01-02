@@ -79,7 +79,10 @@ def openapi_document(app, access, routes=None) -> dict[str, Any]:
                 continue
             op = ops[method]
             op["x-permission"] = perm
-            if path.startswith("/api/chat/"):
+            if path == "/api/chat/exports" or path.startswith("/api/chat/exports/"):
+                op["x-chat-export"] = True
+                op["description"] = "채팅 원본 내보내기(chat_export) 권한이 필요합니다."
+            elif path.startswith("/api/chat/"):
                 op["x-chat-read"] = True
                 op["description"] = "채팅 읽기 표시를 켠 키만 사용할 수 있습니다."
             for field in ("summary", "description"):

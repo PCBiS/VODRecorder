@@ -699,3 +699,325 @@ def test_zip_non_utf8_reopen_uses_raw_rel_parts(fm):
     with _open_zip(r.content) as zf:
         assert zf.testzip() is None
         assert zf.read("많은비UTF8/file-\ufffd.txt") == b"raw-bytes"
+
+
+def test_zip_prepare_resource_limits(tmp_path, monkeypatch):
+    """prepare_zip은 입력 개수·총 항목 수·재귀 깊이·메타데이터 포함 크기·계획 시간 상한을 강제한다."""
+    data_dir = tmp_path / "data"
+    root_dir = tmp_path / "files"
+    data_dir.mkdir()
+    root_dir.mkdir()
+    locked: list[str] = []
+    mgr = files.FileManager(data_dir, lambda: [(str(root_dir), "root", "setting")], locked.copy)
+    key = mgr.roots()[0].key
+
+    # 1) 입력 paths 상한(MAX_ITEMS = 200)
+    too_many_inputs = [f"item-{i}.txt" for i in range(files.MAX_ITEMS + 1)]
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, too_many_inputs)
+    assert exc.value.status == 400
+
+    # 2) 총 항목 수 상한(ZIP_MAX_ENTRIES) — 상수/인자 및 누락 안내 파일 포함
+    flat = root_dir / "flat"
+    flat.mkdir()
+    for i in range(4):
+        (flat / f"f{i}.txt").write_bytes(b"ok")
+    plan = mgr.prepare_zip(key, ["flat"], max_entries=4)
+    plan.close()
+    assert plan.file_count == 4
+
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["flat"], max_entries=3)
+    assert exc.value.status == 413
+
+    monkeypatch.setattr(files, "ZIP_MAX_ENTRIES", 3)
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["flat"])
+    assert exc.value.status == 413
+
+    # 정상 3개 + 잠긴 1개(_빠진_파일.txt 포함 4개) -> 상한 3 초과
+    locked.append(str(flat / "f3.txt"))
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["flat"])
+    assert exc.value.status == 413
+    locked.clear()
+
+    # 3) 재귀 깊이 상한(ZIP_MAX_DEPTH)
+    deep_ok = root_dir / "d1" / "d2" / "d3"
+    deep_ok.mkdir(parents=True)
+    (deep_ok / "ok.txt").write_bytes(b"ok")
+    plan = mgr.prepare_zip(key, ["d1"], max_depth=3)
+    plan.close()
+    deep_too_far = deep_ok / "d4"
+    deep_too_far.mkdir()
+    (deep_too_far / "no.txt").write_bytes(b"no")
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["d1"], max_depth=3)
+    assert exc.value.status == 413
+
+    monkeypatch.setattr(files, "ZIP_MAX_DEPTH", 3)
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["d1"])
+    assert exc.value.status == 413
+
+    # 4) max_bytes에 ZIP 메타데이터 오버헤드(ZIP_ENTRY_OVERHEAD + 2 * len(name_bytes)) 포함
+    sample = root_dir / "abc.txt"
+    sample.write_bytes(b"0123456789")
+    name_len = len(b"abc.txt")
+    exact_zip = files.zip_total_bytes([(name_len, 10)])
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["abc.txt"], max_bytes=10)
+    assert exc.value.status == 413
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["abc.txt"], max_bytes=10 + files.ZIP_ENTRY_OVERHEAD + 2 * name_len - 1)
+    assert exc.value.status == 413
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["abc.txt"], max_bytes=exact_zip - 1)
+    assert exc.value.status == 413
+    plan = mgr.prepare_zip(key, ["abc.txt"], max_bytes=exact_zip)
+    plan.close()
+    assert plan.total_bytes == exact_zip
+
+    # 5) 계획 단계 시간 상한(ZIP_PLAN_TIMEOUT)
+    ticks = iter([100.0, 131.0, 132.0])
+    monkeypatch.setattr(files.time, "monotonic", lambda: next(ticks, 132.0))
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["abc.txt"], plan_timeout=30.0)
+    assert exc.value.status == 503
+
+
+def test_zip_api_key_reserves_one_slot_for_session(tmp_path, server, tools, monkeypatch):
+    """API 키 요청은 동시 1슬롯만 점유해 관리자 세션용 최소 1슬롯을 항상 보존한다."""
+    import uvicorn
+    from conftest import Harness
+    from live_recorder.hub import filedesk
+
+    h = Harness(tmp_path, server, tools)
+    secretstore.create_account(h.cfg.account_path, USER, PASSWORD)
+    logs.setup(h.cfg.log_dir, console=False)
+    h.store.set_settings({"fm_enabled": True})
+    h.store.add_channel(CHANNEL, "채널", "ch1")
+    ch_dir = h.root / "ch1"
+    ch_dir.mkdir(exist_ok=True)
+    (ch_dir / "big1.mp4").write_bytes(b"1" * (3 << 20))
+    (ch_dir / "big2.mp4").write_bytes(b"2" * (3 << 20))
+
+    app = web.create_app(h.cfg, h.timings, disk_free=h.disk_free)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
+    t = threading.Thread(target=srv.run, kwargs={"sockets": [s]}, daemon=True)
+    t.start()
+    while not srv.started:
+        time.sleep(0.05)
+
+    base = f"http://127.0.0.1:{port}"
+    release_stream = threading.Event()
+    entered: list[str] = []
+    entered_lock = threading.Lock()
+    orig_next = files.ZipStreamer.next_chunk
+
+    def slow_next(self):
+        chunk = orig_next(self)
+        if chunk is not None and len(chunk) >= (1 << 20):
+            with entered_lock:
+                entered.append("chunk")
+            release_stream.wait(10)
+        return chunk
+
+    monkeypatch.setattr(files.ZipStreamer, "next_chunk", slow_next)
+
+    try:
+        with httpx.Client(base_url=base, timeout=15.0) as client:
+            assert client.post("/api/login", json={"username": USER, "password": PASSWORD}).status_code == 200
+            csrf = client.get("/api/session").json()["csrf"]
+            root_key = client.get("/api/files/roots").json()["roots"][0]["key"]
+            sess_headers = {"X-CSRF-Token": csrf}
+            key_val = client.post(
+                "/api/keys", headers=sess_headers, json={"name": "zip-slot", "scope": "view", "expiry": "none"}
+            ).json()["value"]
+            key_headers = {"Authorization": f"Bearer {key_val}"}
+            results: dict[str, int] = {}
+
+            def hold(label: str, hdrs: dict[str, str], use_cookies: bool):
+                with httpx.Client(base_url=base, cookies=client.cookies if use_cookies else None, timeout=15.0) as c2:
+                    with c2.stream("POST", "/api/files/download-zip", headers=hdrs,
+                                   json={"root": root_key, "paths": ["big1.mp4", "big2.mp4"]}) as resp:
+                        results[label] = resp.status_code
+                        for _ in resp.iter_bytes():
+                            pass
+
+            t_key = threading.Thread(target=hold, args=("key1", key_headers, False), daemon=True)
+            t_key.start()
+            deadline = time.monotonic() + 5
+            while len(entered) < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(entered) >= 1
+
+            # 두 번째 API 키 요청은 429로 거부된다
+            r_key2 = client.post(
+                "/api/files/download-zip", headers=key_headers, json={"root": root_key, "paths": ["big1.mp4"]}
+            )
+            assert r_key2.status_code == 429
+
+            # 관리자 세션 요청은 남은 1슬롯을 써서 200으로 시작할 수 있다
+            t_sess = threading.Thread(target=hold, args=("sess1", sess_headers, True), daemon=True)
+            t_sess.start()
+            deadline = time.monotonic() + 5
+            while len(entered) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(entered) >= 2
+
+            # 두 슬롯이 모두 찬 상태에서는 두 번째 관리자 세션도 429
+            r_sess2 = client.post(
+                "/api/files/download-zip", headers=sess_headers, json={"root": root_key, "paths": ["big1.mp4"]}
+            )
+            assert r_sess2.status_code == 429
+
+            release_stream.set()
+            t_key.join(10)
+            t_sess.join(10)
+            assert results == {"key1": 200, "sess1": 200}
+
+            # 종료 후 API 키 슬롯도 정상 반환된다
+            r_key_after = client.post(
+                "/api/files/download-zip", headers=key_headers, json={"root": root_key, "paths": ["big1.mp4"]}
+            )
+            assert r_key_after.status_code == 200
+
+        # FileDesk.api()도 zip_semaphore(2)와 zip_key_semaphore(1)를 공유한다
+        fake_store = type("S", (), {"settings": lambda self: {"fm_roots": []}})()
+        fake_recv = type("R", (), {"peers": {}})()
+        fd = filedesk.FileDesk(h.cfg, fake_store, fake_recv)
+        host = type("H", (), {"postproc": None, "current_settings": lambda self: None})()
+        d1 = fd.api(host)
+        d2 = fd.api(host)
+        assert d1.zip_semaphore is d2.zip_semaphore
+        assert d1.zip_key_semaphore is d2.zip_key_semaphore
+        assert d1.zip_key_semaphore.acquire(blocking=False)
+        assert not d1.zip_key_semaphore.acquire(blocking=False)
+        d1.zip_key_semaphore.release()
+    finally:
+        release_stream.set()
+        srv.should_exit = True
+        t.join(10)
+        logs.setup(None, console=False)
+        h.store.close()
+
+
+def test_zip_non_regular_file_closes_fd_once(tmp_path, monkeypatch):
+    """일반 파일이 아닌 항목에서 add_missing이 413을 내더라도 열린 fd는 한 번만 닫는다."""
+    data_dir = tmp_path / "data"
+    root_dir = tmp_path / "files"
+    data_dir.mkdir()
+    root_dir.mkdir()
+    fifo = root_dir / "pipe"
+    os.mkfifo(fifo)
+    mgr = files.FileManager(data_dir, lambda: [(str(root_dir), "root", "setting")], lambda: [])
+    key = mgr.roots()[0].key
+
+    real_close = os.close
+    closed_fds: list[int] = []
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(files.os, "close", tracking_close)
+    with pytest.raises(files.FileError) as exc:
+        mgr.prepare_zip(key, ["pipe"], max_entries=0)
+    assert exc.value.status == 413
+    assert len(closed_fds) == len(set(closed_fds))
+
+
+def test_zip_send_timeout_releases_slot_and_fd(fm, monkeypatch, caplog):
+    """ZIP 전송 중 수신자가 멈추면 유휴 타임아웃으로 응답을 끊고 세마포어 슬롯과 fd를 돌려준다."""
+    import asyncio
+    import anyio
+    from live_recorder.web import filesapi
+
+    (fm.ch_dir / "big.mp4").write_bytes(b"z" * (3 << 20))
+    key_val = fm.call("POST", "/api/keys", json={"name": "zip-timeout", "scope": "view", "expiry": "none"}).json()["value"]
+    payload = json.dumps({"root": fm.ch, "paths": ["big.mp4"]}).encode("utf-8")
+    monkeypatch.setattr(filesapi, "ZIP_SEND_TIMEOUT", 0.05)
+
+    sent: list[dict] = []
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await anyio.sleep(5.0)
+        return {"type": "http.disconnect"}
+
+    async def stalled_send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body":
+            await anyio.sleep(1.0)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/files/download-zip",
+        "raw_path": b"/api/files/download-zip",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode("ascii")),
+            (b"authorization", f"Bearer {key_val}".encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+
+    fd_before = len(os.listdir("/proc/self/fd"))
+    with caplog.at_level("WARNING"):
+        asyncio.run(fm.app(scope, receive, stalled_send))
+
+    assert any(m["type"] == "http.response.start" and m["status"] == 200 for m in sent)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    declared = int(dict(start["headers"])[b"content-length"])
+    sent_bytes = sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body")
+    assert sent_bytes < declared
+    assert any(getattr(r, "event", "") == "files_zip_timeout" for r in caplog.records)
+    assert any(getattr(r, "event", "") == "files_zip_end" and getattr(r, "disconnected", False) for r in caplog.records)
+    fd_after = len(os.listdir("/proc/self/fd"))
+    assert fd_after <= fd_before + 2
+
+    # ZipStreamResponse 자체는 타임아웃 시 more_body=False를 보내지 않고 cleanup을 1회 실행한다
+    cleaned: list[int] = []
+    direct_sent: list[dict] = []
+
+    async def slow_chunks():
+        yield b"part1"
+        yield b"part2"
+
+    async def direct_stalled(message):
+        direct_sent.append(message)
+        if message["type"] == "http.response.body":
+            await anyio.sleep(1.0)
+
+    resp = filesapi.ZipStreamResponse(
+        slow_chunks(),
+        cleanup=lambda: cleaned.append(1),
+        headers={"Content-Length": "10"},
+        send_timeout=0.05,
+    )
+    asyncio.run(resp({"type": "http", "method": "GET"}, receive, direct_stalled))
+    assert not any(m["type"] == "http.response.body" and not m.get("more_body", False) for m in direct_sent)
+    assert cleaned == [1]
+
+    # 슬롯(zip_semaphore, zip_key_semaphore)이 모두 반환되어 즉시 다음 요청이 200으로 성공한다
+    r_next = fm.client.post(
+        "/api/files/download-zip",
+        headers={"Authorization": f"Bearer {key_val}"},
+        json={"root": fm.ch, "paths": ["big.mp4"]},
+    )
+    assert r_next.status_code == 200

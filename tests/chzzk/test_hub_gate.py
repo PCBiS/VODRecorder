@@ -370,7 +370,7 @@ def check_matrix(rig, *, min_routes: int = 100):
     access = rig.app.state.access
     view_key = rig.hub.identity("key")
     operate_key = rig.hub.identity("key", key_scope="operate")
-    chat_key = rig.hub.identity("key", key_extras=["chat_read"])
+    chat_keys = {name: rig.hub.identity("key", key_extras=[name]) for name in ("chat_read", "chat_export")}
     seen = {"session": 0, "view_open": 0, "view_shut": 0, "key_none": 0, "key_view": 0, "key_operate": 0}
     for method, shape, target in routes(rig.app, min_routes=min_routes):
         where = (method, shape)
@@ -419,7 +419,12 @@ def check_matrix(rig, *, min_routes: int = 100):
             if response.status_code >= 400:
                 assert set(response.json()) >= {"detail", "code"}, where         # 키 요청의 오류 꼴
         if target.startswith("/api/chat/") and perm != KEY_NONE:
-            assert link.HEADER_CHARGE in ask(chat_key).headers, where
+            # 원본 내보내기는 채팅 읽기와 다른 권한이다. 어느 하나가 다른 하나의 경로를 열지 않는다
+            needed = "chat_export" if target.startswith("/api/chat/exports") else "chat_read"
+            for name, identity in chat_keys.items():
+                response = ask(identity)
+                assert (link.HEADER_CHARGE in response.headers) is (name == needed), (where, name)
+                assert name == needed or response.status_code == 403, (where, name)
     assert all(count > 0 for count in seen.values()), seen
 
 

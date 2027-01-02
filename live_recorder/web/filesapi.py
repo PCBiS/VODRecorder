@@ -9,9 +9,10 @@ import asyncio
 import json
 import logging
 import threading
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Protocol
 from urllib.parse import parse_qs, quote
 
 import anyio
@@ -20,6 +21,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import StrictStr, ValidationError
+from starlette.types import Message, Send
 
 from .. import files
 from ..core.config import Settings
@@ -28,18 +30,52 @@ from ..streaming import ClosingResponse, once, stream_file
 from .auth import Strict
 
 log = logging.getLogger("live_recorder.web")
+ZIP_SEND_TIMEOUT = 60.0
+
+
+class _ZipAborted(Exception):
+    """ZIP 전송 시간 초과로 응답을 끝내지 않고 연결을 끊는다."""
+
+
+class ZipStreamResponse(ClosingResponse):
+    """각 청크 전송에 유휴 타임아웃을 건다. 초과 시 마지막 본문 알림 없이 돌아와 슬롯·fd를 반환한다."""
+
+    def __init__(self, content: AsyncIterable[bytes] | Iterable[bytes], *,
+                 cleanup: Callable[[], object] | None = None,
+                 media_type: str | None = None, headers: Mapping[str, str] | None = None,
+                 send_timeout: float | None = None, on_timeout: Callable[[], None] | None = None) -> None:
+        super().__init__(content, cleanup=cleanup, media_type=media_type, headers=headers)
+        self._send_timeout = send_timeout
+        self._on_timeout = on_timeout
+
+    async def stream_response(self, send: Send) -> None:
+        timeout = ZIP_SEND_TIMEOUT if self._send_timeout is None else self._send_timeout
+
+        async def timed(message: Message) -> None:
+            try:
+                with anyio.fail_after(timeout):
+                    await send(message)
+            except TimeoutError:
+                if self._on_timeout is not None:
+                    self._on_timeout()
+                raise _ZipAborted() from None
+
+        try:
+            await super().stream_response(timed)
+        except _ZipAborted:
+            return
 
 
 class Changes(Protocol):
     """파일을 바꾸는 쪽. `files.FileManager`가 이 꼴이고, 허브는 주인에게 맡기는 것을 준다."""
 
-    def mkdir(self, root_key: object, rel: object, name: object) -> None: ...
+    def mkdir(self, root_key: object, rel: object, name: object, show_hidden: bool = True) -> None: ...
 
-    def rename(self, root_key: object, rel: object, new_name: object) -> str: ...
+    def rename(self, root_key: object, rel: object, new_name: object, show_hidden: bool = True) -> str: ...
 
-    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object) -> int: ...
+    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object, show_hidden: bool = True) -> int: ...
 
-    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool) -> int: ...
+    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool, show_hidden: bool = True) -> int: ...
 
 
 @dataclass
@@ -52,6 +88,7 @@ class Desk:
     fresh_settings: Callable[[], Awaitable[Settings]]
     annotate: Callable[[str, str, list[dict[str, Any]]], Any]
     zip_semaphore: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(2))
+    zip_key_semaphore: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(1))
     off_roots: Callable[[list[files.Root]], set[str]] | None = None
 
 
@@ -174,7 +211,12 @@ def build(app: FastAPI, desk: Desk) -> APIRouter:
         raw = await request.body()
         ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         body = _parse_zip_form(raw) if ctype == "application/x-www-form-urlencoded" else _parse_zip_json(raw)
+        is_api_key = getattr(request.state, "api_key", None) is not None
+        if is_api_key and not desk.zip_key_semaphore.acquire(blocking=False):
+            raise files.FileError(429, "접근 키로 동시에 할 수 있는 일괄 다운로드는 1개까지입니다. 잠시 뒤 다시 시도하십시오")
         if not desk.zip_semaphore.acquire(blocking=False):
+            if is_api_key:
+                desk.zip_key_semaphore.release()
             raise files.FileError(429, "동시에 할 수 있는 일괄 다운로드는 2개까지입니다. 잠시 뒤 다시 시도하십시오")
         released = False
 
@@ -182,7 +224,11 @@ def build(app: FastAPI, desk: Desk) -> APIRouter:
             nonlocal released
             if not released:
                 released = True
-                desk.zip_semaphore.release()
+                try:
+                    desk.zip_semaphore.release()
+                finally:
+                    if is_api_key:
+                        desk.zip_key_semaphore.release()
 
         try:
             max_bytes = settings.fm_zip_max_gib * (1024 ** 3)
@@ -234,32 +280,42 @@ def build(app: FastAPI, desk: Desk) -> APIRouter:
                 with anyio.CancelScope(shield=True):
                     await asyncio.to_thread(finish_once)
 
-        return ClosingResponse(
+        def on_timeout() -> None:
+            log.warning(
+                "일괄 다운로드 전송 시간 초과 %s (보낸 %d bytes)",
+                zip_name, streamer.sent_bytes,
+                extra={"event": "files_zip_timeout", "bytes": streamer.sent_bytes, "timeout": ZIP_SEND_TIMEOUT},
+            )
+
+        return ZipStreamResponse(
             stream(),
             cleanup=finish_once,
             media_type="application/zip",
             headers={"Content-Disposition": disposition, "Content-Length": str(plan.total_bytes)},
+            on_timeout=on_timeout,
         )
 
     @fm.post("/mkdir")
     async def files_mkdir(body: MkdirBody, settings: Settings = Depends(require_files)):
         writable(settings)
-        await asyncio.to_thread(desk.changes.mkdir, body.root, body.path, body.name)
+        await asyncio.to_thread(desk.changes.mkdir, body.root, body.path, body.name, settings.fm_show_hidden)
         return {"ok": True}
 
     @fm.post("/rename")
     async def files_rename(body: RenameBody, settings: Settings = Depends(require_files)):
         writable(settings)
-        return {"path": await asyncio.to_thread(desk.changes.rename, body.root, body.path, body.new_name)}
+        return {"path": await asyncio.to_thread(desk.changes.rename, body.root, body.path, body.new_name, settings.fm_show_hidden)}
 
     @fm.post("/move")
     async def files_move(body: MoveBody, settings: Settings = Depends(require_files)):
         writable(settings)
-        return {"moved": await asyncio.to_thread(desk.changes.move, body.root, body.paths, body.dest_root, body.dest_path)}
+        return {"moved": await asyncio.to_thread(desk.changes.move, body.root, body.paths, body.dest_root, body.dest_path,
+                                                 settings.fm_show_hidden)}
 
     @fm.post("/delete")
     async def files_delete(body: DeleteBody, settings: Settings = Depends(require_files)):
         writable(settings)
-        return {"deleted": await asyncio.to_thread(desk.changes.delete, body.root, body.paths, body.mode, settings.fm_trash)}
+        return {"deleted": await asyncio.to_thread(desk.changes.delete, body.root, body.paths, body.mode, settings.fm_trash,
+                                                   settings.fm_show_hidden)}
 
     return fm

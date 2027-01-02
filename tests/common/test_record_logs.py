@@ -282,33 +282,42 @@ def test_live_not_recorded_once_per_broadcast_and_reason(tmp_path, server, tools
 
     async def scenario():
         async with h:
+            worker = h.engine.worker(CHANNEL)
+            orig, allow, checks = worker.check_live, {"ok": True}, {}
+            h.engine.link_allows_recording = lambda: allow["ok"]
+
+            async def wrapped_check(*args, **kwargs):
+                res = await orig(*args, **kwargs)
+                if res.info and res.info.live_id:
+                    checks[res.info.live_id] = checks.get(res.info.live_id, 0) + 1
+                    if res.info.live_id == "2004":
+                        allow["ok"] = False
+                return res
+
+            worker.check_live = wrapped_check
+
+            async def wait_logged_once(live_id: str, reason: str, extra: int = 2):
+                await h.until(lambda: any((r.get("live_id"), r.get("reason")) == (live_id, reason) for r in _events(h, "live_not_recorded")), what=f"{live_id} {reason} 로그")
+                if extra:
+                    target = checks.get(live_id, 0) + extra
+                    await h.until(lambda: checks.get(live_id, 0) >= target, what=f"{live_id} 재확인")
+
             await h.until(h.recording, what="첫 방송 녹화")
             await h.engine.manual_stop(CHANNEL)
-            await asyncio.sleep(0.5)
+            await wait_logged_once("2001", "user_stop")
             # 다음 방송으로 바뀌면 다시 한 번만 기록한다
             server.go_live(live_id="2002")
             await h.until(lambda: h.recording() and h.recording()["live_id"] == "2002", what="다음 방송 녹화")
             await h.engine.manual_stop(CHANNEL)
-            await asyncio.sleep(0.5)
+            await wait_logged_once("2002", "user_stop")
             # 종료 뒤 유예(suppressed)
             h.engine.suppress["2003"] = time.monotonic() + 30.0
             server.go_live(live_id="2003")
-            await asyncio.sleep(0.5)
+            await wait_logged_once("2003", "suppressed")
             # 허브 연결 규칙(link): 방송 확인 직후 막히는 경우
-            orig = h.engine.worker(CHANNEL).check_live
-            allow = {"ok": True}
-            h.engine.link_allows_recording = lambda: allow["ok"]
-
-            async def flip_check(*args, **kwargs):
-                res = await orig(*args, **kwargs)
-                if res.info and res.info.live_id == "2004":
-                    allow["ok"] = False
-                return res
-
-            h.engine.worker(CHANNEL).check_live = flip_check
             server.go_live(live_id="2004")
-            await h.until(lambda: any(r.get("live_id") == "2004" for r in _events(h, "live_not_recorded")), what="link 로그")
-            await asyncio.sleep(0.3)
+            await wait_logged_once("2004", "link", extra=0)
+            await h.until(lambda: h.state(CHANNEL)["state"] == st.STOPPED, what="link 중지 상태")
 
     asyncio.run(scenario())
     rows = _events(h, "live_not_recorded")

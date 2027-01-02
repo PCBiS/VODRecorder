@@ -35,7 +35,7 @@ x-common: &common
 services:
   hub:
     <<: *common
-    image: ghcr.io/pcbis/vodrecorder:0.5.1
+    image: ghcr.io/pcbis/vodrecorder:0.5.2
     environment:
       LIVE_RECORDER_HUB_PLATFORMS: "chzzk=http://chzzk:8080,youtube=http://youtube:8080,cime=http://cime:8080"
       LIVE_RECORDER_LINK_SECRET_CHZZK: ${LINK_SECRET_CHZZK:?.env에 값이 없습니다}
@@ -55,7 +55,7 @@ services:
 
   chzzk:
     <<: *common
-    image: ghcr.io/pcbis/vodrecorder-chzzk:0.5.1
+    image: ghcr.io/pcbis/vodrecorder-chzzk:0.5.2
     environment:
       LIVE_RECORDER_HUB_URL: http://hub:8080
       LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_CHZZK:?.env에 값이 없습니다}
@@ -67,7 +67,7 @@ services:
 
   youtube:
     <<: *common
-    image: ghcr.io/pcbis/vodrecorder-youtube:0.5.1
+    image: ghcr.io/pcbis/vodrecorder-youtube:0.5.2
     environment:
       LIVE_RECORDER_HUB_URL: http://hub:8080
       LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_YOUTUBE:?.env에 값이 없습니다}
@@ -79,7 +79,7 @@ services:
 
   cime:
     <<: *common
-    image: ghcr.io/pcbis/vodrecorder-cime:0.5.1
+    image: ghcr.io/pcbis/vodrecorder-cime:0.5.2
     environment:
       LIVE_RECORDER_HUB_URL: http://hub:8080
       LIVE_RECORDER_LINK_SECRET: ${LINK_SECRET_CIME:?.env에 값이 없습니다}

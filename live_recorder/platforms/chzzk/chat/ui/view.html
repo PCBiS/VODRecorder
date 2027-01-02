@@ -19,7 +19,7 @@
         <input id="chat-query" type="search" placeholder="이 기록에서 검색" aria-label="채팅 검색" maxlength="200">
         <button class="btn primary" type="submit">검색</button>
       </form>
-      <div id="chat-lines" tabindex="0" aria-label="채팅 내용"></div>
+      <ol id="chat-lines" class="chat-lines" tabindex="0" aria-label="채팅 내용"></ol>
       <div id="chat-actions" class="row" hidden>
         <button class="btn" id="chat-more">다음 150건</button>
         <button class="btn" id="chat-people">참여자</button>
@@ -29,7 +29,7 @@
       <ol id="chat-ranking" hidden></ol>
     </section>
   </div>
-  <details class="panel"><summary>수집기 운영 기록</summary><ol id="chat-events"></ol></details>
+  <details class="panel chat-ops"><summary>수집기 운영 기록</summary><ol id="chat-events"></ol></details>
   </div>
   <!-- lr-slot:chat-panes -->
 </section>

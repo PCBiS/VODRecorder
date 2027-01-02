@@ -72,6 +72,11 @@ def tag(uid):
     return hashlib.sha256(uid.encode()).hexdigest()[:6] if uid else "익명"
 
 
+def one_line(text):
+    """시청자가 정한 글에 든 줄바꿈으로 결과에 가짜 줄이 생기지 않게 한다."""
+    return " ".join(str(text).splitlines())
+
+
 def kst(value):
     if isinstance(value, str):
         value = datetime.fromisoformat(value).timestamp()
@@ -116,7 +121,7 @@ def run(db, name, args):
         counts = db.execute("SELECT event,count(*) FROM messages WHERE path=? GROUP BY event", (path,))
         lines = [f"기록: {path}", "종류별: " + " · ".join(f"{LABELS.get(k,'채팅')} {n}건" for k, n in counts)]
         for i, r in enumerate(reader.chatters(db, path, args["limit"]), 1):
-            lines.append(f"{i}. {r['nickname']}#{tag(r['uid'])}  {r['n']}건")
+            lines.append(f"{i}. {one_line(r['nickname'])}#{tag(r['uid'])}  {r['n']}건")
         return "\n".join(lines)
     if path:
         paths = [path]
@@ -136,8 +141,8 @@ def run(db, name, args):
         prefix = f"--- {heading} ---\n" if previous != heading else ""
         label = "(" + LABELS[row["event"]] + ") " if row["event"] in LABELS else ""
         suffix = "#" + tag(row["uid"]) if args.get("user_tags") else ""
-        text = " ".join(row["message"].splitlines())
-        line = f"{prefix}[{time[11:] if path else time}] {label}{row['nickname']}{suffix}: {text}"
+        text = one_line(row["message"])
+        line = f"{prefix}[{time[11:] if path else time}] {label}{one_line(row['nickname'])}{suffix}: {text}"
         if lines and used + len(line) > MAX_TEXT-1000:
             break
         lines.append(line)

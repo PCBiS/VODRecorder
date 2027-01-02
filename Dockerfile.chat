@@ -6,6 +6,10 @@ RUN python -m pip install --disable-pip-version-check --no-cache-dir --no-deps \
     --platform any --only-binary=:all: --target /deps --require-hashes -r /tmp/requirements.lock
 
 FROM ${PYTHON_IMAGE}
+# 기반 이미지가 만들어진 뒤에 나온 Debian 보안 갱신을 받는다. 빌드 캐시가 옛 층을 다시 쓰므로 갱신하려면 --no-cache로 빌드한다
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=deps /deps /app/
 COPY chat_worker /app/chat_worker

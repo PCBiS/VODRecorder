@@ -90,6 +90,34 @@ def test_hub_link_secrets_never_reach_child_processes():
     assert out["LIVE_RECORDER_HUB_PLATFORMS"] == "x=http://x:1"
 
 
+def test_loose_link_secret_file_mode_warns_without_path_or_value(tmp_path, caplog):
+    """INFO-06. 연결 비밀 파일 권한이 넓으면(group/other 비트) 값·경로 없이 플랫폼 이름만 1회 경고하고 기동은 막지 않는다."""
+    import logging
+    import os
+
+    secret_file = tmp_path / "sensitive-dir" / "chzzk.secret"
+    secret_file.parent.mkdir()
+    secret_file.write_text(A)
+    os.chmod(secret_file, 0o644)
+    peers._warned_secret_platforms.clear()
+    one = {peers.ENV_PLATFORMS: "chzzk=http://chzzk:8080", "LIVE_RECORDER_LINK_SECRET_FILE_CHZZK": str(secret_file)}
+    with caplog.at_level(logging.WARNING, logger="live_recorder.hub.peers"):
+        assert list(peers.read_peers(dict(one))) == ["chzzk"]
+        assert list(peers.read_peers(dict(one))) == ["chzzk"]
+    warns = [r for r in caplog.records if getattr(r, "event", None) == "link_secret_file_mode"]
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "chzzk" in msg and A not in msg and str(secret_file) not in msg and "sensitive-dir" not in msg
+
+    os.chmod(secret_file, 0o600)
+    peers._warned_secret_platforms.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="live_recorder.hub.peers"):
+        assert list(peers.read_peers(dict(one))) == ["chzzk"]
+    assert [r for r in caplog.records if getattr(r, "event", None) == "link_secret_file_mode"] == []
+
+
+
 # ---- 허브 DB: 선택과 변경 번호 ----
 
 def report(store, platform="chzzk", number=0, selected=False, opt_in=False):

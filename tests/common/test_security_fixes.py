@@ -1010,3 +1010,293 @@ def test_failure_records_are_bounded():
     for i in range(12000):
         lim.fail(f"addr{i}")
     assert len(lim._fails) <= 10001
+
+
+# ---- VSEC-07. 인증 관문 경로 통일 및 chat_export 권한 메시지 ----
+def test_request_path_helper_and_chat_export_message():
+    from starlette.requests import Request
+
+    from live_recorder.web import keyauth, shell
+    from live_recorder.web.access import KEY_VIEW
+
+    req = Request({"type": "http", "method": "GET", "path": "/api/real", "raw_path": b"/api/other",
+                   "scheme": "http", "server": ("x", 80), "headers": [], "query_string": b""})
+    assert shell.request_path(req) == "/api/real"
+
+    class FakeAccess:
+        def key(self, method, path):
+            assert path == "/api/chat/export"
+            return KEY_VIEW
+
+        def key_extra(self, method, path):
+            assert path == "/api/chat/export"
+            return "chat_export"
+
+    class FakeApp:
+        routes = []
+        state = type("S", (), {"_flat_routes": [("GET", "/api/chat/export")]})()
+
+    scope_req = Request({"type": "http", "method": "GET", "path": "/api/chat/export",
+                         "scheme": "http", "server": ("x", 80), "headers": [], "query_string": b""})
+    verdict = keyauth.judge(FakeApp(), FakeAccess(), scope_req, {"scope": "view", "extras": []})
+    assert verdict.denied is not None and verdict.denied.status_code == 403
+    assert json.loads(verdict.denied.body)["detail"] == "채팅 원본 내보내기(chat_export) 권한이 필요합니다"
+
+
+def test_request_path_uses_scope_path_when_url_path_differs():
+    from starlette.requests import Request
+
+    from live_recorder.web import shell
+
+    class DivergentRequest:
+        method = "POST"
+        headers = {"x-csrf-token": "wrong", "content-type": "application/x-www-form-urlencoded"}
+        scope = {"path": "/api/files/download-zip"}
+        url = type("U", (), {"path": "/api/other"})()
+
+        async def body(self):
+            return b"csrf_token=good-token"
+
+    assert shell.request_path(DivergentRequest()) == "/api/files/download-zip"
+    assert asyncio.run(shell.has_valid_csrf(DivergentRequest(), "good-token", ("/api/files/download-zip",))) is True
+    assert asyncio.run(shell.has_valid_csrf(Request({
+        "type": "http", "method": "POST", "path": "/api/other", "scheme": "http", "server": ("x", 80),
+        "headers": [], "query_string": b""}), "good-token", ("/api/files/download-zip",))) is False
+
+
+# ---- VSEC-11. 비-ASCII CSRF, 조건부 스킴 검증, 세션 상한/정리, INFO-07 절대 수명 ----
+def test_non_ascii_csrf_token_returns_false_instead_of_type_error():
+    from starlette.requests import Request
+
+    from live_recorder.web import shell
+
+    req = Request({"type": "http", "method": "POST", "path": "/api/logout", "scheme": "http",
+                   "server": ("x", 80), "headers": [(b"x-csrf-token", "한글토큰".encode("latin-1", "replace"))],
+                   "query_string": b""})
+    assert asyncio.run(shell.has_valid_csrf(req, "ascii-expected")) is False
+
+    class UnicodeHeaderRequest:
+        method = "POST"
+        headers = {"x-csrf-token": "한글-토큰-🔒"}
+        scope = {"path": "/api/logout"}
+        url = type("U", (), {"path": "/api/logout"})()
+
+    assert asyncio.run(shell.has_valid_csrf(UnicodeHeaderRequest(), "ascii-expected")) is False
+
+    form_req = Request({"type": "http", "method": "POST", "path": "/api/files/download-zip", "scheme": "http",
+                        "server": ("x", 80),
+                        "headers": [(b"content-type", b"application/x-www-form-urlencoded")], "query_string": b""})
+
+    async def fake_body():
+        return "csrf_token=한글토큰".encode("utf-8")
+
+    form_req._body = asyncio.run(fake_body())
+    assert asyncio.run(shell.has_valid_csrf(form_req, "ascii-expected", ("/api/files/download-zip",))) is False
+
+
+def test_same_origin_checks_https_scheme_only_when_confirmed():
+    from starlette.requests import Request
+
+    from live_recorder.web import shell
+
+    def req(origin, *, scheme="http", peer="127.0.0.1", host="rec.example.lan", extra=()):
+        headers = [(b"host", host.encode()), (b"origin", origin.encode()), *extra]
+        return Request({"type": "http", "method": "POST", "path": "/api/x", "scheme": scheme,
+                        "server": ("recorder", 8080), "client": (peer, 50000), "headers": headers, "query_string": b""})
+
+    async def trusted():
+        return ("127.0.0.1/32",)
+
+    async def empty():
+        return ()
+
+    # 직접 HTTPS: http:// Origin 거부, https:// Origin 허용
+    assert asyncio.run(shell.same_origin(req("http://rec.example.lan", scheme="https"), empty)) is False
+    assert asyncio.run(shell.same_origin(req("https://rec.example.lan", scheme="https"), empty)) is True
+    # 신뢰 프록시 + X-Forwarded-Proto: https -> http:// Origin 거부
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", extra=[(b"x-forwarded-proto", b"https")]), trusted)) is False
+    assert asyncio.run(shell.same_origin(
+        req("https://rec.example.lan", extra=[(b"x-forwarded-proto", b"https")]), trusted)) is True
+    # 신뢰 프록시 + X-Forwarded-Proto 누락 -> 기존 호스트 비교 유지(잠김 방지)
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", host="recorder:8080", extra=[(b"x-forwarded-host", b"rec.example.lan")]), trusted)) is True
+    # 미신뢰 프록시 + 위조된 X-Forwarded-Proto: https -> 스킴 강제 안 함
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", peer="192.0.2.9", extra=[(b"x-forwarded-proto", b"https")]), trusted)) is True
+    # 신뢰 프록시라도 X-Forwarded-Proto에 여러 값이 섞이면 스킴을 단정하지 않고 호스트 비교만 유지
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", extra=[(b"x-forwarded-proto", b"http, https")]), trusted)) is True
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", extra=[(b"x-forwarded-proto", b"http"), (b"x-forwarded-proto", b"https")]),
+        trusted)) is True
+    assert asyncio.run(shell.same_origin(
+        req("http://rec.example.lan", extra=[(b"x-forwarded-proto", b"https, https")]), trusted)) is True
+
+
+def test_startup_validates_session_max_hours_and_telegram_allowed_users(tmp_path, server, tools, monkeypatch):
+    """기동 시 LIVE_RECORDER_SESSION_MAX_HOURS 및 LIVE_RECORDER_TELEGRAM_ALLOWED_USERS 오타를 즉시 ConfigError로 거부한다."""
+    import secrets
+
+    from live_recorder.core import link, secretstore
+    from live_recorder.core.config import AppConfig, ConfigError
+    from live_recorder.hub import statelink, webapp as hub_webapp
+    from live_recorder.hub.app import HubApp
+    from live_recorder.hub.context import HubContext
+    from live_recorder.hub.peers import Peer
+    from live_recorder.hub.store import HubStore
+
+    monkeypatch.setenv("LIVE_RECORDER_SESSION_MAX_HOURS", "invalid")
+    with pytest.raises(ConfigError):
+        with Web(tmp_path / "standalone-bad", server, tools):
+            pass
+
+    def make_hub(subdir):
+        cfg = AppConfig(data_dir=tmp_path / subdir / "data", record_root=tmp_path / subdir / "rec",
+                        platform=None, hub=True, attached=False)
+        cfg.hub_secrets_dir.mkdir(parents=True, exist_ok=True)
+        secretstore.create_account(cfg.account_path, USER, PASSWORD)
+        peers = {"chzzk": Peer("chzzk", "http", "chzzk", 8080, link.Secret.from_text(secrets.token_urlsafe(36)))}
+        store = HubStore(cfg.hub_db_path)
+        receiver = statelink.StateReceiver(peers, store)
+        ctx = HubContext(cfg=cfg, store=store, peers=peers, receiver=receiver)
+        return store, ctx, receiver
+
+    s1, ctx1, _ = make_hub("hub-bad-session")
+    try:
+        with pytest.raises(ConfigError):
+            hub_webapp.create_app(ctx1)
+    finally:
+        s1.close()
+
+    monkeypatch.delenv("LIVE_RECORDER_SESSION_MAX_HOURS", raising=False)
+    monkeypatch.setenv("LIVE_RECORDER_TELEGRAM_ALLOWED_USERS", "123,not-an-id")
+    s2, ctx2, _ = make_hub("hub-bad-tg")
+    try:
+        with pytest.raises(ConfigError):
+            hub_webapp.create_app(ctx2)
+    finally:
+        s2.close()
+
+
+def test_encoded_control_char_path_cannot_bypass_standalone_or_hub_guard(tmp_path, server, tools):
+    """VSEC-07. /%09static/app.js·/%09static/x처럼 url.path와 scope['path']가 갈라질 수 있는 경로도 관문이 거부한다."""
+    import secrets
+
+    from fastapi.testclient import TestClient
+
+    from live_recorder.core import link, secretstore
+    from live_recorder.core.config import AppConfig
+    from live_recorder.hub import statelink, webapp as hub_webapp
+    from live_recorder.hub.app import HubApp
+    from live_recorder.hub.context import HubContext
+    from live_recorder.hub.peers import Peer
+    from live_recorder.hub.store import HubStore
+
+    with Web(tmp_path / "standalone", server, tools) as w:
+        anon = TestClient(w.app, base_url="http://testserver", follow_redirects=False)
+        for path in ("/%09static/app.js", "/%09static/x"):
+            r = anon.get(path)
+            assert r.status_code == 303 and r.headers["location"] == "/login", (path, r.status_code, r.text)
+            assert r.headers.get("cache-control") == "no-store"
+        rp = anon.post("/%09api/login", json={"username": USER, "password": PASSWORD})
+        assert rp.status_code in (401, 403, 404), (rp.status_code, rp.text)
+
+    cfg = AppConfig(data_dir=tmp_path / "hub" / "data", record_root=tmp_path / "hub" / "rec",
+                    platform=None, hub=True, attached=False)
+    cfg.hub_secrets_dir.mkdir(parents=True, exist_ok=True)
+    secretstore.create_account(cfg.account_path, USER, PASSWORD)
+    peers = {"chzzk": Peer("chzzk", "http", "chzzk", 8080, link.Secret.from_text(secrets.token_urlsafe(36)))}
+    store = HubStore(cfg.hub_db_path)
+    receiver = statelink.StateReceiver(peers, store)
+    ctx = HubContext(cfg=cfg, store=store, peers=peers, receiver=receiver)
+    try:
+        hub_app = HubApp(receiver, hub_webapp.create_app(ctx))
+        with TestClient(hub_app, base_url="http://testserver", follow_redirects=False) as client:
+            for path in ("/%09static/app.js", "/%09static/x"):
+                r = client.get(path)
+                assert r.status_code == 303 and r.headers["location"] == "/login", (path, r.status_code, r.text)
+                assert r.headers.get("cache-control") == "no-store"
+            rp = client.post("/%09api/login", json={"username": USER, "password": PASSWORD})
+            assert rp.status_code in (401, 403, 404), (rp.status_code, rp.text)
+    finally:
+        store.close()
+
+
+def test_sessions_prune_cap_and_max_hours(monkeypatch):
+    from live_recorder.web import auth
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(auth.time, "monotonic", lambda: clock["now"])
+    monkeypatch.delenv("LIVE_RECORDER_SESSION_MAX_HOURS", raising=False)
+
+    sessions = auth.Sessions()
+    t_old, _ = sessions.create("u", "g1", idle_minutes=5)
+    clock["now"] += 400.0
+    t_fresh, _ = sessions.create("u", "g1", idle_minutes=5)
+    assert t_old not in sessions._items and len(sessions) == 1
+
+    # MAX_SESSIONS(128) 상한: last가 가장 오래된 세션을 제거한다
+    assert auth.MAX_SESSIONS == 128
+    sessions.drop_all()
+    tokens = []
+    for i in range(auth.MAX_SESSIONS):
+        clock["now"] += 1.0
+        tok, _ = sessions.create(f"u{i}", "g1")
+        tokens.append(tok)
+    clock["now"] += 1.0
+    assert sessions.get(tokens[0], 0, "g1") is not None  # tokens[0]의 last를 가장 최신으로 갱신
+    clock["now"] += 1.0
+    t_extra, _ = sessions.create("extra", "g1")
+    assert len(sessions) == auth.MAX_SESSIONS
+    assert tokens[0] in sessions._items
+    assert tokens[1] not in sessions._items  # tokens[0]이 갱신됐으므로 tokens[1]이 제거된다
+    assert t_extra in sessions._items
+
+    # INFO-07: 절대 수명 옵션(LIVE_RECORDER_SESSION_MAX_HOURS)
+    monkeypatch.setenv("LIVE_RECORDER_SESSION_MAX_HOURS", "2")
+    sessions.drop_all()
+    tok_abs, _ = sessions.create("u", "g1")
+    clock["now"] += 3600.0
+    assert sessions.get(tok_abs, 120, "g1") is not None  # 계속 써서 유휴 시간 안쪽
+    clock["now"] += 3601.0
+    assert sessions.get(tok_abs, 120, "g1") is None  # 절대 수명(2시간) 초과로 만료
+    from live_recorder.core.config import ConfigError
+    monkeypatch.setenv("LIVE_RECORDER_SESSION_MAX_HOURS", "0")
+    assert auth.session_max_hours() == 0
+    for bad in ("abc", "-1"):
+        monkeypatch.setenv("LIVE_RECORDER_SESSION_MAX_HOURS", bad)
+        with pytest.raises(ConfigError):
+            auth.session_max_hours()
+
+
+# ---- INFO-03. 보안 헤더와 선택적 HSTS ----
+def test_harden_adds_coop_permissions_policy_and_optional_hsts(monkeypatch):
+    from fastapi.responses import JSONResponse
+    from starlette.requests import Request
+
+    from live_recorder.web import shell
+
+    def req(scheme="http", peer="127.0.0.1", extra=()):
+        return Request({"type": "http", "method": "GET", "path": "/", "scheme": scheme,
+                        "server": ("x", 80), "client": (peer, 1234), "headers": list(extra), "query_string": b""})
+
+    monkeypatch.delenv("LIVE_RECORDER_HSTS", raising=False)
+    r = shell.harden(JSONResponse({"ok": True}), shell.content_security_policy(), keep_cache=False,
+                     request=req(scheme="https"))
+    assert r.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+    assert r.headers["cross-origin-opener-policy"] == "same-origin"
+    assert "strict-transport-security" not in r.headers
+
+    monkeypatch.setenv("LIVE_RECORDER_HSTS", "1")
+    r_http = shell.harden(JSONResponse({"ok": True}), shell.content_security_policy(), keep_cache=False,
+                          request=req(scheme="http"))
+    assert "strict-transport-security" not in r_http.headers
+    r_https = shell.harden(JSONResponse({"ok": True}), shell.content_security_policy(), keep_cache=False,
+                           request=req(scheme="https"))
+    assert r_https.headers["strict-transport-security"] == "max-age=31536000; includeSubDomains"
+    r_proxy = shell.harden(JSONResponse({"ok": True}), shell.content_security_policy(), keep_cache=False,
+                           request=req(scheme="http", extra=[(b"x-forwarded-proto", b"https")]),
+                           trusted_proxies=("127.0.0.1/32",))
+    assert r_proxy.headers["strict-transport-security"] == "max-age=31536000; includeSubDomains"
+

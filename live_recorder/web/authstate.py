@@ -22,7 +22,7 @@ from ..core.extensions import PUBLIC, VIEW
 from . import auth
 from .auth import SESSION_COOKIE, LoginLimiter, Sessions, VerifyQueue
 from .keyauth import RateLimiter
-from .shell import SAFE_METHODS, has_valid_csrf
+from .shell import SAFE_METHODS, has_valid_csrf, request_path
 
 log = logging.getLogger("live_recorder.web")
 
@@ -70,7 +70,7 @@ class AuthState:
 
 def deny(request: Request, status: int, message: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> Response:
     """로그인이 없을 때의 답. API와 바꾸는 요청은 JSON으로, 화면 문서를 여는 요청은 로그인 화면으로 보낸다."""
-    if request.url.path.startswith(api_prefixes) or request.method not in ("GET", "HEAD"):
+    if request_path(request).startswith(api_prefixes) or request.method not in ("GET", "HEAD"):
         return JSONResponse({"error": message}, status_code=status)
     return RedirectResponse("/login", status_code=303)
 

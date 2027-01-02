@@ -165,6 +165,8 @@
 | `file_count` | 일괄 ZIP 다운로드(`files_zip_start`·`files_zip_end`)에 담은 파일 수 | 남는다 |
 | `missing_count` | 일괄 ZIP 다운로드에서 잠김·열기 실패로 뺀 파일 수 | 남는다 |
 | `disconnected` | 일괄 ZIP 다운로드가 끝까지 가지 못하고 연결이 끊겼는지(참·거짓) | 남는다 |
+| `timeout` | 일괄 ZIP 다운로드 전송 유휴 제한 시간(초) | 남는다 |
+| `option` | 잘못된 값이 들어와 기본값으로 돌리거나 무시한 환경변수 이름(예: `LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT`) | 남는다 |
 | `path` | 점 폴더 격리(`dotdir_*`)나 파일 없는 기록 점검(`file_missing`·`file_reappeared`)의 대상 경로 | 더 가리기에서 `[파일]`로 바꾼다 |
 | `count` | 파일 없는 기록 정리(`missing_records_cleaned`)에서 지운 기록 수, 채팅 방송 상태 확인이 실패하거나 풀린 채널 수(`chat_lookup_failing`·`chat_lookup_recovered`), 유튜브 HLS가 연속으로 빠진 확인 횟수, 텔레그램 수신처를 바꿀 때 버린 알림 수(`notify_target_changed`) | 남는다 |
 | `ytdlp_version` | 사용한 yt-dlp 판 번호 | 남는다 |
@@ -276,7 +278,7 @@
 | notify | `notify_error` | WARNING | `알림 결과 전달 실패: %s` | 예외 형식 이름 (전송 결과를 받는 쪽의 오류) | — |
 | notify | `notify_limited` | WARNING | `확장 알림 상한을 넘어 버렸다: %d초에 %d건` | 창 길이(초), 그 창의 상한 건수 (확장 하나가 상한을 넘을 때 창마다 한 번) | `notify_event` (`ext:<확장 이름>`) |
 | notify | `notify_buttons` | INFO 또는 WARNING | `알림 단추 받기: %s` | 받기 상태(`ok`, `conflict`=같은 봇의 갱신을 다른 곳이 받음, `unconfigured`, `http_<코드>`, 예외 형식 이름). 바뀔 때만 | `result` |
-| notify | `notify_button` | INFO | `알림 단추 누름: %s` | 처리 결과(`handled`, `unknown`, `other_chat`, `handler_<예외 형식>`). 단추 값과 누른 사람은 남기지 않는다 | `result`, `notify_event` (`ext:<확장 이름>`) |
+| notify | `notify_button` | INFO | `알림 단추 누름: %s` | 처리 결과(`handled`, `unknown`, `other_chat`, `other_user`, `handler_<예외 형식>`). 단추 값과 누른 사람은 남기지 않는다 | `result`, `notify_event` (`ext:<확장 이름>`) |
 | notify | `notify_failed` | WARNING | `알림 전송 실패: %s` | 실패 상세(HTTP 상태·텔레그램 설명. 토큰이 든 주소는 찍지 않는다) | `notify_event` |
 | notify | `notify_retry` | INFO | `알림 재시도 (시도 %d): %s` | 시도 번호, 실패 상세(토큰이 든 주소는 찍지 않는다) | `notify_event`, `attempt` |
 | notify | `notify_target_changed` | INFO | `알림 수신처가 바뀌어 %d초 쉼(버린 알림 %d건)` | 쉬는 초, 버린 알림 수(토큰·chat_id는 남기지 않는다) | `quiet_seconds`, `count` |
@@ -289,6 +291,7 @@
 | web / hub.app | `trusted_proxies_env` | INFO | `환경변수로 신뢰할 프록시를 정했다` | — | — |
 | web | `proxy_secret_on` | INFO | `프록시 비밀 헤더를 쓴다. 헤더가 맞는 요청만 신뢰할 프록시로 본다` | — (값은 찍지 않는다) | — |
 | web | `proxy_secret_mismatch` | WARNING | `신뢰할 프록시 주소에서 온 요청에 프록시 비밀 헤더가 없거나 맞지 않아 전달 헤더를 무시했다` | — (전달 헤더나 비밀 헤더가 있던 요청만, 10분에 한 번. 값은 찍지 않는다. 연동 프로그램의 직접 호출은 찍지 않는다) | `client`, `header_present` |
+| web | `untrusted_proxy_headers` | WARNING | `신뢰할 프록시가 비어 있어 X-Forwarded-For·X-Forwarded-Proto 헤더를 무시했다` | — (프로세스당 한 번. 헤더 값과 주소는 남기지 않는다) | — |
 | web | `login` | INFO | `로그인` | — | `client` |
 | web | `login_locked` | WARNING | `로그인 잠금` | — | `client` |
 | web | `login_failed`(로그인), `password_check_failed`(비밀번호 변경의 현재 비밀번호) | WARNING | `비밀번호 확인 실패` | — | `client` |
@@ -296,6 +299,8 @@
 | web | `log_export` | INFO | `로그 묶음을 내려 줬다` | — | — |
 | web | `files_zip_start` | INFO | `일괄 다운로드 시작 %s (파일 %d개, 빠진 %d개, %d bytes)` | ZIP 파일 이름, 파일 수, 빠진 수, 전체 바이트 | `file_count`, `missing_count`, `bytes` |
 | web | `files_zip_end` | INFO 또는 WARNING | `일괄 다운로드 끝 %s (파일 %d개, 보낸 %d bytes, 빠진 %d개, 끊김=%s)` | ZIP 파일 이름, 파일 수, 보낸 바이트, 빠진 수, 끊김 여부 | `file_count`, `missing_count`, `bytes`, `disconnected` |
+| web | `files_zip_timeout` | WARNING | `일괄 다운로드 전송 시간 초과 %s (보낸 %d bytes)` | ZIP 파일 이름, 보낸 바이트 | `bytes`, `timeout` |
+| files | `fm_root_warning` | WARNING | `권장하지 않는 기존 허용 루트가 유지되고 있습니다. 다른 경로로 옮기십시오` | — (프로세스당 한 번. 경로는 남기지 않는다) | `reason` |
 | web | `api_key_extras_changed` | INFO | `덧붙은 권한 변경` | — | `key_name`, `key_prefix` |
 | web | `api_key_chat_changed` | INFO | `채팅 읽기 허용`, `채팅 읽기 회수` | — | `key_name`, `key_prefix` |
 | web | `api_key_created`, `api_key_revoked` | INFO | `접근 키 발급`, `접근 키 폐기` | — | `key_name`, `key_prefix`(발급은 `scope`도) |
@@ -311,6 +316,11 @@
 | ext.chzzk_chat | `chat_lookup_failing` | WARNING | `채팅 방송 상태 확인 실패 지속` | 새로 10분을 넘긴 채널 수(채널 이름·ID는 남기지 않는다) | `count`, `notify_result` |
 | ext.chzzk_chat | `chat_lookup_recovered` | INFO | `채팅 방송 상태 확인 회복` | 풀린 채널 수 | `count` |
 | hub.archive | `archive_deleted` | INFO | `아카이브 원본 삭제: %s %s %s` | 키 이름, 후보 번호, 플랫폼. 경로는 남기지 않는다 | `platform` |
+| hub.archive | `archive_delete_unknown` | WARNING | `아카이브 삭제 대상 미확정: %s %s` 또는 `아카이브 삭제 결과 미확정: %s %s %s` | 키 이름, 후보 번호, 플랫폼(확인된 경우). 경로는 남기지 않는다 | `reason`, `platform` |
+| hub.archive | `archive_config_invalid` | WARNING | `%s 값이 올바른 정수가 아닙니다; 기본값 %d 사용` 등 | 환경변수 이름과 기본값(설정값 원문은 남기지 않는다) | `option` |
+| hub.archive | `archive_client_denied` | WARNING | `아카이브 비허용 주소 거부: %s` | 접속 주소 | `client` |
+| hub.archive | `archive_client_seen` | INFO | `아카이브 키 새 클라이언트 주소: %s %s` | 키 이름, 접속 주소(키·주소 조합당 최초 1회) | `key_name`, `client` |
+| hub.peers | `link_secret_file_mode` | WARNING | `연결 비밀 파일 권한이 넓습니다(0600 또는 0400 권장): %s` | 플랫폼 식별자(파일 경로와 비밀 값은 남기지 않는다) | `platform` |
 | postproc.leftovers | `reencode_leftover_deleted` | INFO | `남은 후처리 결과 삭제 %s %s 1개` | 위치 종류(staging·inbox), 플랫폼(준비 폴더는 빈 글), 삭제 개수. 파일 이름은 남기지 않는다 | `reason`, `platform`, `count` |
 | web | `api_key_request` | INFO | `접근 키 요청 %s %s → %s` | 방법, 경로의 꼴, 결과 코드 | `key_name`, `key_prefix`, `method`, `route`, `status` |
 | web | `missing_records_cleaned` | INFO | `파일 없는 기록을 정리했다: 총 %d건(녹화 %d건, 합치기 %d건)` | 지운 전체·녹화·합치기 수 | `count` |

@@ -233,14 +233,15 @@ class HubStore:
         with self._lock:
             self._db.close()
 
-    def issue_archive(self, items: list[dict[str, Any]], now: float) -> None:
+    def issue_archive(self, items: list[dict[str, Any]], now: float, ttl: float = 86400) -> None:
         """목록에서 본 경로·주인·잠금과 식별값을 한 번호에 묶는다."""
+        ttl_sec = ttl if ttl > 0 else 86400
         with self._tx():
-            self._db.execute("DELETE FROM archive_candidates WHERE expires<=?", (now - 86400,))
-            self._db.execute("DELETE FROM archive_attempts WHERE started<=?", (now - 86400,))
+            self._db.execute("DELETE FROM archive_candidates WHERE expires<=?", (now - ttl_sec,))
+            self._db.execute("DELETE FROM archive_attempts WHERE started<=?", (now - max(86400, ttl_sec),))
             for item in items:
                 item["id"] = secrets.token_hex(16)
-                item["expires_at"] = now + 86400
+                item["expires_at"] = now + ttl_sec
                 self._db.execute("INSERT INTO archive_candidates(id, item, expires) VALUES(?,?,?)",
                                  (item["id"], json.dumps(item, ensure_ascii=False), item["expires_at"]))
 

@@ -421,3 +421,22 @@ def test_archive_not_offered(site):
     assert site.call("POST", "/api/keys", json={"name": "a", "scope": "archive"}).status_code == 400
     assert site.client.get("/api/archive/candidates").status_code == 404
     assert "/api/archive/" not in site.client.get("/api/guide").text
+
+
+def test_chat_permissions_are_separate(tmp_path):
+    """채팅 읽기와 원본 내보내기는 따로 켜고 끈다. 읽기 키에 내보내기가 저절로 붙지 않는다."""
+    offered = {"chat_read", "chat_export", "notes"}
+    store = apikeys.KeyStore(tmp_path / "keys", declared=lambda: offered)
+    value, row = store.create("a", "view", "none", chat_read=True)
+    assert (row["chat_read"], row["chat_export"], row["extras"]) == (True, False, ["chat_read"])
+    assert store.verify(value)["chat_export"] is False
+    assert store.set_extras(row["id"], None, ["chat_export", "notes"])
+    got = store.verify(value)
+    assert (got["chat_read"], got["chat_export"], got["extras"]) == (False, True, ["chat_export", "notes"])
+    assert store.list()[0]["chat_export"] is True
+    # 플랫폼 연결이 끊겨 선언이 사라져도 하나를 회수할 수 있고, 갖고 있지 않던 권한은 더할 수 없다
+    offered.clear()
+    assert store.set_extras(row["id"], None, ["notes"])
+    assert store.verify(value)["extras"] == ["notes"]
+    with pytest.raises(apikeys.ApiKeyError):
+        store.set_extras(row["id"], None, ["notes", "chat_export"])

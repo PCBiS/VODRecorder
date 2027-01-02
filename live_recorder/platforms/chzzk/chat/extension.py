@@ -14,7 +14,8 @@ from live_recorder.streaming import ClosingResponse
 from . import reader, workerlog
 
 HERE = Path(__file__).resolve().parent
-READ = ("exports", "exports/{ident}", "broadcasts", "messages", "participants", "image/{key}")
+EXPORT = ("exports", "exports/{ident}")  # 원문 식별값이 든 원본 사본. 채팅 읽기와 따로 준다
+READ = ("broadcasts", "messages", "participants", "image/{key}")
 
 
 def available():
@@ -54,6 +55,12 @@ def read(root, fn, *args):
         raise HTTPException(400, "조회 조건을 확인해 주세요") from None
 
 
+def by_key(request):
+    """접근 키로 온 요청(직접 또는 허브가 넘긴 것)."""
+    identity = getattr(request.state, "hub_identity", None) or {}
+    return getattr(request.state, "api_key", None) is not None or identity.get("auth") == "key"
+
+
 def archive(root, name):
     if (not isinstance(name, str) or not re.fullmatch(r"[^./][^/]*/[^./][^/]*_(live|off)\.jsonl", name)
             or "\x00" in name):
@@ -80,7 +87,8 @@ class Chat(Extension):
     styles = ("chat.css",)
     log_fields = workerlog.FIELDS
     html = {"nav": "nav.html", "views": "view.html", "settings-tabs": "tab.html", "settings-panels": "panel.html"}
-    access_rules = tuple(AccessRule("GET", "/api/chat/" + path, LOGIN, KEY_VIEW, key_extra="chat_read") for path in READ) + (
+    access_rules = tuple(AccessRule("GET", "/api/chat/" + path, LOGIN, KEY_VIEW, key_extra="chat_read") for path in READ) + tuple(
+        AccessRule("GET", "/api/chat/" + path, LOGIN, KEY_VIEW, key_extra="chat_export") for path in EXPORT) + (
         AccessRule("GET", "/api/chat/state", LOGIN), AccessRule("PUT", "/api/chat/settings", LOGIN),
         AccessRule("GET", "/api/chat/download", LOGIN), AccessRule("POST", "/api/chat/delete", LOGIN),
         AccessRule("POST", "/api/chat/mcp", LOGIN, KEY_VIEW, key_extra="chat_read"))
@@ -94,7 +102,9 @@ class Chat(Extension):
 
     def open_storage(self, ctx):
         from .control import Control
+        from .export import Cache
         ctx.chat = Control(ctx)
+        ctx.chat.exports, ctx.chat.export_cache = {}, Cache()
         try:
             ctx.chat.load()
         except Exception:
@@ -184,9 +194,11 @@ class Chat(Extension):
             return items
 
         @router.get("/messages")
-        def messages(broadcast: str, field: str = "message", q: str = "", offset: int = 0):
+        def messages(request: Request, broadcast: str, field: str = "message", q: str = "", offset: int = 0):
             if field not in ("message", "nickname", "uid") or not 0 <= offset <= 10_000_000:
                 raise HTTPException(400, "조회 조건을 확인해 주세요")
+            if field == "uid" and by_key(request):
+                raise HTTPException(403, "접근 키로는 사용자 ID 검색을 할 수 없습니다")
             param = {"message": "query", "nickname": "user", "uid": "uid"}[field]
             return read(ctx.chat.root, reader.messages, {param: q}, [broadcast], offset, 150, True)
 
@@ -217,7 +229,7 @@ class Chat(Extension):
 
         @router.get("/exports/{ident}")
         def sidecar(ident: str):
-            plan = getattr(ctx.chat, "exports", {}).get(ident)
+            plan = ctx.chat.exports.get(ident)
             if not plan:
                 raise HTTPException(404, "내보내기 목록을 다시 조회해 주세요")
             return ClosingResponse(export.download(ctx.chat.root, plan), media_type="application/gzip",

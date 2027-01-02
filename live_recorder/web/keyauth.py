@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse, Response
 from ..core import link
 from .access import KEY_NONE, KEY_OPERATE
 from .auth import client_address, limit_key
+from .shell import request_path
 
 if TYPE_CHECKING:
     from .context import WebContext
@@ -176,7 +177,7 @@ def charge_kind(method: str, path: str) -> str:
 
 
 def judge(app, access, request: Request, key: dict[str, Any]) -> Verdict:
-    method, path = request.method, request.url.path
+    method, path = request.method, request_path(request)
     perm = access.key(method, path)
     shape = route_shape(app, request.scope)
     kind = charge_kind(method, path)
@@ -186,7 +187,13 @@ def judge(app, access, request: Request, key: dict[str, Any]) -> Verdict:
     if perm == KEY_NONE:
         denied = error(403, NOT_FOR_KEYS)
     elif (extra := access.key_extra(method, path)) and extra not in key.get("extras", ()):
-        denied = error(403, "채팅 읽기 권한이 필요합니다" if extra == "chat_read" else "덧붙은 권한이 필요합니다")
+        if extra == "chat_read":
+            msg = "채팅 읽기 권한이 필요합니다"
+        elif extra == "chat_export":
+            msg = "채팅 원본 내보내기(chat_export) 권한이 필요합니다"
+        else:
+            msg = "덧붙은 권한이 필요합니다"
+        denied = error(403, msg)
     elif perm == KEY_OPERATE and key["scope"] != "operate":
         denied = error(403, NEED_OPERATE)
     return Verdict(denied, False, kind, shape)

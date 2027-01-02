@@ -58,7 +58,8 @@ ALLOWED_REQUEST = {"accept", "accept-language", "accept-encoding", "content-type
                    "range", "if-range"}
 ALLOWED_RESPONSE = {"content-type", "content-length", "content-encoding", "content-disposition", "content-range",
                     "content-language", "etag", "last-modified", "cache-control", "accept-ranges", "retry-after"}
-HARDENING = {"content-security-policy", "x-content-type-options", "referrer-policy", "x-frame-options"}
+HARDENING = {"content-security-policy", "x-content-type-options", "referrer-policy", "x-frame-options",
+             "permissions-policy", "cross-origin-opener-policy"}
 SAFE = ("GET", "HEAD", "OPTIONS")
 LOGGER = "live_recorder.hub.forward"
 
@@ -80,7 +81,7 @@ class Serve:
             self.sock.bind(("127.0.0.1", 0))
             self.port = self.sock.getsockname()[1]
             self.server = uvicorn.Server(uvicorn.Config(self.app, log_config=None, access_log=False, server_header=False,
-                                                        date_header=False, **self.config))
+                                                        date_header=False, proxy_headers=False, **self.config))
             self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [self.sock.dup()]}, daemon=True)
             self.thread.start()
             deadline = time.monotonic() + 20

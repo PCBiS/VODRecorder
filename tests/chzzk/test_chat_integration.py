@@ -198,6 +198,57 @@ def test_mcp_and_permissions(chat_site):
     assert w.client.post(url,headers=headers,json={}).status_code == 429
 
 
+def test_keys_cannot_search_by_user_id(chat_site):
+    """사용자 식별값 검색은 로그인한 관리자만 한다. 키로 부르면 403이다."""
+    w = chat_site
+    extras = ["chat_read", "chat_export"]
+    reply = w.call("POST", "/api/keys", json=dict(name="uid", scope="operate", extras=extras)).json()
+    assert reply["key"]["chat_read"] is True and reply["key"]["chat_export"] is True
+    headers = {"Authorization": "Bearer " + reply["value"]}
+    path = w.client.get("/api/chat/broadcasts").json()[0]["id"]
+
+    def search(field, q, **kwargs):
+        return w.client.get("/api/chat/messages", params=dict(broadcast=path, field=field, q=q), **kwargs)
+    for q in ("private-id", ""):
+        denied = search("uid", q, headers=headers)
+        assert denied.status_code == 403 and "사용자 ID" in denied.json()["detail"]
+    assert search("nickname", "닉네임", headers=headers).json()["total"] == 1
+    assert search("uid", "private-id").json()["total"] == 1
+
+
+def test_forwarded_key_cannot_search_by_user_id():
+    """허브가 넘긴 키 신원도 키로 본다."""
+    for state, key in [(dict(hub_identity={"auth": "key"}), True), (dict(api_key={"id": "a"}), True),
+                       (dict(hub_identity={"auth": "session"}), False), (dict(), False)]:
+        assert extension.by_key(SimpleNamespace(state=SimpleNamespace(**state))) is key
+
+
+def test_mcp_nickname_stays_on_one_line(chat_dirs):
+    """닉네임의 줄바꿈으로 결과에 가짜 줄을 끼우지 못한다."""
+    from live_recorder.platforms.chzzk.chat import mcp, reader
+    root = chat_dirs[1]
+    path = seed(root)
+    db = catalog.connect(root)
+    db.execute("UPDATE messages SET nickname=?", ("가\n나\r\n다\u2028라",))
+    db.commit()
+    db.close()
+    with reader.open_index(root) as db:
+        for name, args in [("top_chatters", dict(broadcast=path)), ("get_chat", dict(broadcast=path)),
+                           ("search_chat", dict(query="테스트"))]:
+            values = mcp.TOOLS[name][0].model_validate(args).model_dump(by_alias=True)
+            assert "가 나 다 라" in mcp.run(db, name, values), name
+
+
+def test_openapi_tells_the_two_chat_permissions_apart(chat_site):
+    paths = chat_site.client.get("/api/openapi.json").json()["paths"]
+    for path, ops in paths.items():
+        if path.startswith("/api/chat/"):
+            for op in ops.values():
+                export = path in ("/api/chat/exports", "/api/chat/exports/{ident}")
+                assert (op.get("x-chat-export"), op.get("x-chat-read")) == ((True, None) if export else (None, True)), path
+                assert ("chat_export" in op["description"]) is export
+
+
 def test_recorder_login_rotation(chat_dirs, tmp_path, monkeypatch):
     from live_recorder.platforms import credentials
 
@@ -369,6 +420,14 @@ def test_chat_grant_on_existing_key(chat_site):
         assert read() == status
         assert w.client.get("/api/channels", headers=headers).status_code == 200
 
+    def exports():
+        return w.client.get("/api/chat/exports", headers=headers).status_code
+    for extras, want in [(["chat_export"], (403, 200)), (["chat_read"], (200, 403)), (["chat_read", "chat_export"], (200, 200))]:
+        assert w.call("PUT", path, json={"extras": extras}).status_code == 200
+        assert (read(), exports()) == want
+    assert w.call("PUT", path, json={"chat_read": False}).status_code == 200  # 옛 방식은 내보내기를 그대로 둔다
+    assert (read(), exports()) == (403, 200)
+
 
 def test_broadcast_list_follows_timeline(chat_dirs):
     """방송 밖 파일도 그 세션의 방송 시작 시각(opened)을 함께 가진다. 목록은 파일마다 수집을 시작한 시각으로 최신순이어서
@@ -428,3 +487,184 @@ def test_chat_recordings_only_given_platform(tmp_path):
         assert store.chat_recordings("youtube", ids) == {"1", "2"}
     finally:
         store.close()
+
+
+def test_messages_browser_look_color_and_no_uid(chat_dirs):
+    from chat_worker import badges, emoji
+    from live_recorder.platforms.chzzk.chat import reader
+
+    _, root = chat_dirs
+    now = datetime.now(UTC)
+    show = Broadcast("room", "200", now.isoformat(), "제목", "live", now)
+    front_ok = "https://ssl.pstatic.net/static/nng/glive/icon/ready.png"
+    front_wait = "https://ssl.pstatic.net/static/nng/glive/icon/wait.png"
+    emo_url = "https://ssl.pstatic.net/static/nng/glive/emoji/emo.png"
+    chan_url = "https://ssl.pstatic.net/static/nng/glive/badge/medal_200.png"
+    mark_url = badges.mark_url("CHALLENGER")
+    uid = "viewer-uid-hash"
+
+    archive = Archive(root, protocol.Channel(A, "시험"))
+    msg = dict(
+        msgTime=int(now.timestamp() * 1000),
+        msg="안녕 {:emo:}",
+        msgTypeCode=1,
+        profile=dict(
+            nickname="시청자",
+            userIdHash=uid,
+            verifiedMarkType="CHALLENGER",
+            activityBadges=[
+                dict(imageUrl=front_ok, activated=True),
+                dict(imageUrl=front_wait, activated=True),
+            ],
+            streamingProperty=dict(activatedAchievementBadgeIds=["medal_200"]),
+        ),
+        extras=dict(emojis={"emo": emo_url}),
+    )
+    assert archive.write(show, msg, False, now)
+    db = catalog.connect(root)
+    try:
+        assert catalog.scan(db, root) == 0
+        front_ok_key = emoji.key_for(front_ok)
+        front_wait_key = emoji.key_for(front_wait)
+        mark_key = emoji.key_for(mark_url)
+        chan_key = emoji.key_for(chan_url)
+        emo_key = emoji.key_for(emo_url)
+        with db:
+            db.execute("INSERT OR IGNORE INTO emojis(key,url) VALUES(?,?)", (chan_key, chan_url))
+            db.execute("UPDATE channel_badges SET key=? WHERE id=?", (chan_key, "medal_200"))
+            db.execute(
+                "UPDATE emojis SET mime='image/png' WHERE key IN (?,?,?,?)",
+                (front_ok_key, mark_key, chan_key, emo_key),
+            )
+            db.execute("UPDATE emojis SET mime=NULL WHERE key=?", (front_wait_key,))
+    finally:
+        db.close()
+
+    path = next(root.glob("*/*.jsonl")).relative_to(root).as_posix()
+    expected = 0
+    for ch in uid:
+        expected = (expected * 31 + ord(ch)) & 0xFFFFFFFF
+    expected %= 12
+    assert reader.nick_color(uid) == expected
+    assert reader.nick_color(None) == 0
+    assert reader.nick_color("") == 0
+
+    with reader.open_index(root) as ro:
+        result = reader.messages(ro, {}, [path], 0, 50, browser=True)
+        assert result["total"] == 1
+        row = result["rows"][0]
+        assert "uid" not in row
+        assert row["color"] == expected and 0 <= row["color"] < 12
+        assert row["icons"] == {"emo": emo_key}
+        assert row["look"] == dict(badges=[front_ok_key], marks=[mark_key, chan_key])
+
+        mcp_result = reader.messages(ro, {}, [path], 0, 50, browser=False)
+        mcp_row = mcp_result["rows"][0]
+        assert mcp_row["uid"] == uid
+        assert "color" not in mcp_row and "look" not in mcp_row and "icons" not in mcp_row
+
+
+def test_messages_browser_legacy_db_without_badge_tables(tmp_path):
+    import sqlite3
+    from live_recorder.platforms.chzzk.chat import reader
+
+    db_dir = tmp_path / ".chat-index"
+    db_dir.mkdir(mode=0o700)
+    db_path = db_dir / "search.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE files(
+             path TEXT PRIMARY KEY, generation TEXT, size INTEGER, mtime INTEGER, offset INTEGER,
+             channel TEXT, session TEXT, opened REAL, last_record REAL, valid INTEGER,
+             sha256 TEXT, raw_size INTEGER);
+            CREATE TABLE messages(
+             path TEXT, offset INTEGER, channel TEXT, session TEXT, kind TEXT, at TEXT,
+             event TEXT, nickname TEXT, uid TEXT, message TEXT,
+             PRIMARY KEY(path,offset)) WITHOUT ROWID;
+            CREATE TABLE details(path TEXT PRIMARY KEY, title TEXT);
+            CREATE TABLE icons(path TEXT, offset INTEGER, icons TEXT, PRIMARY KEY(path,offset)) WITHOUT ROWID;
+            CREATE TABLE emojis(key TEXT PRIMARY KEY, url TEXT, mime TEXT, retry REAL DEFAULT 0);
+            """
+        )
+        conn.execute(
+            "INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("ch/f_live.jsonl", 0, A, "1", "live", "2026-06-15T00:00:00.000Z", "chat", "옛유저", "old-uid", "안녕"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with reader.open_index(tmp_path) as ro:
+        result = reader.messages(ro, {}, ["ch/f_live.jsonl"], 0, 50, browser=True)
+    row = result["rows"][0]
+    assert "uid" not in row
+    assert row["color"] == reader.nick_color("old-uid")
+    assert row["icons"] == {}
+    assert row["look"] == dict(badges=[], marks=[])
+
+
+def test_messages_browser_batches_over_500_badge_keys(tmp_path):
+    import sqlite3
+    from live_recorder.platforms.chzzk.chat import reader
+
+    db_dir = tmp_path / ".chat-index"
+    db_dir.mkdir(mode=0o700)
+    db_path = db_dir / "search.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(catalog.SCHEMA)
+        all_keys = [f"{i:032x}" for i in range(1, 541)]
+        conn.executemany("INSERT INTO emojis(key,url,mime) VALUES(?,?,?)",
+                         [(k, f"https://ssl.pstatic.net/{k}.png", "image/png") for k in all_keys])
+        for row_idx in range(60):
+            chunk = all_keys[row_idx * 9:(row_idx + 1) * 9]
+            offset = row_idx * 100
+            conn.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("ch/b_live.jsonl", offset, A, "1", "live",
+                 f"2026-06-15T00:00:{row_idx:02d}.000Z", "chat", "유저", f"u{row_idx}", "msg"),
+            )
+            if chunk:
+                conn.execute("INSERT INTO badges VALUES(?,?,?)",
+                             ("ch/b_live.jsonl", offset, json.dumps(dict(front=chunk))))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with reader.open_index(tmp_path) as ro:
+        result = reader.messages(ro, {}, ["ch/b_live.jsonl"], 0, 100, browser=True)
+    assert result["total"] == 60
+    assert result["rows"][0]["look"]["badges"] == [f"{i:032x}" for i in range(1, 10)]
+    assert result["rows"][59]["look"]["badges"] == [f"{i:032x}" for i in range(532, 541)]
+
+
+def test_chat_image_endpoint_serves_valid_types_and_rejects_bad_requests(chat_site, chat_dirs, tmp_path):
+    w = chat_site
+    files = chat_dirs[1] / ".chzzk-emoji" / "files"
+    files.mkdir(parents=True, mode=0o700, exist_ok=True)
+    samples = [
+        ("1" * 32, b"\x89PNG\r\n\x1a\npng-data", "image/png"),
+        ("2" * 32, b"GIF89a-gif-data", "image/gif"),
+        ("3" * 32, b"\xff\xd8\xff\xe0jpeg-data", "image/jpeg"),
+        ("4" * 32, b"RIFF\x10\x00\x00\x00WEBPvp8 ", "image/webp"),
+    ]
+    for key, body, content_type in samples:
+        (files / key).write_bytes(body)
+        resp = w.client.get(f"/api/chat/image/{key}")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == content_type
+        assert resp.content == body
+
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\noutside")
+    (files / ("5" * 32)).symlink_to(outside)
+    (files / ("6" * 32)).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * (2 * 1024**2))
+    (files / ("7" * 32)).write_bytes(b"<html>not-an-image")
+
+    for bad_key in ("A" * 32, "short", "f" * 32, "5" * 32, "6" * 32, "7" * 32):
+        assert w.client.get(f"/api/chat/image/{bad_key}").status_code == 404, bad_key
+
+    w.client.cookies.clear()
+    assert w.client.get(f"/api/chat/image/{'1' * 32}").status_code in (401, 403)

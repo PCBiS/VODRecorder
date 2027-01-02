@@ -5,6 +5,10 @@
   const labels = { recording:"녹화", manual:"직접", follow:"팔로우", connected:"연결됨", stopped:"중지",
     retry:"재시도", restricted:"로그인 확인", throttled:"요청 제한", low_space:"공간 부족", starting:"연결 중",
     switching:"방송 전환", error:"오류", donation:"후원", subscription:"구독", system:"시스템" };
+  const KEY_RE = /^[a-f0-9]{32}$/;
+  const NICK_COLORS = 12;  // chat.css의 .chat-nc0~11
+  const WEEKDAYS = "목금토일월화수";  // 1970-01-01은 목요일
+  const menu = createRowMenu("chat-menu");
   const day = ms => formatWhen(ms, {time:false, shapes:{date:"YYYY-MM-DD", time:"HH:MM"}});  // KST 날짜
   const stamp = ms => formatWhen(ms, {seconds:true});  // 날짜·시각 글자는 formatWhen 한 곳에서
   const get = (path, args={}) => api("GET", "/api/chat/" + path + "?" + new URLSearchParams(args));
@@ -14,6 +18,7 @@
   const failing = row => "방송 상태 확인 " + Math.floor(row.failing / 60) + "분째 실패";
   const failingHint = "방송이 이미 끝났거나, 채팅이 바뀌기 전 방송 정보로 저장되고 있을 수 있습니다";
   let state, active, session, sequence = 0, cursor = 0, loading = false, requestId = 0;
+  let lastDay = "";  // 채팅창 맨 아래 줄의 한국 날짜. 이어 읽을 때 구분 줄이 겹치지 않게 한다
   let stateReading = null;
   const fields = { recording: "recording", delete: "allow-delete", limit: "limit", gap: "gap" };
   let filled = {};
@@ -151,25 +156,82 @@
       new MutationObserver(() => { if (!$("spanel-chat").hidden) update(); })
         .observe($("spanel-chat"), {attributes:true, attributeFilter:["hidden"]});
       const form = $("apikeys-form");
-      if (form && !id("key")) form.querySelector(".form-actions").before(el("label", {},
-        el("input", {type:"checkbox", id:"chat-key"}), " 채팅 읽기 허용 (MCP와 보관용 사본 포함)"));
+      if (form && !id("key")) form.querySelector(".form-actions").before(
+        el("label", {}, el("input", {type:"checkbox", id:"chat-key"}), " 채팅 읽기 (조회·MCP)"),
+        el("label", {}, el("input", {type:"checkbox", id:"chat-export-key"}), " 채팅 원본 내보내기 (아카이브용, 원문 ID 포함)"));
     }
   });
+  function nickHash(name) {
+    let n = 0;
+    for (const c of String(name || "")) n = (n * 31 + c.charCodeAt(0)) >>> 0;
+    return n;
+  }
+  function image(key, attrs) {
+    return el("img", {src:lrUrl("/api/chat/image/" + key), loading:"lazy", ...attrs});
+  }
+  function lookImages(keys, box, cls) {
+    const good = Array.isArray(keys) ? keys.filter(key => typeof key === "string" && KEY_RE.test(key)) : [];
+    return good.length ? el("span", {class:box}, ...good.map(key => image(key, {class:cls, alt:""}))) : null;
+  }
+  function messageNodes(text, icons) {
+    return text.split(/(\{:[^{}]{1,100}:\})/g).filter(Boolean).map(part => {
+      const name = part.startsWith("{:") && part.endsWith(":}") ? part.slice(2,-2) : "";
+      const key = name && icons && Object.hasOwn(icons, name) ? icons[name] : "";
+      return typeof key === "string" && KEY_RE.test(key) ? image(key, {alt:part, title:part}) : document.createTextNode(part);
+    });
+  }
+  function dayLine(at, date) {
+    const idx = Math.floor(Date.parse(date + "T00:00:00Z") / 86400000);
+    const suffix = Number.isFinite(idx) ? " (" + WEEKDAYS[((idx % 7) + 7) % 7] + ")" : "";
+    return el("li", {class:"chat-sep-line", role:"separator",
+      text:formatWhen(at, {time:false, shapes:{date:"M월 D일", time:"HH:MM"}}) + suffix});
+  }
   function line(row) {
-    const time = formatWhen(row.at, {date:false, seconds:true});
-    const node = el("p", {}, el("time", {text:time}), el("b", {text:row.nickname}));
-    if (labels[row.event]) node.append(note(labels[row.event] + " "));
-    for (const part of row.message.split(/(\{:[^{}]{1,100}:\})/g)) {
-      const key = part.startsWith("{:") && part.endsWith(":}") && row.icons[part.slice(2,-2)];
-      if (key && /^[a-f0-9]{32}$/.test(key)) node.append(el("img", {src:lrUrl("/api/chat/image/" + key), alt:part, loading:"lazy"}));
-      else node.append(document.createTextNode(part));
-    }
+    const message = row.message || "";
+    const event = labels[row.event] || "";
+    const nickname = row.nickname || "익명";
+    const color = Number.isInteger(row.color) && row.color >= 0 && row.color < NICK_COLORS ? row.color : nickHash(row.nickname) % NICK_COLORS;
+    const prefix = event && message ? event + " " : event;
+    const body = prefix + (message || (event ? "" : "(내용 없음)"));
+    const title = [stamp(row.at), event].filter(Boolean).join(" · ");
+    const open = (x, y) => {
+      if (!node.isConnected || document.body.dataset.view !== "chat") return;
+      menu.open(x, y, {title, anchor:node, items:[
+        {id:"copy", label:"채팅 내용 복사", icon:"⧉", run:() => act(() => navigator.clipboard.writeText(message), "복사했습니다")},
+      ]});
+    };
+    const actions = message ? {tabindex:"0", "aria-haspopup":"menu", onkeydown:e => {
+      if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+      e.preventDefault();
+      const rect = node.getBoundingClientRect();
+      open(rect.left, rect.bottom);
+    }} : {};
+    const node = el("li", {class:"chat-line", title, "aria-label":nickname + " " + body + " · " + title, ...actions},
+      lookImages(row.look?.badges, "chat-badges", "chat-badge-img"),
+      el("span", {class:"chat-nick chat-nc" + color, text:nickname}),
+      lookImages(row.look?.marks, "chat-marks", "chat-mark-img"),
+      el("span", {class:"chat-msg"}, ...(message ? [prefix, ...messageNodes(message, row.icons)] : [body])));
+    if (message) menu.bindRow(node, open);
     return node;
+  }
+  // 줄 목록. 한국 날짜가 바뀌는 곳마다 구분 줄을 넣는다
+  function lineNodes(rows) {
+    return rows.flatMap(row => {
+      const date = day(row.at);
+      if (!date || date === lastDay) return [line(row)];
+      lastDay = date;
+      return [dayLine(row.at, date), line(row)];
+    });
+  }
+  function clearLines() {
+    menu.close();
+    lastDay = "";
+    id("lines").replaceChildren();
   }
   async function read(reset) {
     if (!active || !reset && id("more").disabled) return;
     const token = ++requestId;
-    if (reset) { cursor = 0; id("lines").replaceChildren(); id("lines").scrollTop = 0; }
+    if (reset) { cursor = 0; clearLines(); id("lines").scrollTop = 0; }
     id("more").disabled = true;
     const args = {broadcast:active.id, field:id("field").value, q:id("query").value, offset:cursor};
     const result = await act(() => get("messages",args));
@@ -177,15 +239,15 @@
     if (!result) { id("more").disabled = false; return; }
     cursor += result.rows.length;
     id("count").textContent = cursor + " / " + result.total + "건";
-    id("lines").append(...result.rows.map(line));
-    if (!cursor) id("lines").append(note("조건에 맞는 채팅이 없습니다."));
+    id("lines").append(...lineNodes(result.rows));
+    if (!cursor) id("lines").append(el("li", {class:"chat-empty", text:"조건에 맞는 채팅이 없습니다."}));
     id("more").disabled = cursor >= result.total;
   }
   function select(item) {
     active = item;
     requestId++;
     id("query").value = "";
-    id("lines").replaceChildren();
+    clearLines();
     id("ranking").hidden = true;
     id("actions").hidden = !item;
     id("title").textContent = item ? item.title || item.streamer : "저장된 방송이 없습니다";
@@ -210,6 +272,7 @@
   registerView("chat", {
     async load() { await update(); await list(); },
     tick:update,
+    leave() { menu.close(); return true; },
     openSession(value) { session = value; id("day").value = ""; show("chat"); },
     // 기록 화면의 세션에 채팅 열기를 낼 수 있는가. 플랫폼 값이 없는 옛 세션도 이 화면의 것이다
     canOpenSession(s) { return Boolean(s.live_id) && (!s.platform || s.platform === "chzzk"); },

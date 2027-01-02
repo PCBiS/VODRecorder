@@ -351,3 +351,114 @@ def test_new_names_cannot_be_hidden_or_part(fm):
         assert post(fm, "mkdir", root=fm.ch, path="", name=name).status_code == 400, name
     assert sorted(p.name for p in fm.ch_dir.iterdir()) == ["완성본.mp4"]
     assert post(fm, "rename", root=fm.ch, path="완성본.mp4", new_name="partial.mp4").status_code == 200  # 중간의 part는 된다
+
+
+def test_allowed_bases_and_root_forbidden(tmp_path, monkeypatch):
+    """/root는 신규 허용 루트 추가만 거부하며, LIVE_RECORDER_FM_ALLOWED_BASES 설정 시 그 하위만 허용한다."""
+    assert "/root" in files.NEW_FORBIDDEN_ROOTS
+    assert "/root" not in files.FORBIDDEN_ROOTS
+    assert "/tmp" not in files.FORBIDDEN_ROOTS
+
+    data_dir = tmp_path / "data"
+    allowed1 = tmp_path / "allowed"
+    allowed1_sib = tmp_path / "allowed2"
+    allowed2 = tmp_path / "other_ok"
+    outside = tmp_path / "outside"
+    for d in (data_dir, allowed1 / "sub", allowed1_sib, allowed2, outside):
+        d.mkdir(parents=True)
+    link_out = allowed1 / "link_out"
+    link_out.symlink_to(outside)
+
+    mgr = files.FileManager(data_dir, lambda: [], lambda: [])
+    if os.path.isdir("/root"):
+        assert mgr.root_problem("/root") is None
+        assert mgr.root_problem("/root", reject_new=True) is not None
+
+    monkeypatch.delenv("LIVE_RECORDER_FM_ALLOWED_BASES", raising=False)
+    assert mgr.root_problem(str(outside)) is None
+
+    monkeypatch.setenv("LIVE_RECORDER_FM_ALLOWED_BASES", f"{allowed1}, {allowed2}")
+    assert mgr.root_problem(str(allowed1)) is None
+    assert mgr.root_problem(str(allowed1 / "sub")) is None
+    assert mgr.root_problem(str(allowed2)) is None
+    assert mgr.root_problem(str(allowed1_sib)) is not None
+    assert mgr.root_problem(str(outside)) is not None
+    assert mgr.root_problem(str(link_out)) is not None
+
+    # 상대 경로만 들어 있으면 아무 루트도 허용하지 않는다
+    monkeypatch.setenv("LIVE_RECORDER_FM_ALLOWED_BASES", "relative/only")
+    assert mgr.root_problem(str(allowed1)) is not None
+
+
+def test_new_forbidden_root_keeps_existing_warns_once_and_rejects_new(fm, tmp_path, monkeypatch, caplog):
+    """기존에 등록된 /root 계열 루트는 유지하며 1회 경고만 남기고, 신규 추가는 400으로 거부한다."""
+    fake_root = tmp_path / "fake_root"
+    fake_sub = fake_root / "sub"
+    other = tmp_path / "other_ok"
+    for d in (fake_sub, other):
+        d.mkdir(parents=True)
+
+    fm.h.store.set_settings({"fm_roots": [str(fake_root)]})
+    time.sleep(1.1)
+    monkeypatch.setattr(files, "NEW_FORBIDDEN_ROOTS", (str(fake_root),))
+    monkeypatch.setattr(files, "_warned_new_forbidden", False)
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        r1 = fm.client.get("/api/files/roots").json()["roots"]
+        r2 = fm.client.get("/api/files/roots").json()["roots"]
+    assert any(r["label"] == str(fake_root) for r in r1)
+    assert any(r["label"] == str(fake_root) for r in r2)
+    warns = [r for r in caplog.records if getattr(r, "event", "") == "fm_root_warning"]
+    assert len(warns) == 1
+    assert str(fake_root) not in warns[0].message
+
+    # 기존 루트를 유지한 채 다른 일반 루트를 더하는 것은 허용
+    assert fm.call("PATCH", "/api/settings", json={"fm_roots": [str(fake_root), str(other)]}).status_code == 200
+    # 하위 신규 경로 추가는 거부
+    assert fm.call("PATCH", "/api/settings", json={"fm_roots": [str(fake_root), str(fake_sub)]}).status_code == 400
+    # 제거 후 재등록은 신규 추가이므로 거부
+    assert fm.call("PATCH", "/api/settings", json={"fm_roots": [str(other)]}).status_code == 200
+    assert fm.call("PATCH", "/api/settings", json={"fm_roots": [str(other), str(fake_root)]}).status_code == 400
+
+
+def test_mutation_respects_show_hidden_except_trash_inner(fm):
+    """fm_show_hidden=False일 때 숨김 경로 변경을 403으로 막되, .trash 내부의 이동·삭제는 허용한다."""
+    (fm.ch_dir / "ok.mp4").write_bytes(b"ok")
+    (fm.ch_dir / ".hidden.mp4").write_bytes(b"h")
+    (fm.ch_dir / "rec.mp4.part").write_bytes(b"p")
+    (fm.ch_dir / ".hidden_dir").mkdir()
+    (fm.ch_dir / ".hidden_dir" / "sub.mp4").write_bytes(b"s")
+    (fm.ch_dir / "link-to-hidden").symlink_to(fm.ch_dir / ".hidden_dir")
+    (fm.ch_dir / ".trash").mkdir()
+    (fm.ch_dir / ".trash" / "trashed.mp4").write_bytes(b"t1")
+    (fm.ch_dir / ".trash" / "trashed2.mp4").write_bytes(b"t2")
+    (fm.ch_dir / ".trash" / ".hidden_in_trash").write_bytes(b"ht")
+
+    assert post(fm, "mkdir", root=fm.ch, path=".hidden_dir", name="x").status_code == 403
+    assert post(fm, "mkdir", root=fm.ch, path="link-to-hidden", name="x").status_code == 403
+    for bad in (".hidden.mp4", "rec.mp4.part", ".hidden_dir/sub.mp4", ".trash", ".trash/trashed.mp4"):
+        assert post(fm, "rename", root=fm.ch, path=bad, new_name="clean.mp4").status_code == 403, bad
+    assert post(fm, "move", root=fm.ch, paths=[".hidden.mp4"], dest_root=fm.ch, dest_path="").status_code == 403
+    assert post(fm, "move", root=fm.ch, paths=["ok.mp4"], dest_root=fm.ch, dest_path=".hidden_dir").status_code == 403
+    assert post(fm, "move", root=fm.ch, paths=["ok.mp4"], dest_root=fm.ch, dest_path=".trash").status_code == 403
+    for bad in (".hidden.mp4", "rec.mp4.part", ".hidden_dir", ".trash", ".trash/.hidden_in_trash"):
+        assert post(fm, "delete", root=fm.ch, paths=[bad], mode="permanent").status_code == 403, bad
+
+    # .trash 내부 항목의 복원(이동)·비우기(삭제)는 예외로 허용한다
+    assert post(fm, "move", root=fm.ch, paths=[".trash/trashed.mp4"], dest_root=fm.ch, dest_path="").status_code == 200
+    assert (fm.ch_dir / "trashed.mp4").read_bytes() == b"t1"
+    assert post(fm, "delete", root=fm.ch, paths=[".trash/trashed2.mp4"], mode="permanent").status_code == 200
+    assert not (fm.ch_dir / ".trash" / "trashed2.mp4").exists()
+
+    # 직접 호출 기본값(show_hidden=True) 호환 확인
+    mgr = fm.app.state.files
+    with pytest.raises(files.FileError) as exc:
+        mgr.rename(fm.ch, ".hidden.mp4", "nope.mp4", show_hidden=False)
+    assert exc.value.status == 403
+    assert mgr.rename(fm.ch, ".hidden.mp4", "visible.mp4") == "visible.mp4"
+
+    # fm_show_hidden=True면 웹에서도 숨김 항목 조작 가능
+    fm.call("PATCH", "/api/settings", json={"fm_show_hidden": True})
+    time.sleep(1.1)
+    assert post(fm, "delete", root=fm.ch, paths=[".trash/.hidden_in_trash"], mode="permanent").status_code == 200

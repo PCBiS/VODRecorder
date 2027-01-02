@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import secrets
 import time
 from typing import Any, Callable, Mapping
@@ -18,7 +19,7 @@ from typing import Any, Callable, Mapping
 import httpx
 
 from ..core import httpread, link, telegram
-from ..core.config import AppConfig
+from ..core.config import AppConfig, ConfigError
 from ..core.link_http import Refused
 from .statelink import StateReceiver
 from .store import ButtonPressRow, HubStore, NoticeConflict, NoticeRow
@@ -31,6 +32,26 @@ BUTTON_FAST_TIMEOUT = 3.0
 BUTTON_RETRY_INTERVAL = 5.0
 UNKNOWN_BUTTON_TEXT = "처리할 수 없는 단추입니다"
 PENDING_BUTTON_TEXT = "처리 중입니다"
+TELEGRAM_ALLOWED_USERS_ENV = "LIVE_RECORDER_TELEGRAM_ALLOWED_USERS"
+
+
+def telegram_allowed_users() -> frozenset[int] | None:
+    """선택적 환경변수 `LIVE_RECORDER_TELEGRAM_ALLOWED_USERS`(쉼표 구분 정수 ID). 미설정이면 None(제한 없음)."""
+    raw = os.environ.get(TELEGRAM_ALLOWED_USERS_ENV, "").strip()
+    if not raw:
+        return None
+    allowed: set[int] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            allowed.add(int(item))
+        except ValueError:
+            raise ConfigError(f"{TELEGRAM_ALLOWED_USERS_ENV}는 쉼표로 구분한 정수 사용자 ID 목록이어야 합니다") from None
+    if not allowed:
+        raise ConfigError(f"{TELEGRAM_ALLOWED_USERS_ENV}는 쉼표로 구분한 정수 사용자 ID 목록이어야 합니다")
+    return frozenset(allowed)
 
 
 def _content_digest(data: Mapping[str, Any]) -> str:
@@ -459,6 +480,18 @@ class HubNotifier:
             log.info("알림 단추 누름: %s", "other_chat", extra={"event": "notify_button", "result": "other_chat"})
             await self._tg_answer(token, press_id, "")
             return "other_chat"
+
+        allowed_users = telegram_allowed_users()
+        if allowed_users is not None:
+            raw_from = query.get("from")
+            sender: dict[str, Any] = raw_from if isinstance(raw_from, dict) else {}
+            raw_uid = sender.get("id")
+            if type(raw_uid) is not int or raw_uid not in allowed_users:
+                await asyncio.to_thread(self.store.advance_telegram_offset, update_id)
+                self.button_presses += 1
+                log.info("알림 단추 누름: %s", "other_user", extra={"event": "notify_button", "result": "other_user"})
+                await self._tg_answer(token, press_id, "")
+                return "other_user"
 
         status, press = await asyncio.to_thread(
             self.store.record_button_press, press_id, update_id, ref, chat_id, msg_id, self.clock(),

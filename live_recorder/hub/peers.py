@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import os
 from pathlib import Path
 import re
 from typing import MutableMapping
@@ -18,6 +20,9 @@ from urllib.parse import urlsplit
 
 from ..core import link
 from ..core.config import ConfigError, check_socket
+
+log = logging.getLogger("live_recorder.hub.peers")
+_warned_secret_platforms: set[str] = set()
 
 ENV_PLATFORMS = "LIVE_RECORDER_HUB_PLATFORMS"
 SECRET_PREFIX = "LIVE_RECORDER_LINK_SECRET_"
@@ -95,6 +100,10 @@ def read_peers(env: MutableMapping[str, str]) -> dict[str, Peer]:
                 raise ValueError  # 없거나 둘 다 줌
             if filename.strip():
                 with Path(filename).open("rb") as file:
+                    if os.fstat(file.fileno()).st_mode & 0o077 != 0 and platform not in _warned_secret_platforms:
+                        _warned_secret_platforms.add(platform)
+                        log.warning("연결 비밀 파일 권한이 넓습니다(0600 또는 0400 권장): %s", platform,
+                                    extra={"event": "link_secret_file_mode", "platform": platform})
                     data = file.read(MAX_SECRET_CHARS + 1)
                 raw = data.decode("utf-8")
             if len(raw) > MAX_SECRET_CHARS:

@@ -72,3 +72,16 @@ def test_archive_keeps_badges_and_duplicates_still_match(tmp_path):
     line = next(tmp_path.glob("*/*.jsonl")).read_text()
     assert json.loads(line)["badges"] == badges.collect(FULL)
     assert "example.com" not in line and "#749ffe" not in line and "streaming_chat_manager" not in line
+
+
+def test_mark_url_and_channel_badges_url():
+    for mark in badges.MARKS:
+        url = badges.mark_url(mark)
+        assert url == f"https://ssl.pstatic.net/static/nng/glive/image/icon_{mark.lower()}_mark.png"
+        assert badges.allowed(url)
+    for bad in ("OTHER", "partner", "", None, [], 123):
+        assert badges.mark_url(bad) is None
+    assert badges.CHANNEL_BADGES_URL.startswith(
+        "https://api.chzzk.naver.com/service/v1/badges/assets?"
+    )
+    assert "badgeType=CHANNEL_ACHIEVEMENT" in badges.CHANNEL_BADGES_URL

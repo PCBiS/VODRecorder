@@ -812,3 +812,80 @@ def test_download_metadata(tmp_path):
             tmp_path / "files" / "1.ts": ("chan", "채널"), tmp_path / "files" / "2.ts": ("", "unknown")}
     finally:
         db.close()
+
+
+def test_archive_env_options_and_warnings(archive, monkeypatch, caplog):
+    """시간당 삭제 한도·후보 TTL·허용 CIDR 선택 옵션과 처음 보는 주소·미확정 삭제 경고를 확인한다."""
+    from live_recorder.hub import archive as api
+
+    a = archive
+    f1 = old(a.folder / "one.ts")
+    f2 = old(a.local / "two.mp4")
+
+    # 1) LIVE_RECORDER_ARCHIVE_CANDIDATE_TTL
+    clock = [1000.0]
+    monkeypatch.setattr(api, "now", lambda: clock[0])
+    monkeypatch.setenv("LIVE_RECORDER_ARCHIVE_CANDIDATE_TTL", "60")
+    rows = listing(a)["items"]
+    assert len(rows) == 2
+    assert all(row["expires_at"] == 1060.0 for row in rows)
+    x, y = rows
+
+    # 2) LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT
+    monkeypatch.setenv("LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT", "1")
+    r_lim = delete(a, x["id"], y["id"])
+    assert r_lim.status_code == 429 and r_lim.headers["retry-after"] == "3600"
+    assert f1.exists() and f2.exists()
+
+    # 첫 삭제는 허용되고, ttl이 짧아도 archive_attempts는 최소 하루 보관되어 시간당 한도를 유지한다
+    assert delete(a, x["id"]).json()["results"][0]["ok"]
+    clock[0] = 1060.0
+    assert delete(a, y["id"]).json()["results"][0]["reason"] == "expired"
+    # 후보 TTL이 지난 뒤에는 새 목록을 받아도 이전 시도가 지워지지 않는다
+    clock[0] = 1200.0
+    rows2 = listing(a)["items"]
+    assert len(rows2) == 1
+    assert delete(a, rows2[0]["id"]).status_code == 429
+
+    # 잘못된 정수는 기본값(HOURLY)으로 되돌리고 경고한다
+    monkeypatch.setenv("LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT", "not-an-int")
+    assert delete(a, rows2[0]["id"]).json()["results"][0]["ok"]
+
+    # 3) LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS 및 archive_client_seen(1회)
+    monkeypatch.setenv("LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS", "10.1.0.0/16, 2001:db8::/32")
+    c_ok = TestClient(a.c.app, client=("10.1.2.3", 50000))
+    c_mapped = TestClient(a.c.app, client=("::ffff:10.1.2.3", 50000))
+    c_ok2 = TestClient(a.c.app, client=("10.1.2.4", 50000))
+    c_bad = TestClient(a.c.app, client=("192.0.2.5", 50000))
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        assert c_ok.get("/api/archive/recording", headers=a.headers).status_code == 200
+        assert c_ok.get("/api/archive/recording", headers=a.headers).status_code == 200
+        assert c_mapped.get("/api/archive/recording", headers=a.headers).status_code == 200
+        assert c_ok2.get("/api/archive/recording", headers=a.headers).status_code == 200
+        for method, path, kwargs in (
+            ("GET", "/api/archive/recording", {}),
+            ("GET", "/api/archive/candidates", {}),
+            ("POST", "/api/archive/delete", {"json": {"ids": ["missing"]}}),
+            ("POST", "/api/archive/notify", {"json": {"text": "x"}}),
+        ):
+            assert c_bad.request(method, path, headers=a.headers, **kwargs).status_code == 403
+    seen_records = [r for r in caplog.records if getattr(r, "event", "") == "archive_client_seen"]
+    assert [r.client for r in seen_records] == ["10.1.2.3", "::ffff:10.1.2.3", "10.1.2.4"]
+
+    # 잘못된 CIDR만 있으면 fail-closed로 403
+    monkeypatch.setenv("LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS", "bad-cidr")
+    assert c_ok.get("/api/archive/recording", headers=a.headers).status_code == 403
+
+    # 4) archive_delete_unknown 경고 로그(없는 후보 ID 및 전송 결과 미확정)
+    monkeypatch.delenv("LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS", raising=False)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert delete(a, "missing").json()["results"][0]["reason"] == "unknown"
+        f3 = old(a.folder / "three.ts")
+        row3, = listing(a)["items"]
+        a.owner.refuse += [link.LinkError("transport"), link.LinkError("transport", unsent=True), link.LinkError("transport", unsent=True)]
+        assert delete(a, row3["id"]).json()["results"][0]["reason"] == "unknown"
+    unk_records = [r for r in caplog.records if getattr(r, "event", "") == "archive_delete_unknown"]
+    assert len(unk_records) == 2
+    assert f3.name not in " ".join(r.message for r in unk_records)

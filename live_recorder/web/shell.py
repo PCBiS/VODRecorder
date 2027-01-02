@@ -195,9 +195,28 @@ def content_security_policy() -> str:
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
+HSTS_ENV = "LIVE_RECORDER_HSTS"
+HSTS_VALUE = "max-age=31536000; includeSubDomains"
+PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=()"
+
+
+def request_path(request: Request) -> str:
+    """접근 제어·권한 판정에 쓰는 경로. ASGI scope의 path를 기준으로 삼는다."""
+    return request.scope.get("path", request.url.path)
+
+
+def hsts_enabled() -> bool:
+    return os.environ.get(HSTS_ENV, "").strip() == "1"
+
+
+def _digest_equal(given: str, expected: str) -> bool:
+    return hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
+
 async def same_origin(request: Request, trusted_proxies: Callable[[], Awaitable[tuple[str, ...]]]) -> bool:
     """Origin을 이 서버의 Host와 견준다. 신뢰할 프록시에서 온 요청이고 X-Forwarded-Host가 있으면
-    그 값(마지막 값)과 견준다. 그 밖의 요청에서는 X-Forwarded-Host를 읽지 않는다."""
+    그 값(마지막 값)과 견준다. 그 밖의 요청에서는 X-Forwarded-Host를 읽지 않는다.
+    직접 HTTPS이거나 신뢰 프록시의 X-Forwarded-Proto 값이 정확히 1개(https)일 때만 Origin의 https:// 스킴을 요구한다."""
     site = request.headers.get("sec-fetch-site")
     if site and site not in ("same-origin", "none"):
         return False
@@ -206,12 +225,22 @@ async def same_origin(request: Request, trusted_proxies: Callable[[], Awaitable[
         if origin == "null":
             # Referrer-Policy: no-referrer 환경에서 브라우저가 같은 출처 <form> 제출에 Origin: null과 Sec-Fetch-Site: same-origin을 보낸다
             return site == "same-origin"
+        forwarded_hosts = auth.forwarded_values(request, "x-forwarded-host")
+        forwarded_protos = auth.forwarded_values(request, "x-forwarded-proto")
+        trusted_peer = False
+        if forwarded_hosts or (request.url.scheme != "https" and forwarded_protos):
+            trusted_peer = auth.is_trusted_peer(request, await trusted_proxies())
         host = request.headers.get("host", "")
-        forwarded = request.headers.get("x-forwarded-host")
-        if forwarded and auth.is_trusted_peer(request, await trusted_proxies()):
-            values = [v.strip() for v in forwarded.split(",") if v.strip()]
-            host = values[-1] if values else host
-        if origin.split("://", 1)[-1].lower() != host.lower():
+        if forwarded_hosts and trusted_peer:
+            host = forwarded_hosts[-1]
+        scheme, sep, rest = origin.partition("://")
+        origin_host = rest if sep else origin
+        if origin_host.lower() != host.lower():
+            return False
+        external_https = request.url.scheme == "https" or (
+            trusted_peer and len(forwarded_protos) == 1 and forwarded_protos[0].lower() == "https"
+        )
+        if external_https and (not sep or scheme.lower() != "https"):
             return False
     return True
 
@@ -227,12 +256,12 @@ def is_form(request: Request) -> bool:
 
 
 async def has_valid_csrf(request: Request, expected: str, form_paths: tuple[str, ...] = ()) -> bool:
-    if hmac.compare_digest(request.headers.get("x-csrf-token", ""), expected):
+    if _digest_equal(request.headers.get("x-csrf-token", ""), expected):
         return True
     # 숨은 폼 제출(브라우저 기본 다운로드)은 헤더 대신 폼 필드의 CSRF 토큰을 보낸다
-    if request.method == "POST" and request.url.path in form_paths and is_form(request):
+    if request.method == "POST" and request_path(request) in form_paths and is_form(request):
         tokens = form_csrf_tokens(await request.body())
-        return len(tokens) == 1 and hmac.compare_digest(tokens[0], expected)
+        return len(tokens) == 1 and _digest_equal(tokens[0], expected)
     return False
 
 
@@ -261,12 +290,17 @@ def install_error_handlers(app, bad_request: tuple[type[Exception], ...] = ()) -
         return JSONResponse({"error": str(exc), "code": "secret_file_broken"}, status_code=500)
 
 
-def harden(response: Response, csp: str, *, keep_cache: bool) -> Response:
+def harden(response: Response, csp: str, *, keep_cache: bool, request: Request | None = None,
+           trusted_proxies: tuple[str, ...] = ()) -> Response:
     """모든 응답에 붙이는 보안 머리글. 화면 문서·API는 저장하지 않는다(`keep_cache`면 응답이 정한 값을 둔다)."""
     response.headers["Content-Security-Policy"] = csp
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Permissions-Policy"] = PERMISSIONS_POLICY
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    if hsts_enabled() and request is not None and auth.request_is_https(request, trusted_proxies):
+        response.headers["Strict-Transport-Security"] = HSTS_VALUE
     if not keep_cache:
         response.headers["Cache-Control"] = "no-store"
     return response

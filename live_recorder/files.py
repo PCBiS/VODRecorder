@@ -40,9 +40,16 @@ QUARANTINE_DIR = ".recorder-quarantine"
 PART_SUFFIXES = (".part",)
 FORBIDDEN_ROOTS = ("/", "/proc", "/sys", "/dev", "/etc", "/boot", "/run", "/bin", "/sbin", "/lib", "/lib64", "/usr",
                    "/System", "/Library", "/Applications", "/cores")  # 뒤의 넷은 macOS의 시스템 경로
+NEW_FORBIDDEN_ROOTS = ("/root",)  # 기존 등록 루트는 유지하고 경고만 남기며, 신규 추가만 거부한다
+FM_ALLOWED_BASES_ENV = "LIVE_RECORDER_FM_ALLOWED_BASES"
+_warned_roots_lock = threading.Lock()
+_warned_new_forbidden = False
 MAX_NAME_BYTES = 255
 MAX_ITEMS = 200
 ZIP_MAX_KEEP_FDS = 64
+ZIP_MAX_ENTRIES = 10_000
+ZIP_MAX_DEPTH = 32
+ZIP_PLAN_TIMEOUT = 30.0
 _ZIP64_LIMIT = 0xFFFFFFFF
 _ZIP_DD_SIG = 0x08074B50
 _ZIP_FLAGS = 0x0808  # bit 3: data descriptor, bit 11: UTF-8 filename
@@ -177,6 +184,35 @@ def is_hidden(name: str) -> bool:
     return name.startswith(".") or name.endswith(PART_SUFFIXES)
 
 
+def _fm_allowed_bases(environ: dict[str, str] | None = None) -> tuple[str, ...] | None:
+    """선택적 허용 상위 폴더 목록(미설정이면 None). 설정돼 있으면 유효한 절대 경로만 남긴다."""
+    raw = (os.environ if environ is None else environ).get(FM_ALLOWED_BASES_ENV)
+    if raw is None or not raw.strip():
+        return None
+    return tuple(os.path.realpath(entry) for item in raw.split(",") if (entry := item.strip()) and os.path.isabs(entry))
+
+
+def is_new_forbidden_root(path: str) -> bool:
+    """신규 허용 루트로 지정할 수 없는 경로(/root 및 그 하위)인가."""
+    if not os.path.isabs(path):
+        return False
+    real = os.path.realpath(path)
+    return any(real == f or real.startswith(f.rstrip(os.sep) + os.sep) for f in NEW_FORBIDDEN_ROOTS)
+
+
+def _warn_new_forbidden_root() -> None:
+    """기존에 등록된 신규 금지 루트를 유지할 때 프로세스당 1회만 경고한다(경로·비밀값 미포함)."""
+    global _warned_new_forbidden
+    should_log = False
+    with _warned_roots_lock:
+        if not _warned_new_forbidden:
+            _warned_new_forbidden = True
+            should_log = True
+    if should_log:
+        log.warning("권장하지 않는 기존 허용 루트가 유지되고 있습니다. 다른 경로로 옮기십시오",
+                    extra={"event": "fm_root_warning", "reason": "legacy_forbidden_root"})
+
+
 class FileManager:
     def __init__(self, data_dir: Path, roots: Callable[[], list[tuple[str, str, str]]],
                  locked_paths: Callable[[], list[str]], *, after_check: Callable[[Root, list[str]], None] | None = None,
@@ -192,7 +228,7 @@ class FileManager:
         self.on_change = on_change
 
     # ---- 루트 ----
-    def root_problem(self, path: str) -> str | None:
+    def root_problem(self, path: str, *, reject_new: bool = False) -> str | None:
         """허용 루트로 쓸 수 없는 이유. 없으면 None."""
         if not os.path.isabs(path):
             return "절대 경로가 아닙니다"
@@ -203,6 +239,11 @@ class FileManager:
             return "폴더가 없습니다"
         if real == "/" or any(real == f or real.startswith(f + os.sep) for f in FORBIDDEN_ROOTS if f != "/"):
             return "시스템 경로이거나 그 하위입니다"
+        if reject_new and is_new_forbidden_root(real):
+            return "신규 허용 루트로 지정할 수 없는 경로입니다"
+        bases = _fm_allowed_bases()
+        if bases is not None and not any(real == b or real.startswith(b.rstrip(os.sep) + os.sep) for b in bases):
+            return "허용된 상위 폴더 밖입니다"
         data = str(self.data_dir)
         if real == data or real.startswith(data + os.sep) or data.startswith(real.rstrip(os.sep) + os.sep):
             return "데이터 폴더(비밀 저장소)를 포함합니다"
@@ -218,6 +259,8 @@ class FileManager:
             if self.root_problem(path):
                 continue
             real = os.path.realpath(path)
+            if is_new_forbidden_root(real):
+                _warn_new_forbidden_root()
             if real in out:
                 continue
             st = os.stat(real)
@@ -319,10 +362,16 @@ class FileManager:
 
     # ---- 조회 ----
     @staticmethod
-    def _check_hidden(rel: object, show_hidden: bool) -> None:
-        """숨김을 끈 상태에서는 `.`으로 시작하는 경로 조각을 거부한다(목록에 없는 것을 이름으로 열지 않게)."""
-        if not show_hidden and isinstance(rel, str) and any(is_hidden(p) for p in rel.split("/") if p):
-            raise FileError(404, "경로가 없습니다")
+    def _check_hidden(rel: object, show_hidden: bool, *, status: int = 404, allow_trash_inner: bool = False) -> None:
+        """숨김을 끈 상태에서는 `.`으로 시작하는 경로 조각이나 `.part` 파일을 거부한다.
+        변경 작업의 이동·삭제에서는 `.trash` 내부 항목의 복원·비우기를 위해 첫 조각 `.trash`만 예외로 둔다."""
+        if show_hidden or not isinstance(rel, str):
+            return
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if allow_trash_inner and len(parts) >= 2 and parts[0] == TRASH_DIR:
+            parts = parts[1:]
+        if any(is_hidden(p) for p in parts):
+            raise FileError(status, "숨김 항목은 변경할 수 없습니다" if status == 403 else "경로가 없습니다")
 
     def list_dir(self, root_key: object, rel: object, show_hidden: bool) -> dict:
         self._check_hidden(rel, show_hidden)
@@ -396,13 +445,31 @@ class FileManager:
 
     # ---- 일괄 ZIP 내려받기 ----
     def prepare_zip(self, root_key: object, rels: object, show_hidden: bool = False,
-                    max_bytes: int = 100 * 1024 ** 3) -> "ZipPlan":
+                    max_bytes: int = 100 * 1024 ** 3,
+                    max_entries: int | None = None,
+                    max_depth: int | None = None,
+                    plan_timeout: float | None = None) -> "ZipPlan":
         """고른 파일·폴더를 재귀로 모아 무압축 ZIP 스트리밍 계획과 Content-Length를 만든다."""
         if not isinstance(rels, list) or not rels or not all(isinstance(r, str) for r in rels):
             raise FileError(400, "내려받을 항목을 고르십시오")
+        if len(rels) > MAX_ITEMS:
+            raise FileError(400, f"항목은 1~{MAX_ITEMS}개입니다")
+        entry_limit = ZIP_MAX_ENTRIES if max_entries is None else max_entries
+        depth_limit = ZIP_MAX_DEPTH if max_depth is None else max_depth
+        timeout = ZIP_PLAN_TIMEOUT if plan_timeout is None else plan_timeout
+        deadline = time.monotonic() + timeout
+        limit_label = (f"{max_bytes // (1024 ** 3)} GiB"
+                       if max_bytes >= 1024 ** 3 and max_bytes % (1024 ** 3) == 0
+                       else f"{max_bytes} bytes")
+
+        def check_deadline() -> None:
+            if time.monotonic() > deadline:
+                raise FileError(503, "일괄 다운로드 준비 시간이 초과되었습니다. 항목을 나누어 다시 시도하십시오")
+
         targets: list[Target] = []
         try:
             for rel in rels:
+                check_deadline()
                 self._check_hidden(rel, show_hidden)
                 t = self.resolve(root_key, rel)
                 targets.append(t)
@@ -436,7 +503,7 @@ class FileManager:
             missing: list[tuple[str, str]] = []
             seen_rel: set[tuple[str, tuple[str, ...]]] = set()
             seen_arcnames: set[str] = set()
-            total_data_bytes = 0
+            total_zip_bytes = ZIP_FOOTER_BYTES
             kept_fds = 0
 
             def claim_arc(raw_arc: str) -> str:
@@ -446,12 +513,15 @@ class FileManager:
 
             def add_missing(key: tuple[str, tuple[str, ...]], raw_arc: str, reason: str) -> None:
                 if key not in seen_rel:
+                    if len(missing) >= entry_limit:
+                        raise FileError(413, f"고른 항목이 최대 개수({entry_limit}개)를 넘습니다")
                     seen_rel.add(key)
                     missing.append((claim_arc(raw_arc), reason))
 
             def add_regular_file(parent_fd: int, name: str, rel_parts: tuple[str, ...], arcname: str,
                                  root: Root, top_level: bool) -> None:
-                nonlocal total_data_bytes, kept_fds
+                nonlocal total_zip_bytes, kept_fds
+                check_deadline()
                 key = (root.key, rel_parts)
                 if key in seen_rel:
                     return
@@ -475,36 +545,40 @@ class FileManager:
                         raise FileError(409, "경로가 바뀌었습니다(심볼릭 링크)") from None
                     add_missing(key, arcname, "열 수 없는 파일")
                     return
+                fd_owned = True
                 try:
                     fst = os.fstat(fd)
                     if not stat.S_ISREG(fst.st_mode):
                         os.close(fd)
+                        fd_owned = False
                         add_missing(key, arcname, "일반 파일이 아닙니다")
                         return
                     os.set_blocking(fd, True)
+                    if len(entries) >= entry_limit:
+                        raise FileError(413, f"고른 파일이 최대 개수({entry_limit}개)를 넘습니다")
                     size = fst.st_size
-                    if total_data_bytes + size > max_bytes:
-                        limit_label = (f"{max_bytes // (1024 ** 3)} GiB"
-                                       if max_bytes >= 1024 ** 3 and max_bytes % (1024 ** 3) == 0
-                                       else f"{max_bytes} bytes")
+                    safe_arc = claim_arc(arcname)
+                    name_bytes = safe_arc.encode("utf-8")
+                    entry_bytes = ZIP_ENTRY_OVERHEAD + 2 * len(name_bytes) + size
+                    if total_zip_bytes + entry_bytes > max_bytes:
                         raise FileError(413, f"고른 파일의 전체 크기가 최대 한도({limit_label})를 넘습니다")
-                    total_data_bytes += size
+                    total_zip_bytes += entry_bytes
                     dostime, dosdate = _dos_datetime(fst.st_mtime)
                     keep_fd: int | None = None
                     if kept_fds < ZIP_MAX_KEEP_FDS:
                         keep_fd = fd
+                        fd_owned = False
                         kept_fds += 1
                     else:
                         os.close(fd)
-                except BaseException:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    raise
+                        fd_owned = False
+                finally:
+                    if fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                 seen_rel.add(key)
-                safe_arc = claim_arc(arcname)
-                name_bytes = safe_arc.encode("utf-8")
                 entries.append(ZipEntry(
                     arcname=safe_arc,
                     name_bytes=name_bytes,
@@ -516,7 +590,11 @@ class FileManager:
                     fd=keep_fd,
                 ))
 
-            def walk_dir(dir_fd: int, rel_prefix: tuple[str, ...], arc_prefix: tuple[str, ...], root: Root) -> None:
+            def walk_dir(dir_fd: int, rel_prefix: tuple[str, ...], arc_prefix: tuple[str, ...], root: Root,
+                         depth: int = 1) -> None:
+                check_deadline()
+                if depth > depth_limit:
+                    raise FileError(413, f"폴더 깊이가 최대 한도({depth_limit}단계)를 넘습니다")
                 try:
                     with os.scandir(dir_fd) as it:
                         children = list(it)
@@ -524,6 +602,7 @@ class FileManager:
                     return
                 children.sort(key=lambda e: (unicodedata.normalize("NFC", e.name).casefold(), e.name))
                 for child in children:
+                    check_deadline()
                     if child.name == PENDING_DIR or (not show_hidden and is_hidden(child.name)):
                         continue
                     child_rel = (*rel_prefix, child.name)
@@ -537,13 +616,15 @@ class FileManager:
                     if stat.S_ISLNK(cst.st_mode):
                         continue
                     if stat.S_ISDIR(cst.st_mode):
+                        if depth >= depth_limit:
+                            raise FileError(413, f"폴더 깊이가 최대 한도({depth_limit}단계)를 넘습니다")
                         try:
                             sub_fd = _open_dir(child.name, dir_fd)
                         except OSError:
                             add_missing(key, "/".join(child_arc), "열 수 없는 폴더")
                             continue
                         try:
-                            walk_dir(sub_fd, child_rel, child_arc, root)
+                            walk_dir(sub_fd, child_rel, child_arc, root, depth + 1)
                         finally:
                             os.close(sub_fd)
                     else:
@@ -551,6 +632,7 @@ class FileManager:
 
             try:
                 for t in targets:
+                    check_deadline()
                     rel_parts = tuple(t.rel.split("/"))
                     if base_parts and len(rel_parts) > len(base_parts) and list(rel_parts[:len(base_parts)]) == base_parts:
                         arc_parts = rel_parts[len(base_parts):]
@@ -575,7 +657,7 @@ class FileManager:
                             add_missing(key, arcname, "열 수 없는 폴더")
                             continue
                         try:
-                            walk_dir(dir_fd, rel_parts, arc_parts, t.root)
+                            walk_dir(dir_fd, rel_parts, arc_parts, t.root, depth=1)
                         finally:
                             os.close(dir_fd)
                     else:
@@ -590,16 +672,23 @@ class FileManager:
 
                 file_count = len(entries)
                 if missing:
+                    if len(entries) + 1 > entry_limit:
+                        raise FileError(413, f"고른 파일이 최대 개수({entry_limit}개)를 넘습니다")
                     missing_name = _MISSING_ENTRY_NAME
                     idx = 1
                     while missing_name in seen_arcnames:
                         missing_name = f"_빠진_파일_{idx}.txt"
                         idx += 1
                     missing_bytes = "".join(f"{p}\t{reason}\n" for p, reason in missing).encode("utf-8")
+                    missing_name_bytes = missing_name.encode("utf-8")
+                    missing_entry_bytes = ZIP_ENTRY_OVERHEAD + 2 * len(missing_name_bytes) + len(missing_bytes)
+                    if total_zip_bytes + missing_entry_bytes > max_bytes:
+                        raise FileError(413, f"고른 파일의 전체 크기가 최대 한도({limit_label})를 넘습니다")
+                    total_zip_bytes += missing_entry_bytes
                     dostime, dosdate = _dos_datetime(time.time())
                     entries.append(ZipEntry(
                         arcname=missing_name,
-                        name_bytes=missing_name.encode("utf-8"),
+                        name_bytes=missing_name_bytes,
                         size=len(missing_bytes),
                         dostime=dostime,
                         dosdate=dosdate,
@@ -672,9 +761,11 @@ class FileManager:
         else:
             _renameat2(t.parent_fd, t.name, fd, name)
 
-    def mkdir(self, root_key: object, rel: object, name: object) -> None:
+    def mkdir(self, root_key: object, rel: object, name: object, show_hidden: bool = True) -> None:
         name = check_name(name)
+        self._check_hidden(rel, show_hidden, status=403)
         with guard.change() as held, self.resolve(root_key, rel) as t:
+            self._check_hidden(t.rel, show_hidden, status=403)
             fd = _open_dir(t.name, t.parent_fd) if t.name else os.dup(t.parent_fd)
             try:
                 self.mkdir_at(fd, name, self._locks(held))
@@ -683,9 +774,11 @@ class FileManager:
             finally:
                 os.close(fd)
 
-    def rename(self, root_key: object, rel: object, new_name: object) -> str:
+    def rename(self, root_key: object, rel: object, new_name: object, show_hidden: bool = True) -> str:
         new_name = check_name(new_name)
+        self._check_hidden(rel, show_hidden, status=403)
         with guard.change() as held, self.resolve(root_key, rel, follow_last=False) as t:
+            self._check_hidden(t.rel, show_hidden, status=403)
             if not t.name:
                 raise FileError(400, "허용 루트 자체는 바꿀 수 없습니다")
             locked = self._locks(held)
@@ -699,15 +792,20 @@ class FileManager:
                 self.on_change("rename", old_real, os.path.join(t.root.path, new_rel))
             return new_rel
 
-    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object) -> int:
+    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object, show_hidden: bool = True) -> int:
         items = self._items(rels)
+        self._check_hidden(dest_rel, show_hidden, status=403)
+        for rel in items:
+            self._check_hidden(rel, show_hidden, status=403, allow_trash_inner=True)
         moved = 0
         for rel in items:
             with guard.change() as held, self.resolve(dest_root, dest_rel) as d:
+                self._check_hidden(d.rel, show_hidden, status=403)
                 dest_fd = _open_dir(d.name, d.parent_fd) if d.name else os.dup(d.parent_fd)
                 dest_real = os.path.join(d.root.path, d.rel) if d.rel else d.root.path
                 try:
                     with self.resolve(root_key, rel, follow_last=False) as t:
+                        self._check_hidden(t.rel, show_hidden, status=403, allow_trash_inner=True)
                         if not t.name:
                             raise FileError(400, "허용 루트 자체는 옮길 수 없습니다")
                         locked = self._locks(held)
@@ -742,16 +840,19 @@ class FileManager:
         finally:
             os.close(fd)
 
-    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool) -> int:
+    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool, show_hidden: bool = True) -> int:
         """화면이 알려 준 방식(mode)과 설정이 다르면 아무것도 하지 않는다."""
         expected = "trash" if trash_enabled else "permanent"
         if mode != expected:
             raise FileError(409, "삭제 방식이 바뀌었습니다. 화면을 새로 고친 뒤 다시 확인하십시오")
         items = self._items(rels)
+        for rel in items:
+            self._check_hidden(rel, show_hidden, status=403, allow_trash_inner=True)
         done = 0
         for rel in items:
             pending = None
             with guard.change() as held, self.resolve(root_key, rel, follow_last=False) as t:
+                self._check_hidden(t.rel, show_hidden, status=403, allow_trash_inner=True)
                 if not t.name:
                     raise FileError(400, "허용 루트 자체는 지울 수 없습니다")
                 old_real = os.path.join(t.root.path, t.rel)

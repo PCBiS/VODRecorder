@@ -2,28 +2,93 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
 from pathlib import Path
 import stat
 import threading
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from .. import files
 from ..archive_scan import eligible, scan, stamp
 from ..core import link, telegram
 from ..core.pathguard import Locked, guard
+from ..web.auth import client_address
 from .context import HubContext
 from .filedesk import ANSWER_PAUSE, FileDesk
 
 log = logging.getLogger("live_recorder.hub.archive")
 HOURLY = 1000
+HOURLY_LIMIT_ENV = "LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT"
+CANDIDATE_TTL = 86400
+CANDIDATE_TTL_ENV = "LIVE_RECORDER_ARCHIVE_CANDIDATE_TTL"
+ALLOWED_CIDRS_ENV = "LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS"
+MAX_SEEN_CLIENTS = 4096
 now = time.time
 PAGE = 256
 Item = dict[str, Any]
+
+
+def _env_int(name: str, default: int, *, min_value: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("%s 값이 올바른 정수가 아닙니다; 기본값 %d 사용", name, default,
+                    extra={"event": "archive_config_invalid", "option": name})
+        return default
+    if value < min_value:
+        log.warning("%s 값이 허용 범위 미만입니다; 기본값 %d 사용", name, default,
+                    extra={"event": "archive_config_invalid", "option": name})
+        return default
+    return value
+
+
+def hourly_limit() -> int:
+    return _env_int(HOURLY_LIMIT_ENV, HOURLY, min_value=0)
+
+
+def candidate_ttl() -> int:
+    return _env_int(CANDIDATE_TTL_ENV, CANDIDATE_TTL, min_value=1)
+
+
+def allowed_cidrs() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None:
+    raw = os.environ.get(ALLOWED_CIDRS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            log.warning("%s에 잘못된 IP/CIDR이 있어 무시합니다", ALLOWED_CIDRS_ENV,
+                        extra={"event": "archive_config_invalid", "option": ALLOWED_CIDRS_ENV})
+    return tuple(nets)
+
+
+def _ip_allowed(addr: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if any(ip in net for net in nets):
+        return True
+    return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and any(ip.ipv4_mapped in net for net in nets)
+
+
+def _client_addr(ctx: HubContext, request: Request) -> str:
+    trusted = tuple(ctx.store.settings().get("trusted_proxies") or ())
+    return client_address(request, trusted)
 
 
 def platform_items(desk: FileDesk, platform: str, locks: Locked) -> tuple[list[Item], str]:
@@ -91,7 +156,7 @@ def candidates(desk: FileDesk) -> Item:
             if item["path"] not in seen:
                 seen.add(item["path"])
                 items.append(dict(item, platform="hub", folder=""))
-    desk.store.issue_archive(items, now())
+    desk.store.issue_archive(items, now(), ttl=candidate_ttl())
     return dict(items=items, platforms=states, recording=combined(set(states.values())), errors=errors)
 
 
@@ -173,11 +238,15 @@ def delete_one(desk: FileDesk, item: Item, mode: str, resumed: bool) -> str:
 
 
 def delete_batch(desk: FileDesk, ids: list[str], key: str) -> Item:
-    jobs = desk.store.prepare_archive(ids, now(), HOURLY)
+    jobs = desk.store.prepare_archive(ids, now(), hourly_limit())
     if jobs is None:
         raise HTTPException(429, "시간당 원본 삭제 한도를 넘었습니다", headers={"Retry-After": "3600"})
     for ident, job in jobs.items():
         if "result" in job:
+            result = job["result"]
+            if not result.get("ok") and result.get("reason") == "unknown":
+                log.warning("아카이브 삭제 대상 미확정: %s %s", key, ident,
+                            extra={"event": "archive_delete_unknown", "reason": "unknown"})
             continue
         item = job["item"]
         reason = delete_one(desk, item, job["mode"], job["resumed"])
@@ -185,13 +254,39 @@ def delete_batch(desk: FileDesk, ids: list[str], key: str) -> Item:
         if not reason:
             log.info("아카이브 원본 삭제: %s %s %s", key, ident, item["platform"],
                      extra={"event": "archive_deleted", "platform": item["platform"]})
+        elif reason == "unknown":
+            log.warning("아카이브 삭제 결과 미확정: %s %s %s", key, ident, item["platform"],
+                        extra={"event": "archive_delete_unknown", "platform": item["platform"], "reason": "unknown"})
         desk.store.finish_archive(ident, result)
         job["result"] = result
     return {"results": [jobs[ident]["result"] for ident in ids]}
 
 
 def build(ctx: HubContext) -> APIRouter:
-    router = APIRouter()
+    seen_lock = threading.Lock()
+    seen_clients: set[tuple[str, str]] = set()
+
+    def check_client(request: Request) -> None:
+        addr = _client_addr(ctx, request)
+        nets = allowed_cidrs()
+        if nets is not None and not _ip_allowed(addr, nets):
+            log.warning("아카이브 비허용 주소 거부: %s", addr,
+                        extra={"event": "archive_client_denied", "client": addr})
+            raise HTTPException(403, "허용되지 않은 주소에서의 아카이브 요청입니다")
+        api_key = getattr(request.state, "api_key", None)
+        key_id = str(api_key.get("id") or api_key.get("name") or "") if isinstance(api_key, dict) else ""
+        key_name = str(api_key.get("name") or "") if isinstance(api_key, dict) else ""
+        pair = (key_id, addr)
+        first = False
+        with seen_lock:
+            if pair not in seen_clients and len(seen_clients) < MAX_SEEN_CLIENTS:
+                seen_clients.add(pair)
+                first = True
+        if first:
+            log.info("아카이브 키 새 클라이언트 주소: %s %s", key_name, addr,
+                     extra={"event": "archive_client_seen", "key_name": key_name, "client": addr})
+
+    router = APIRouter(dependencies=[Depends(check_client)])
 
     @router.get("/api/archive/candidates")
     def listing() -> Item:

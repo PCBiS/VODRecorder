@@ -35,8 +35,8 @@ from .context import WebContext
 from .page import SLOT as SLOT, IndexPage as IndexPage, render_slots as render_slots
 from .shell import (CONCURRENCY_ENV, DEFAULT_CONCURRENCY, HOSTS_ENV, MAX_BODY, SAFE_METHODS, STATIC_CACHE_CONTROL,  # noqa: F401
                     TOO_LARGE, UI_DIR, BodyLimit, UIStaticFiles, allowed_web_hosts, concurrency_limit, content_security_policy,
-                    harden, has_valid_csrf, host_allowed, hub_root_paths, install_error_handlers, is_hub_root,
-                    same_origin, server_config)
+                    harden, has_valid_csrf, host_allowed, hsts_enabled, hub_root_paths, install_error_handlers, is_hub_root,
+                    request_path, same_origin, server_config)
 from .routes import apikeys as apikey_routes
 from .routes import channels, cookies, files, history, logs, merges, settings
 
@@ -125,6 +125,8 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
     # 계정은 웹 밖에서 만든다: CLI `account create` 또는 첫 기동 때의 환경변수
     startup_env = dict(os.environ)
     proxy_secret = None if attached else auth.read_proxy_secret()  # 틀린 값이면 뜨지 않는다
+    if not attached:
+        auth.session_max_hours()  # 틀린 값이면 뜨지 않는다
     childenv.forget_startup_secrets()  # 읽은 비밀번호·프록시 비밀 값은 환경에서 지운다(하위 프로세스·진단에 남지 않게)
     if not attached:
         create_env_account(cfg, startup_env)
@@ -230,7 +232,7 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
     async def attached_guard(request: Request, call_next) -> Response:
         """허브가 확인해 서명으로 묶어 보낸 신원만 본다. Host·출처·세션·CSRF·키 확인은 허브가 끝냈다."""
         identity = getattr(request.state, hubgate.IDENTITY_KEY, None)
-        level = access.level(request.method, request.url.path)
+        level = access.level(request.method, request_path(request))
         if identity is None:
             # 바깥 관문(HubGate)을 거치지 않은 요청이 여기까지 왔다(조립 실수). 열지 않는다
             return JSONResponse({"error": hubgate.REFUSED_TEXT, "code": "link_refused"}, status_code=403)
@@ -252,7 +254,7 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
     @app.middleware("http")
     async def guard(request: Request, call_next):
         """접근 관문. 확장 경로도 같은 관문을 거친다."""
-        path = request.url.path
+        path = request_path(request)
         if attached:
             return harden(await attached_guard(request, call_next), csp, keep_cache=path.startswith("/static/"))
         if not host_allowed(request.headers.get("host"), web_hosts):
@@ -282,7 +284,8 @@ def create_app(cfg: AppConfig, timings: Timings | None = None, disk_free: Callab
             log.error("비밀 파일을 읽지 못함", extra={"event": "secret_file_broken"})
             response = JSONResponse({"error": str(e), "code": "secret_file_broken"}, status_code=500)
         # 화면 문서·API는 저장하지 않는다. /static/은 UIStaticFiles가 정한다
-        return harden(response, csp, keep_cache=path.startswith("/static/"))
+        proxies = await trusted_proxies() if hsts_enabled() else ()
+        return harden(response, csp, keep_cache=path.startswith("/static/"), request=request, trusted_proxies=proxies)
 
     # 본문 크기 상한. Starlette는 나중에 더한 미들웨어가 바깥에서 먼저 돈다: 관문 뒤에 더해 관문보다 먼저 본문 크기를 본다
     if attached:

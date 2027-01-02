@@ -5,6 +5,7 @@ import tempfile
 from http.client import HTTPException
 from urllib.request import ProxyHandler, build_opener
 
+from . import badges, chzzk
 from .archive import obj
 from .badges import allowed
 from .chzzk import NoRedirect
@@ -25,6 +26,57 @@ def enqueue(db, extras):
                 db.execute("INSERT OR IGNORE INTO emojis(key,url) VALUES(?,?)", (key_for(url), url))
                 keys[name] = key_for(url)
     return keys
+
+
+def enqueue_badges(db, raw_badges):
+    if not isinstance(raw_badges, dict):
+        return {}
+    out = {}
+    front = raw_badges.get("front")
+    if isinstance(front, list):
+        keys = []
+        for url in front:
+            if len(keys) >= badges.FRONT_MAX:
+                break
+            if badges.allowed(url):
+                key = key_for(url)
+                db.execute("INSERT OR IGNORE INTO emojis(key,url) VALUES(?,?)", (key, url))
+                keys.append(key)
+        if keys:
+            out["front"] = keys
+    url = badges.mark_url(raw_badges.get("mark"))
+    if url:
+        key = key_for(url)
+        db.execute("INSERT OR IGNORE INTO emojis(key,url) VALUES(?,?)", (key, url))
+        out["mark"] = key
+    cid = raw_badges.get("channel")
+    if isinstance(cid, str) and cid != "none" and badges.CHANNEL_BADGE.fullmatch(cid):
+        db.execute("INSERT OR IGNORE INTO channel_badges(id) VALUES(?)", (cid,))
+        out["channel"] = cid
+    return out
+
+
+def resolve_channel_badges(db, fetch_fn=None):
+    unknown = {row[0] for row in db.execute("SELECT id FROM channel_badges WHERE key IS NULL").fetchall()}
+    if not unknown:
+        return 0
+    content = (fetch_fn or chzzk.fetch)(badges.CHANNEL_BADGES_URL)
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return 0
+    resolved = 0
+    with db:
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            badge_id, url = item.get("badgeId"), item.get("imageUrl")
+            if isinstance(badge_id, str) and badge_id in unknown and allowed(url):
+                key = key_for(url)
+                db.execute("INSERT OR IGNORE INTO emojis(key,url) VALUES(?,?)", (key, url))
+                db.execute("UPDATE channel_badges SET key=? WHERE id=?", (key, badge_id))
+                unknown.discard(badge_id)
+                resolved += 1
+    return resolved
 
 
 def image_type(data):

@@ -80,6 +80,32 @@ def limit_key(addr: str) -> str:
         return str(ipaddress.ip_network(f"{ip}/64", strict=False))
     return str(ip)
 COOKIE_MAX_AGE = 30 * 24 * 3600  # 쿠키 수명. 실제 끝은 서버의 쓰지 않은 시간이 정한다
+MAX_SESSIONS = 128
+SESSION_MAX_HOURS_ENV = "LIVE_RECORDER_SESSION_MAX_HOURS"
+
+
+def session_max_hours() -> int:
+    """세션 절대 수명(시간). 0이거나 비어 있으면 제한 없음."""
+    from ..core.config import ConfigError
+
+    raw = os.environ.get(SESSION_MAX_HOURS_ENV, "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{SESSION_MAX_HOURS_ENV}는 0 이상의 정수입니다") from None
+    if value < 0:
+        raise ConfigError(f"{SESSION_MAX_HOURS_ENV}는 0 이상의 정수입니다")
+    return value
+
+
+def _session_expired(item: dict[str, Any], now: float, idle_minutes: int, max_hours: int) -> bool:
+    if idle_minutes > 0 and now - item["last"] > idle_minutes * 60:
+        return True
+    if max_hours > 0 and now - item.get("created", item["last"]) > max_hours * 3600:
+        return True
+    return False
 VIEW_ONLY_GUIDE = ("관리자 계정이 아직 없어 채널 상태를 보는 것만 됩니다. 첫 설정 화면(/setup)에서 계정을 만드십시오. "
                    "설정 코드는 컨테이너 로그나 python -m live_recorder account setup-code 명령으로 볼 수 있습니다")
 VIEW_ONLY_GUIDE_NO_CODE = "관리자 계정이 아직 없어 채널 상태를 보는 것만 됩니다. 첫 설정 화면(/setup)에서 계정을 만드십시오"
@@ -128,20 +154,30 @@ class Sessions:
     def __init__(self):
         self._items: dict[str, dict[str, Any]] = {}
 
-    def create(self, username: str, generation: str | None) -> tuple[str, dict[str, Any]]:
+    def create(self, username: str, generation: str | None, idle_minutes: int = 0,
+               max_hours: int | None = None) -> tuple[str, dict[str, Any]]:
+        now = time.monotonic()
+        limit_hours = session_max_hours() if max_hours is None else max_hours
+        expired = [tok for tok, it in self._items.items() if _session_expired(it, now, idle_minutes, limit_hours)]
+        for tok in expired:
+            self._items.pop(tok, None)
+        while len(self._items) >= MAX_SESSIONS:
+            oldest = min(self._items, key=lambda tok: self._items[tok]["last"])
+            self._items.pop(oldest, None)
         token = secrets.token_urlsafe(32)
-        item = {"username": username, "csrf": secrets.token_urlsafe(32), "last": time.monotonic(),
+        item = {"username": username, "csrf": secrets.token_urlsafe(32), "created": now, "last": now,
                 "generation": generation}
         self._items[token] = item
         return token, item
 
-    def get(self, token: str | None, idle_minutes: int, generation: str | None) -> dict[str, Any] | None:
+    def get(self, token: str | None, idle_minutes: int, generation: str | None,
+            max_hours: int | None = None) -> dict[str, Any] | None:
         item = self._items.get(token or "")
         if item is None:
             return None
         now = time.monotonic()
-        expired = idle_minutes > 0 and now - item["last"] > idle_minutes * 60
-        if expired or item["generation"] != generation:
+        limit_hours = session_max_hours() if max_hours is None else max_hours
+        if _session_expired(item, now, idle_minutes, limit_hours) or item["generation"] != generation:
             self._items.pop(token or "", None)
             return None
         item["last"] = now
@@ -226,7 +262,20 @@ PROXY_SECRET_MIN = 32
 PROXY_SECRET_LOG_EVERY = 600.0  # 맞지 않는 요청 경고는 이 초마다 한 번만
 # 이 가운데 하나라도 있을 때만 경고한다(무시할 것이 있을 때). 연동 프로그램의 직접 호출은 조용히 연결 주소로 본다
 FORWARDED_HEADERS = ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", PROXY_SECRET_HEADER)
+UNTRUSTED_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-proto")
+COOKIE_SECURE_ENV = "LIVE_RECORDER_COOKIE_SECURE"
 _mismatch_logged = {"at": None}
+_untrusted_proxy_logged = {"done": False}
+
+
+def forwarded_values(request: Request, name: str) -> list[str]:
+    """전달 헤더의 모든 줄을 쉼표로 나눠 순서대로 반환한다(마지막 값이 가장 가까운 프록시 값)."""
+    return [v.strip() for line in request.headers.getlist(name) for v in line.split(",") if v.strip()]
+
+
+def cookie_secure_forced() -> bool:
+    """LIVE_RECORDER_COOKIE_SECURE가 always/1/true이면 HTTPS 판별과 무관하게 Secure 쿠키를 강제한다."""
+    return os.environ.get(COOKIE_SECURE_ENV, "auto").strip().lower() in ("always", "1", "true")
 
 
 def read_proxy_secret(environ: dict[str, str] | None = None) -> bytes | None:
@@ -264,7 +313,13 @@ def _proxy_secret_ok(request: Request) -> bool:
 
 def is_trusted_peer(request: Request, trusted: tuple[str, ...]) -> bool:
     """연결의 상대 주소가 신뢰할 프록시 목록에 있는가. 프록시 비밀 값을 정했으면 헤더도 맞아야 한다."""
-    if not trusted or not request.client:
+    if not trusted:
+        if not _untrusted_proxy_logged["done"] and any(name in request.headers for name in UNTRUSTED_PROXY_HEADERS):
+            _untrusted_proxy_logged["done"] = True
+            log.warning("신뢰할 프록시가 비어 있어 X-Forwarded-For·X-Forwarded-Proto 헤더를 무시했다",
+                        extra={"event": "untrusted_proxy_headers"})
+        return False
+    if not request.client:
         return False
     try:
         peer_ip = ipaddress.ip_address(request.client.host)
@@ -280,7 +335,7 @@ def client_address(request: Request, trusted: tuple[str, ...]) -> str:
     peer = request.client.host if request.client else "?"
     if not is_trusted_peer(request, trusted):
         return peer
-    values = [v.strip() for v in request.headers.get("x-forwarded-for", "").split(",") if v.strip()]
+    values = forwarded_values(request, "x-forwarded-for")
     if not values:
         return peer
     try:
@@ -314,12 +369,12 @@ def request_is_https(request: Request, trusted: tuple[str, ...]) -> bool:
         return True
     if not is_trusted_peer(request, trusted):
         return False
-    values = [v.strip().lower() for v in request.headers.get("x-forwarded-proto", "").split(",") if v.strip()]
-    return bool(values) and values[-1] == "https"
+    values = forwarded_values(request, "x-forwarded-proto")
+    return bool(values) and values[-1].lower() == "https"
 
 
 def set_session_cookie(response, request: Request, token: str, trusted: tuple[str, ...] = ()) -> None:
-    secure = request_is_https(request, trusted)
+    secure = cookie_secure_forced() or request_is_https(request, trusted)
     response.set_cookie(SESSION_COOKIE, token, max_age=COOKIE_MAX_AGE, httponly=True, samesite="strict",
                         secure=secure, path="/")
 
@@ -411,9 +466,10 @@ def build(ctx: "WebContext", render_index) -> APIRouter:
         ctx.forget_account()
         setup_limiter.success(key)
         log.info("첫 설정 화면에서 관리자 계정을 만들었다", extra={"event": "account_created_setup", "client": key})
-        token, _ = sessions.create(username, await ctx.account_generation())
+        current = await ctx.current_settings()
+        token, _ = sessions.create(username, await ctx.account_generation(), idle_minutes=current.session_minutes)
         response = JSONResponse({"ok": True}, status_code=201)
-        set_session_cookie(response, request, token, (await ctx.current_settings()).trusted_proxies)
+        set_session_cookie(response, request, token, current.trusted_proxies)
         return response
 
     @r.get("/api/mode")
@@ -470,10 +526,11 @@ def build(ctx: "WebContext", render_index) -> APIRouter:
         denied = await password_attempt(request, body.username, body.password, "login_failed")
         if denied is not None:
             return denied
-        token, session = sessions.create(body.username, await ctx.account_generation())
+        current = await ctx.current_settings()
+        token, session = sessions.create(body.username, await ctx.account_generation(), idle_minutes=current.session_minutes)
         response = JSONResponse({"ok": True})
-        set_session_cookie(response, request, token, (await ctx.current_settings()).trusted_proxies)
-        log.info("로그인", extra={"event": "login", "client": client_address(request, (await ctx.current_settings()).trusted_proxies)})
+        set_session_cookie(response, request, token, current.trusted_proxies)
+        log.info("로그인", extra={"event": "login", "client": client_address(request, current.trusted_proxies)})
         return response
 
     @r.post("/api/account/password")

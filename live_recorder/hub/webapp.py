@@ -35,7 +35,7 @@ from . import archive, docs, forward, keygate, logs
 from .context import HubContext
 from .dotdirs import HubDotDirs
 from .handoffs import HubHandoffs
-from .notify import HubNotifier
+from .notify import HubNotifier, telegram_allowed_users
 from .statelink import PlatformAccess
 from .store import ConsentRequired, HubStoreError, UnknownPlatform
 
@@ -240,8 +240,12 @@ def build_settings(ctx: HubContext) -> APIRouter:
 
     def check_roots(paths: tuple[str, ...]) -> None:
         """파일 관리자가 보이지 않을 폴더는 저장하지 않는다. 플랫폼 폴더는 늘 보이므로 따로 더하지 않는다."""
+        existing = {os.path.realpath(p) for p in ctx.store.settings()["fm_roots"] if os.path.isabs(p)}
         for path in paths:
-            problem = ctx.desk.reader.root_problem(path) or ("플랫폼 폴더와 겹칩니다" if ctx.desk.overlaps_platform(path) else None)
+            is_new = os.path.realpath(path) not in existing
+            problem = ctx.desk.reader.root_problem(path, reject_new=is_new) or (
+                "플랫폼 폴더와 겹칩니다" if ctx.desk.overlaps_platform(path) else None
+            )
             if problem:
                 raise ConfigError(f"허용 루트로 쓸 수 없습니다({problem}): {path}")
 
@@ -313,6 +317,8 @@ def create_app(ctx: HubContext) -> FastAPI:
     csp = shell.content_security_policy()
     startup_env = dict(os.environ)
     proxy_secret = auth.read_proxy_secret()   # 틀린 값이면 뜨지 않는다
+    auth.session_max_hours()                  # 틀린 값이면 뜨지 않는다
+    telegram_allowed_users()                  # 틀린 값이면 뜨지 않는다
     childenv.forget_startup_secrets()         # 읽은 비밀번호·프록시 비밀 값은 환경에서 지운다
     create_env_account(cfg, startup_env)
     del startup_env
@@ -450,7 +456,7 @@ def create_app(ctx: HubContext) -> FastAPI:
     @app.middleware("http")
     async def guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """허브의 접근 관문. Host·같은 출처·세션·CSRF·접근 키를 여기서 끝낸다."""
-        path = request.url.path
+        path = shell.request_path(request)
         response: Response
         try:
             if not shell.host_allowed(request.headers.get("host"), web_hosts):
@@ -473,7 +479,7 @@ def create_app(ctx: HubContext) -> FastAPI:
                 found = await keyauth.verify(ctx, request, keyauth.bearer_value(request) or "")
                 if isinstance(found, Response):
                     response = found
-                elif docs.key_opens(found["scope"], request.method, request.scope["path"]):
+                elif docs.key_opens(found["scope"], request.method, path):
                     kind = keyauth.charge_kind(request.method, path)
                     wait = ctx.key_rates.take(found["id"], kind)
                     if wait is not None:
@@ -485,7 +491,7 @@ def create_app(ctx: HubContext) -> FastAPI:
                     await keygate.record(ctx, found, request.method, keyauth.sent_status(request, response.status_code), path)
                 else:
                     response = keyauth.error(403, keyauth.NOT_FOR_KEYS)
-            elif request.scope["path"].startswith("/api/archive/"):
+            elif path.startswith("/api/archive/"):
                 response = keyauth.error(403, "아카이브 전용 키가 필요합니다")
             else:
                 form_paths = (ZIP_FORM,) if path == ZIP_FORM else ()   # 숨은 폼으로 내는 ZIP만 CSRF 값을 필드로 받는다
@@ -505,7 +511,8 @@ def create_app(ctx: HubContext) -> FastAPI:
         # 허브가 스스로 낸 답(거부·없는 플랫폼 포함)은 저장하지 않는다. 허브의 화면 자산은 성공한 답만 자기 값을 둔다
         forwarded = getattr(request.state, "forwarded", False) and "cache-control" in response.headers
         asset = path.startswith("/static/") and response.status_code < 400
-        return shell.harden(response, csp, keep_cache=forwarded or asset)
+        proxies = await trusted_proxies() if shell.hsts_enabled() else ()
+        return shell.harden(response, csp, keep_cache=forwarded or asset, request=request, trusted_proxies=proxies)
 
     app.add_middleware(forward.PlatformBodyLimit, limit=shell.MAX_BODY)   # `/p/`는 2 MiB, 나머지는 1 MiB
     shell.install_error_handlers(app)

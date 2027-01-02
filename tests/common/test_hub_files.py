@@ -510,3 +510,41 @@ def test_the_inbox_is_not_changed_from_the_hub_screen(rig):
 def test_settings_that_are_not_paths_are_refused(rig):
     with pytest.raises(ConfigError):
         rig.store.set_settings({"fm_roots": ["상대/경로"]})
+
+
+def test_hub_filedesk_checks_hidden_and_allows_trash_inner(rig):
+    own = rig.owners["chzzk"]
+    (own.folder / ".hidden").mkdir()
+    (own.folder / ".hidden" / "x.mp4").touch()
+    (own.folder / ".trash").mkdir()
+    (own.folder / ".trash" / "y.mp4").touch()
+    (own.folder / ".trash" / "z.mp4").touch()
+    key = rig.key(own.folder)
+
+    refused(403, rig.desk.mkdir, key, ".hidden", "sub", False)
+    refused(403, rig.desk.rename, key, ".hidden/x.mp4", "x2.mp4", False)
+    refused(403, rig.desk.move, key, [".hidden/x.mp4"], key, "", False)
+    refused(403, rig.desk.delete, key, [".hidden/x.mp4"], "permanent", False, False)
+    assert not own.bodies
+
+    assert rig.desk.move(key, [".trash/y.mp4"], key, "", False) == 1
+    assert (own.folder / "y.mp4").exists()
+    assert rig.desk.delete(key, [".trash/z.mp4"], "permanent", False, False) == 1
+    assert not (own.folder / ".trash" / "z.mp4").exists()
+
+
+def test_hub_settings_keeps_existing_new_forbidden_root_and_rejects_new(rig, web, tmp_path, monkeypatch):
+    s, client = web
+    s.login(client)
+    fake_root = tmp_path / "hub_fake_root"
+    fake_sub = fake_root / "sub"
+    other = tmp_path / "hub_other"
+    for d in (fake_sub, other):
+        d.mkdir(parents=True)
+    s.store.set_settings({"fm_roots": [str(fake_root)]})
+    monkeypatch.setattr(files, "NEW_FORBIDDEN_ROOTS", (str(fake_root),))
+
+    assert s.change(client, "PATCH", "/api/settings", json={"fm_roots": [str(fake_root), str(other)]}).status_code == 200
+    assert s.change(client, "PATCH", "/api/settings", json={"fm_roots": [str(fake_root), str(fake_sub)]}).status_code == 400
+    assert s.change(client, "PATCH", "/api/settings", json={"fm_roots": [str(other)]}).status_code == 200
+    assert s.change(client, "PATCH", "/api/settings", json={"fm_roots": [str(other), str(fake_root)]}).status_code == 400

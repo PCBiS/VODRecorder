@@ -178,62 +178,77 @@ async function loadApiKeys() {
     }
     return;
   }
-  // 값이 그대로면 표를 다시 그리지 않는다. display는 시각 글 모양이고 chatKey는 줄에 권한 단추를 둘지 가른다
+  // 값이 그대로면 표를 다시 그리지 않는다. display는 시각 글 모양이고 offered는 줄에 권한 단추를 둘지 가른다
   const scope = $("apikeys-form").elements.namedItem("scope");
   syncChatKey(info.extras);
-  const chat = $("apikeys-form").querySelector("#chat-key");
+  const boxes = () => CHAT_GRANTS.map((g) => $("apikeys-form").querySelector("#" + g.box)).filter(Boolean);
   if (info.scopes?.archive && !scope.querySelector('option[value="archive"]')) {
     scope.add(new Option(info.scopes.archive, "archive"));
     scope.addEventListener("change", () => {
-      const box = $("apikeys-form").querySelector("#chat-key"); // 허브에서는 나중에 생기거나 없어진다
-      if (box) {
+      for (const box of boxes()) { // 허브에서는 나중에 생기거나 없어진다
         box.disabled = scope.value === "archive";
         if (box.disabled) box.checked = false;
       }
     });
   }
-  if (chat) chat.disabled = scope.value === "archive";
-  const chatKey = Boolean(chat);
-  const drawing = JSON.stringify([info.keys, chatKey, display]);
+  for (const box of boxes()) box.disabled = scope.value === "archive";
+  const offered = boxes().map((box) => box.id);
+  const drawing = JSON.stringify([info.keys, offered, display]);
   if (drawing !== apiKeysDrawn) {
     apiKeysDrawn = drawing;
-    drawApiKeyRows(info.keys, chatKey);
+    drawApiKeyRows(info.keys, offered);
   }
   $("apikeys-form").querySelector("button[type=submit]").disabled = info.keys.length >= info.max;
   $("apikeys-result").textContent = info.keys.length >= info.max ? `키는 ${info.max}개까지 만들 수 있습니다.` : "";
 }
 
-// 허브에는 채팅 확장의 스크립트가 없다. 채팅 읽기를 줄 수 있는 플랫폼이 연결돼 있을 때 허용 칸을 스스로 둔다
+// 채팅 확장의 키 권한. 읽기와 원본 내보내기는 따로 준다. box는 발급 폼의 체크 칸이며 확장이 켜져 있을 때만 있다
+const CHAT_GRANTS = [
+  { extra: "chat_read", box: "chat-key", name: "채팅 읽기", label: "채팅 읽기 (조회·MCP)",
+    gives: "채팅 기록과 닉네임을 조회할 수 있습니다.", ends: "채팅 조회가 즉시 차단됩니다." },
+  { extra: "chat_export", box: "chat-export-key", name: "채팅 원본 내보내기", label: "채팅 원본 내보내기 (아카이브용, 원문 ID 포함)",
+    gives: "사용자 식별값 원문과 후원 정보가 포함된 채팅 원본 사본을 받을 수 있습니다.", ends: "채팅 원본 내려받기가 즉시 차단됩니다." },
+];
+
+// 허브에는 채팅 확장의 스크립트가 없다. 그 권한을 줄 수 있는 플랫폼이 연결돼 있을 때 허용 칸을 스스로 둔다
 function syncChatKey(extras) {
   if (document.body.dataset.role !== "hub") return;
   const form = $("apikeys-form");
-  const box = form.querySelector("#chat-key");
-  const offered = (extras || []).includes("chat_read");
-  if (offered && !box) {
-    form.querySelector(".form-actions").before(el("label", { class: "check" },
-      el("input", { type: "checkbox", id: "chat-key" }), " 채팅 읽기 허용 (MCP와 보관용 사본 포함)"));
-  } else if (!offered && box) box.closest("label").remove();
+  for (const grant of CHAT_GRANTS) {
+    const box = form.querySelector("#" + grant.box);
+    const offered = (extras || []).includes(grant.extra);
+    if (offered && !box) {
+      form.querySelector(".form-actions").before(el("label", { class: "check" },
+        el("input", { type: "checkbox", id: grant.box }), " " + grant.label));
+    } else if (!offered && box) box.closest("label").remove();
+  }
 }
 
-function drawApiKeyRows(keys, chatKey) {
+function drawApiKeyRows(keys, offered) {
   const when = (v) => (v ? formatWhen(v) : "");
   $("apikeys-table").tBodies[0].replaceChildren(...keys.map((k) => {
     const tr = el("tr", {},
-      el("td", { text: k.name }), el("td", { text: k.scope_label + (k.chat_read ? " · 채팅 읽기" : "") }), el("td", {}, el("code", { text: k.prefix })),
+      el("td", { text: k.name }), el("td", { text: k.scope_label + CHAT_GRANTS.filter((g) => k[g.extra]).map((g) => " · " + g.name).join("") }), el("td", {}, el("code", { text: k.prefix })),
       el("td", { text: when(k.created_at) }), el("td", { text: k.expires_at ? when(k.expires_at) + (k.expired ? " (만료됨)" : "") : "없음" }),
       el("td", { text: k.last_used_at ? `${when(k.last_used_at)} (${k.uses}번)` : "쓴 적 없음" }));
     const revBtn = el("button", { class: "btn danger", type: "button", text: "폐기", onclick: () => revokeApiKey(k, revBtn, tr) });
     const actions = el("td", {}, revBtn);
-    // 채팅 확장이 켜져 있으면 확장이 발급 폼 안에 #chat-key를 끼워 넣는다(기본 화면에는 없다)
-    if (!k.expired && k.scope !== "archive" && (chatKey || k.chat_read)) {
-      const label = k.chat_read ? "채팅 읽기 회수" : "채팅 읽기 허용";
+    const grants = k.expired || k.scope === "archive" ? [] : CHAT_GRANTS.filter((g) => offered.includes(g.box) || k[g.extra]);
+    actions.prepend(...grants.map((g) => {
+      const label = g.name + (k[g.extra] ? " 회수" : " 허용");
       const toggle = el("button", { class: "btn", type: "button", text: label, onclick: async () => {
-        const note = k.chat_read ? "이 키의 채팅 조회가 즉시 차단됩니다." : "이 키를 가진 프로그램이 채팅 본문과 닉네임을 읽고 사용자 식별값과 후원 정보가 포함된 보관용 사본을 받을 수 있습니다.";
+        const note = k[g.extra] ? "이 키의 " + g.ends : "이 키를 가진 프로그램이 " + g.gives;
         if (!(await inlineConfirm(tr, `접근 키 "${k.name}"의 권한을 바꿀까요? ${note}`, label, { trigger: toggle }))) return;
-        if (await act(() => rawApi("PUT", lrHub(`/api/keys/${encodeURIComponent(k.id)}`), { chat_read: !k.chat_read }), label)) loadApiKeys();
+        const change = async () => {
+          if (g.extra === "chat_read") return { chat_read: !k.chat_read };
+          // 목록을 통째로 보내므로 다른 화면에서 회수한 권한을 되살리지 않게 지금 값을 다시 읽는다
+          const now = (await rawApi("GET", lrHub("/api/keys"))).keys.find((x) => x.id === k.id) || k;
+          return { extras: now.extras.filter((x) => x !== g.extra).concat(k[g.extra] ? [] : [g.extra]) };
+        };
+        if (await act(async () => rawApi("PUT", lrHub(`/api/keys/${encodeURIComponent(k.id)}`), await change()), label)) loadApiKeys();
       } });
-      actions.prepend(toggle);
-    }
+      return toggle;
+    }));
     tr.append(actions);
     return tr;
   }));
@@ -242,9 +257,11 @@ function drawApiKeyRows(keys, chatKey) {
 async function issueApiKey(event) {
   event.preventDefault();
   const form = event.target;
-  const body = { name: form.name.value.trim(), scope: form.scope.value, expiry: form.expiry.value, chat_read: Boolean(form.querySelector("#chat-key")?.checked) };
+  const body = { name: form.name.value.trim(), scope: form.scope.value, expiry: form.expiry.value };
+  const grants = CHAT_GRANTS.filter((g) => form.querySelector("#" + g.box)?.checked);
+  if (grants.length) body.extras = grants.map((g) => g.extra);
   const btn = form.querySelector("button[type=submit]");
-  if (!(await inlineConfirm(form.querySelector(".form-actions") || form, APIKEY_CONFIRM[body.scope] + (body.chat_read ? " 채팅 기록과 닉네임을 조회하고 사용자 식별값과 후원 정보가 포함된 보관용 사본을 받을 수 있습니다." : ""), "발급", { trigger: btn }))) return;
+  if (!(await inlineConfirm(form.querySelector(".form-actions") || form, APIKEY_CONFIRM[body.scope] + grants.map((g) => " " + g.gives).join(""), "발급", { trigger: btn }))) return;
   const res = await act(() => rawApi("POST", lrHub("/api/keys"), body), "접근 키를 발급했습니다");
   if (!res) return;
   form.reset();

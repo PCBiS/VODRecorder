@@ -25,7 +25,7 @@ def test_versions_agree():
     import ssalmuk_worker
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert __version__ == ssalmuk_worker.__version__ == chat_worker.__version__ == project == "0.5.1"
+    assert __version__ == ssalmuk_worker.__version__ == chat_worker.__version__ == project == "0.5.2"
 
 
 def test_registered_builtin_and_module_import_is_safe():

@@ -66,6 +66,8 @@ class FileDesk:
         self.owners = frozenset((*registry.known_names(), *receiver.peers))
         self.reader = files.FileManager(cfg.data_dir, self.all_roots, self.locked, log_dir=cfg.log_dir)
         self.local = files.FileManager(cfg.data_dir, self.hub_roots, self.locked, log_dir=cfg.log_dir)
+        self.zip_semaphore = threading.BoundedSemaphore(2)
+        self.zip_key_semaphore = threading.BoundedSemaphore(1)
         self._stopping = threading.Event()
         self._cleanup: threading.Thread | None = None
 
@@ -168,48 +170,63 @@ class FileDesk:
         return owner, path, t
 
     # ---- 바꾸기 ----
-    def mkdir(self, root_key: object, rel: object, name: object) -> None:
+    def mkdir(self, root_key: object, rel: object, name: object, show_hidden: bool = True) -> None:
         name = files.check_name(name)
-        owner, path, _ = self._place(root_key, rel, follow_last=True)
+        files.FileManager._check_hidden(rel, show_hidden, status=403)
+        owner, path, t = self._place(root_key, rel, follow_last=True)
+        files.FileManager._check_hidden(t.rel, show_hidden, status=403)
         if owner is None:
-            return self.local.mkdir(root_key, rel, name)
+            return self.local.mkdir(root_key, rel, name, show_hidden)
         self._ask(owner, "mkdir", f"{path}/{name}")
 
-    def rename(self, root_key: object, rel: object, new_name: object) -> str:
+    def rename(self, root_key: object, rel: object, new_name: object, show_hidden: bool = True) -> str:
         new_name = files.check_name(new_name)
+        files.FileManager._check_hidden(rel, show_hidden, status=403)
         owner, path, t = self._item(root_key, rel, "바꿀")
+        files.FileManager._check_hidden(t.rel, show_hidden, status=403)
         if owner is None:
-            return self.local.rename(root_key, rel, new_name)
+            return self.local.rename(root_key, rel, new_name, show_hidden)
         self._ask(owner, "rename", path, dest=str(PurePosixPath(path).with_name(new_name)))
         return PurePosixPath(t.rel).with_name(new_name).as_posix()
 
-    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object) -> int:
+    def move(self, root_key: object, rels: object, dest_root: object, dest_rel: object, show_hidden: bool = True) -> int:
+        items = files.FileManager._items(rels)
+        files.FileManager._check_hidden(dest_rel, show_hidden, status=403)
+        for rel in items:
+            files.FileManager._check_hidden(rel, show_hidden, status=403, allow_trash_inner=True)
+
         def one(rel: str) -> None:
-            dest_owner, dest, _ = self._place(dest_root, dest_rel, follow_last=True)
+            dest_owner, dest, d = self._place(dest_root, dest_rel, follow_last=True)
+            files.FileManager._check_hidden(d.rel, show_hidden, status=403)
             owner, path, t = self._item(root_key, rel, "옮길")
+            files.FileManager._check_hidden(t.rel, show_hidden, status=403, allow_trash_inner=True)
             if owner != dest_owner:
                 raise files.FileError(400, OTHER_OWNER)
             if owner is None:
-                self.local.move(root_key, [rel], dest_root, dest_rel)
+                self.local.move(root_key, [rel], dest_root, dest_rel, show_hidden)
             else:
                 self._ask(owner, "move", path, dest=f"{dest}/{t.name}")
 
-        return self._each(rels, one, "옮겼습니다")
+        return self._each(items, one, "옮겼습니다")
 
-    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool) -> int:
+    def delete(self, root_key: object, rels: object, mode: object, trash_enabled: bool, show_hidden: bool = True) -> int:
         """화면이 알려 준 방식과 설정이 다르면 아무것도 하지 않는다. 플랫폼도 자기가 받은 설정과 다시 견준다."""
         expected = "trash" if trash_enabled else "permanent"
         if mode != expected:
             raise files.FileError(409, "삭제 방식이 바뀌었습니다. 화면을 새로 고친 뒤 다시 확인하십시오")
+        items = files.FileManager._items(rels)
+        for rel in items:
+            files.FileManager._check_hidden(rel, show_hidden, status=403, allow_trash_inner=True)
 
         def one(rel: str) -> None:
-            owner, path, _ = self._item(root_key, rel, "지울")
+            owner, path, t = self._item(root_key, rel, "지울")
+            files.FileManager._check_hidden(t.rel, show_hidden, status=403, allow_trash_inner=True)
             if owner is None:
-                self.local.delete(root_key, [rel], mode, trash_enabled)
+                self.local.delete(root_key, [rel], mode, trash_enabled, show_hidden)
             else:
                 self._ask(owner, "delete", path, delete_mode=expected)
 
-        return self._each(rels, one, "지웠습니다")
+        return self._each(items, one, "지웠습니다")
 
     @staticmethod
     def _each(rels: object, one: Callable[[str], None], did: str) -> int:
@@ -271,7 +288,9 @@ class FileDesk:
                     entry.setdefault("ext", {})["reencode"] = notes[entry["path"]]
 
         return filesapi.Desk(reader=self.reader, changes=self, settings=host.current_settings,
-                             fresh_settings=host.current_settings, annotate=annotate, off_roots=self.off_roots)
+                             fresh_settings=host.current_settings, annotate=annotate,
+                             zip_semaphore=self.zip_semaphore, zip_key_semaphore=self.zip_key_semaphore,
+                             off_roots=self.off_roots)
 
 
 def build(ctx: Any) -> FileDesk:

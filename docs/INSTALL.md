@@ -30,12 +30,12 @@ docker compose logs hub          # 첫 설정 코드가 찍힙니다
 
 브라우저로 `http://127.0.0.1:8080`에 들어가 코드와 관리자 이름·비밀번호를 넣고, 쓸 플랫폼을 켭니다.
 
-- `.env`에는 허브와 플랫폼이 서로를 확인하는 값이 들어갑니다. 비밀번호처럼 다루십시오. 바꾸면 네 컨테이너를 함께 다시 만듭니다.
+- `.env`에는 허브와 플랫폼이 서로를 확인하는 값이 들어갑니다. 비밀번호처럼 다루십시오. 바꾸면 네 컨테이너를 함께 다시 만듭니다. 파일로 넘길 때(`LIVE_RECORDER_LINK_SECRET_FILE_<플랫폼>`)는 소유자만 읽도록 권한을 `0600` 또는 `0400`으로 맞추십시오(더 넓으면 기동 시 플랫폼 이름만 담은 경고 로그를 남깁니다).
 - 쓰지 않는 플랫폼은 켜지 않으면 됩니다. 컨테이너까지 없애려면 `compose.yaml`에서 그 서비스와 망, 허브 쪽의 그 이름을 함께 지웁니다.
 - 멈출 때는 녹화를 닫고 파일을 정리하도록 120초까지 기다립니다(`stop_grace_period`).
 - 명령줄은 다룰 컨테이너에서 씁니다. 계정은 `docker compose exec hub python -m live_recorder account status`, 채널은 `docker compose exec chzzk python -m live_recorder channel list`처럼 합니다.
 
-새 판으로 올릴 때는 릴리스에 나온 판 번호로 `compose.yaml`과 `compose.chat.yaml`(쓰는 경우)의 이미지 태그를 모두 맞춥니다. 같은 덧붙임 파일을 지정해 `docker compose pull`이 성공한 뒤 `docker compose up -d`를 실행합니다. 현재 예시는 0.5.1로 고정되어 있습니다.
+새 판으로 올릴 때는 릴리스에 나온 판 번호로 `compose.yaml`과 `compose.chat.yaml`(쓰는 경우)의 이미지 태그를 모두 맞춥니다. 같은 덧붙임 파일을 지정해 `docker compose pull`이 성공한 뒤 `docker compose up -d`를 실행합니다. 현재 예시는 0.5.2로 고정되어 있습니다.
 
 **rootless Podman**에서는 `chown` 대신 `compose.podman.yaml`을 함께 적습니다. 폴더를 내 계정 소유 그대로 씁니다. SELinux를 쓰는 호스트에서는 처음 한 번 라벨을 맞춥니다.
 
@@ -63,8 +63,8 @@ docker logs vodrecorder   # 첫 설정 코드가 찍힙니다
 넣을 플랫폼은 빌드 인자 `PLATFORMS`로 고를 수 있습니다(기본값 `chzzk,youtube,cime`). 고르지 않은 플랫폼의 코드와 도구는 이미지에 넣지 않습니다(`youtube`를 빼면 `yt-dlp`·`yt-dlp-ejs`·`deno`도 빠집니다). 값을 비우면 허브만 든 이미지가 되고, 하나만 적으면 그 플랫폼의 이미지가 됩니다. 모르는 이름이 있으면 빌드를 거부합니다. Compose에 쓸 이미지 넷을 직접 만들려면 다음처럼 합니다.
 
 ```sh
-docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.1 .
-for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io/pcbis/vodrecorder-$p:0.5.1 .; done
+docker build --build-arg PLATFORMS= -t ghcr.io/pcbis/vodrecorder:0.5.2 .
+for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io/pcbis/vodrecorder-$p:0.5.2 .; done
 ```
 
 ### 0.4.1에서 올리기
@@ -88,7 +88,7 @@ for p in chzzk youtube cime; do docker build --build-arg PLATFORMS=$p -t ghcr.io
 ```sh
 docker inspect -f '{{range .Mounts}}{{.Destination}} = {{.Source}}{{println}}{{end}}' vodrecorder
 docker port vodrecorder
-for i in vodrecorder vodrecorder-chzzk vodrecorder-youtube vodrecorder-cime; do docker pull ghcr.io/pcbis/$i:0.5.1; done
+for i in vodrecorder vodrecorder-chzzk vodrecorder-youtube vodrecorder-cime; do docker pull ghcr.io/pcbis/$i:0.5.2; done
 ```
 
 `/data`와 `/recordings`의 오른쪽에 나온 폴더를 3단계에서 씁니다.
@@ -129,12 +129,12 @@ mv compose.yaml compose-0.4.1.yaml
     echo 'compose.yaml이 이미 있습니다. 2단계를 마쳤는지 보고, 필요 없는 파일이면 이름을 바꿉니다.' >&2
     exit 1
   fi
-  curl -fsSL -o compose.yaml.new https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.1/compose.yaml
+  curl -fsSL -o compose.yaml.new https://raw.githubusercontent.com/PCBiS/VODRecorder/v0.5.2/compose.yaml
   mkdir -p vodrecorder
   sudo chown 10001:10001 vodrecorder
-  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.2 \
     -m live_recorder.splitmigrate convert --source /old --out /new/data "$@"
-  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
+  docker run --rm -v "$old_data:/old:ro" -v "$PWD/vodrecorder:/new" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.2 \
     -m live_recorder.splitmigrate verify --source /old --out /new/data "$@"
   for p in hub chzzk youtube cime; do
     sudo mkdir -p "vodrecorder/data/$p" "vodrecorder/logs/$p"
@@ -162,7 +162,7 @@ mv compose.yaml compose-0.4.1.yaml
 치지직 자동 시청을 쓰고 있었다면 `convert`가 `ext/chzzk_log_ssalmuk`에 정리되지 않은 DB가 있다며 멈출 수 있습니다. 0.4.1은 정상으로 끝나도 시청 기록 일부를 옆 파일에 남기기 때문입니다. 아래 명령으로 합친 뒤 3단계를 다시 실행합니다. `(0, 0, 0)`이 나와야 합니다. 옛 자료를 고치는 명령이므로 먼저 2단계의 백업을 해 둡니다. `$PWD/data`는 3단계의 `old_data`와 같은 폴더로 고칩니다.
 
 ```sh
-docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.1 \
+docker run --rm -v "$PWD/data:/old" --entrypoint python ghcr.io/pcbis/vodrecorder:0.5.2 \
   -c 'import sqlite3; print(sqlite3.connect("/old/ext/chzzk_log_ssalmuk/watch.sqlite3").execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())'
 ```
 
@@ -282,6 +282,7 @@ vod-recorder web            # 기본은 127.0.0.1:8080
 웹 화면을 맡는 허브와 플랫폼(치지직·유튜브·씨미)마다의 녹화 프로세스가 따로 뜹니다. 접속하는 주소는 하나입니다. 끝나 버린 프로세스는 간격을 늘려 가며 다시 띄우고, 그동안 다른 프로세스는 계속 돕니다. ffmpeg·ffprobe가 없거나 저장 위치에 쓸 수 없는 프로세스는 까닭을 표준 오류에 알리고 뜨지 않습니다. 0.4.1까지 쓰던 자료가 자료 폴더에 있으면 서버는 뜨지 않고 옮기는 방법을 안내합니다([0.4.1에서 올리기](#041에서-올리기)).
 
 1. 표준 오류(터미널)에 **첫 설정 코드**가 한 번 찍힙니다. 다시 보려면 `vod-recorder account setup-code`.
+   컨테이너 로그나 표준 오류를 중앙 로그 수집기로 모으는 환경에서는 첫 설정 코드가 수집기 보관소에 남을 수 있습니다. 계정을 만든 뒤 곧바로 코드가 삭제되는지 확인하고, 외부로 모이는 로그는 접근 권한과 보관 기간을 짧게 제한하십시오.
 2. 브라우저로 `http://127.0.0.1:8080`에 들어가 첫 설정 화면에서 코드와 관리자 이름·비밀번호를 넣습니다.
    설정 코드 단계가 필요 없으면 환경변수 `LIVE_RECORDER_SETUP_CODE=off`로 끌 수 있습니다. 끄면 코드 없이 계정을 만들 수 있으므로, 이 주소에 접속할 수 있는 누구나 먼저 계정을 만들 수 있습니다. 서버를 띄운 뒤 곧바로 계정을 만드십시오.
 3. 처음에는 모든 플랫폼이 꺼져 있습니다. 전역설정 > 플랫폼에서 쓸 플랫폼의 "켜기"를 누릅니다. 고지가 있으면 읽고 동의합니다. 위쪽 줄에서 그 플랫폼 이름을 누른 뒤 채널을 추가합니다.
@@ -290,7 +291,73 @@ vod-recorder web            # 기본은 127.0.0.1:8080
 
 요청 본문은 1 MiB까지 받습니다(쿠키 파일 올리기는 2 MiB). 넘으면 413으로 거절합니다. 동시 연결은 200개까지 받고 넘으면 503입니다. `LIVE_RECORDER_MAX_CONNECTIONS`(20 이상)로 바꿀 수 있습니다.
 로그인 실패 제한은 주소마다 셉니다(IPv6는 /64 묶음 단위). 여러 곳에서 틀린 시도가 몰리면 로그인 확인을 조금 늦추고, 확인을 기다리는 요청이 16개를 넘으면 잠시 429로 돌려보냅니다.
-녹화·다운로드 하위 프로세스에는 필요한 환경변수만 넘깁니다. 나가는 프록시(`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`·`ALL_PROXY`)와 사설 인증서(`SSL_CERT_FILE`·`SSL_CERT_DIR`·`REQUESTS_CA_BUNDLE`) 설정은 넘깁니다. 역방향 프록시가 넘기는 `X-Forwarded-For`·`X-Forwarded-Proto`는 설정의 "신뢰할 프록시"(또는 `LIVE_RECORDER_TRUSTED_PROXIES`)에 적은 주소에서 온 요청일 때만 봅니다. 프록시와 같은 컴퓨터의 다른 프로그램도 같은 주소로 붙을 수 있는 배치(예: Podman 포트 전달)라면 환경변수 `LIVE_RECORDER_PROXY_SECRET`에 공백 없는 32자 이상의 값을 정하고, 프록시가 같은 값을 `X-Proxy-Secret` 헤더로 넘기게 하십시오. 그러면 이 헤더가 맞는 요청만 프록시로 믿습니다.
+녹화·다운로드 하위 프로세스에는 필요한 환경변수만 넘깁니다. 나가는 프록시(`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`·`ALL_PROXY`)와 사설 인증서(`SSL_CERT_FILE`·`SSL_CERT_DIR`·`REQUESTS_CA_BUNDLE`) 설정은 넘깁니다. 역방향 프록시 뒤에서 쓸 때의 설정은 바로 아래 절에 모아 두었습니다.
+
+### 역방향 프록시 설정
+
+다른 기기에서 열어 쓸 때는 TLS를 끝내는 역방향 프록시 뒤에 두고, 허브(`hub`)에 아래 환경변수를 한 묶음으로 지정하십시오.
+
+| 환경변수 | 기본값 | 설명 |
+|---|---|---|
+| `LIVE_RECORDER_TRUSTED_PROXIES` | 비어 있음 | 신뢰할 프록시 IP/CIDR(쉼표 구분). 비어 있으면 `X-Forwarded-For`·`X-Forwarded-Proto`를 무시하고 프로세스당 한 번 경고를 남깁니다 |
+| `LIVE_RECORDER_PROXY_SECRET` | 비어 있음 | 공백 없는 ASCII 32자 이상. 프록시가 `X-Proxy-Secret` 헤더로 같은 값을 보낼 때만 전달 헤더를 믿습니다(같은 호스트의 다른 프로세스가 주소를 흉내 내는 배치에서 권장) |
+| `LIVE_RECORDER_ALLOWED_WEB_HOSTS` | 비어 있음 | 허용할 `Host` 도메인(쉼표 구분, 예: `rec.example.org`). IP와 `localhost`는 늘 받으며 목록 밖 이름은 400으로 거절합니다 |
+| `LIVE_RECORDER_COOKIE_SECURE` | `auto` | `always`(`1`·`true`도 가능)면 `HTTPS` 판별과 무관하게 세션 쿠키에 `Secure` 속성을 강제합니다. `auto`는 직접 `HTTPS`이거나 신뢰 프록시의 마지막 `X-Forwarded-Proto`가 `https`일 때만 붙입니다 |
+| `LIVE_RECORDER_HSTS` | 꺼짐 | `1`로 두고 요청이 `HTTPS`로 들어올 때만 `Strict-Transport-Security: max-age=31536000; includeSubDomains` 응답 헤더를 붙입니다 |
+| `LIVE_RECORDER_SESSION_MAX_HOURS` | `0`(제한 없음) | 양의 정수를 주면 계속 쓰더라도 로그인 뒤 그 시간이 지나면 세션을 만료시킵니다 |
+
+외부 프록시에서는 허브·플랫폼 내부 제어 경로(`/internal` 및 `/internal/`)를 반드시 차단하고, `X-Forwarded-For`·`X-Forwarded-Proto`·`X-Forwarded-Host`·`X-Proxy-Secret`을 덮어써서 넘기십시오.
+
+**Caddy 예시**
+
+```caddy
+rec.example.org {
+    @internal path /internal /internal/*
+    respond @internal 404
+
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {hostport}
+        header_up X-Proxy-Secret {$LIVE_RECORDER_PROXY_SECRET}
+    }
+}
+```
+
+**Nginx 예시**
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name rec.example.org;
+
+    location = /internal { return 404; }
+    location ^~ /internal/ { return 404; }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Proxy-Secret "YOUR_PROXY_SECRET";
+    }
+}
+```
+
+- 비-443 포트(예: `https://rec.example.org:8443`)에서 출처 검사가 포트가 빠져 403으로 거절하지 않도록 Caddy는 `{hostport}`, Nginx는 `$http_host`를 쓰십시오.
+- 전달 헤더가 여러 줄로 들어와도 앱은 신뢰 프록시에서 온 경우 마지막 값을 씁니다. 다만 출처 검사의 `https://` 스킴 강제는 신뢰 프록시에서 `X-Forwarded-Proto` 값이 정확히 1개(`https`)로 올 때만 동작하므로, 여러 값을 이어 붙이지 않게 하십시오.
+- `X-Forwarded-Proto`가 빠지면 외부 스킴을 단정하지 못해 일부 스킴 검사가 동작하지 않으므로 프록시가 항상 채우게 하십시오.
+- `LIVE_RECORDER_HSTS=1`은 실제로 모든 접속을 `HTTPS`로 돌린 뒤에만 켜십시오.
+
+### 추가 선택 환경변수
+
+| 환경변수 | 기본값 | 설명 |
+|---|---|---|
+| `LIVE_RECORDER_FM_ALLOWED_BASES` | 비어 있음(제한 없음) | 파일 관리자 허용 루트를 이 절대 경로 목록(쉼표 구분) 하위만으로 제한합니다 |
+| `LIVE_RECORDER_TELEGRAM_ALLOWED_USERS` | 비어 있음(채팅방만 확인) | 허브 전용. 텔레그램 알림 단추(`callback_query`) 누름을 허용할 정수 사용자 ID 목록(쉼표 구분). 오타·비정수·빈 목록만 주면 기동을 거부합니다 |
+| `LIVE_RECORDER_ARCHIVE_HOURLY_LIMIT` | `1000` | 허브 아카이브 API의 시간당 원본 삭제 한도(`0` 이상 정수) |
+| `LIVE_RECORDER_ARCHIVE_CANDIDATE_TTL` | `86400`(초) | 허브 아카이브 삭제 후보 ID의 유효 시간(`1` 이상 정수) |
+| `LIVE_RECORDER_ARCHIVE_ALLOWED_CIDRS` | 비어 있음(제한 없음) | 허브 아카이브 API 접속을 허용할 IP/CIDR 목록(쉼표 구분). 잘못된 CIDR만 설정되면 fail-closed로 403 거부됩니다 |
 
 ### 명령줄
 

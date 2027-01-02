@@ -284,7 +284,7 @@ def test_storage_errors(tmp_path, log, monkeypatch):
         stop = asyncio.Event()
         calls = []
 
-        def update(root):
+        def update(root, **_):
             calls.append(1)
             if len(calls) < 3:
                 raise storage.catalog.sqlite3.DatabaseError("비밀 내용")

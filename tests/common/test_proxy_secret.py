@@ -179,3 +179,72 @@ def test_direct_calls_without_forwarded_headers_do_not_warn(site):
         assert site.h.log_text().count("proxy_secret_mismatch") == 1  # 무시한 헤더가 있으면 경고한다
 
     asyncio.run(scenario())
+
+
+def test_multiple_forwarded_header_lines_use_last_value():
+    """VSEC-04. X-Forwarded-* 헤더가 여러 줄로 들어와도 마지막 프록시 값을 읽는다."""
+    from starlette.requests import Request
+
+    from live_recorder.web import shell
+
+    def req(headers, scheme="http", peer="127.0.0.1"):
+        return Request({"type": "http", "method": "POST", "path": "/api/login", "scheme": scheme,
+                        "server": ("recorder", 8080), "client": (peer, 50000), "headers": headers, "query_string": b""})
+
+    trusted = ("127.0.0.1/32",)
+    r_xff = req([(b"x-forwarded-for", b"203.0.113.99"), (b"x-forwarded-for", b"198.51.100.1, 198.51.100.7")])
+    assert auth.client_address(r_xff, trusted) == "198.51.100.7"
+
+    r_proto_http = req([(b"x-forwarded-proto", b"https"), (b"x-forwarded-proto", b"http")])
+    assert not auth.request_is_https(r_proto_http, trusted)
+    r_proto_https = req([(b"x-forwarded-proto", b"http"), (b"x-forwarded-proto", b"https")])
+    assert auth.request_is_https(r_proto_https, trusted)
+
+    async def get_trusted():
+        return trusted
+
+    r_host = req([(b"host", b"recorder:8080"), (b"origin", b"https://rec.example.lan"),
+                  (b"x-forwarded-host", b"evil.example"), (b"x-forwarded-host", b"rec.example.lan")])
+    assert asyncio.run(shell.same_origin(r_host, get_trusted)) is True
+    r_host_bad = req([(b"host", b"recorder:8080"), (b"origin", b"https://evil.example"),
+                      (b"x-forwarded-host", b"evil.example"), (b"x-forwarded-host", b"rec.example.lan")])
+    assert asyncio.run(shell.same_origin(r_host_bad, get_trusted)) is False
+
+
+def test_cookie_secure_env_forces_secure_flag(monkeypatch):
+    """VSEC-04. LIVE_RECORDER_COOKIE_SECURE가 always/1/true이면 HTTPS 판별과 무관하게 Secure 쿠키를 강제한다."""
+    from fastapi.responses import JSONResponse
+    from starlette.requests import Request
+
+    req = Request({"type": "http", "method": "POST", "path": "/api/login", "scheme": "http",
+                   "server": ("testserver", 80), "client": ("127.0.0.1", 1234), "headers": [], "query_string": b""})
+    for val in ("always", "ALWAYS", "1", "true", "True"):
+        monkeypatch.setenv("LIVE_RECORDER_COOKIE_SECURE", val)
+        resp = JSONResponse({"ok": True})
+        auth.set_session_cookie(resp, req, "tok", ())
+        assert "secure" in resp.headers["set-cookie"].lower(), val
+    for val in ("auto", "", "0", "false"):
+        monkeypatch.setenv("LIVE_RECORDER_COOKIE_SECURE", val)
+        resp = JSONResponse({"ok": True})
+        auth.set_session_cookie(resp, req, "tok", ())
+        assert "secure" not in resp.headers["set-cookie"].lower(), val
+
+
+def test_untrusted_proxy_headers_warn_once_per_process(caplog, monkeypatch):
+    """VSEC-04. trusted_proxies가 비어 있는데 X-Forwarded-For/Proto가 오면 프로세스당 1회만 경고한다."""
+    import logging
+    from starlette.requests import Request
+
+    monkeypatch.setitem(auth._untrusted_proxy_logged, "done", False)
+    r1 = Request({"type": "http", "method": "GET", "path": "/", "scheme": "http", "server": ("x", 80),
+                  "client": ("10.0.0.9", 1234), "headers": [(b"x-forwarded-for", b"203.0.113.5")], "query_string": b""})
+    r2 = Request({"type": "http", "method": "GET", "path": "/", "scheme": "http", "server": ("x", 80),
+                  "client": ("10.0.0.9", 1234), "headers": [(b"x-forwarded-proto", b"https")], "query_string": b""})
+    with caplog.at_level(logging.WARNING, logger="live_recorder.web"):
+        assert auth.client_address(r1, ()) == "10.0.0.9"
+        assert auth.request_is_https(r2, ()) is False
+        assert auth.client_address(r1, ()) == "10.0.0.9"
+    events = [rec for rec in caplog.records if getattr(rec, "event", None) == "untrusted_proxy_headers"]
+    assert len(events) == 1
+    assert "203.0.113.5" not in events[0].getMessage()
+

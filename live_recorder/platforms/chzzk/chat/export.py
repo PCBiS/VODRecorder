@@ -5,13 +5,31 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from unicodedata import category
 
 from .reader import KST
+
+CACHE_SECONDS = 60       # 한국 날짜가 같으면 이 동안 지난 결과를 그대로 준다
+KEEP_SECONDS = 15 * 60   # 지난 목록의 식별자로도 받을 수 있는 시간
+KEEP_MAX = 500           # 남겨 두는 지난 목록의 항목 수(지금 목록은 세지 않는다)
+
+
+class Cache:
+    """내보내기 목록의 단일 실행 잠금과 마지막 결과. 값은 잠금 안에서만 바꾼다."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.today = None     # 마지막 계산의 한국 날짜
+        self.made = 0.0       # 마지막 계산을 끝낸 때
+        self.plans = {}
+        self.pending = 0
+        self.kept = {}        # 식별자 → (마지막으로 목록에 실린 때, 계획)
 
 
 def recordings(ctx, now):
@@ -96,18 +114,17 @@ def chunks(root, entries, kind, today, only=None):
         yield day, encoder.flush()
 
 
-def manifest(db, ctx):
-    now = datetime.now(UTC)
-    today = now.astimezone(KST).strftime("%Y%m%d")
+def ready(db, ctx, now):
+    """내보낼 수 있는 방송의 (영상, 방송 중 파일, 방송 밖 파일) 목록과 보류 건수. 파일은 (경로, 길이)이며 원본은 읽지 않는다."""
     hints = ctx.live_states("chzzk")
-    plans, pending = {}, 0
+    jobs, pending = [], 0
     for cid, sid, video in recordings(ctx, now):
         rows = db.execute("SELECT path,offset,opened,valid FROM files WHERE channel=? AND session=? ORDER BY path",
                           (cid, sid)).fetchall()
         if not rows:
             continue
-        off = [(r["path"], r["offset"]) for r in rows if r["path"].endswith("_off.jsonl")]
-        live = [(r["path"], r["offset"]) for r in rows if r["path"].endswith("_live.jsonl")]
+        off = tuple((r["path"], r["offset"]) for r in rows if r["path"].endswith("_off.jsonl"))
+        live = tuple((r["path"], r["offset"]) for r in rows if r["path"].endswith("_live.jsonl"))
         hint = hints.get(cid)
         closed = hint and hint[0] is False and 0 <= time.time() - hint[1] <= 300
         later = db.execute("SELECT 1 FROM files WHERE channel=? AND session!=? AND opened>? AND valid=1 LIMIT 1",
@@ -115,9 +132,17 @@ def manifest(db, ctx):
         if not all(r["valid"] for r in rows) or not (off or closed or later):
             pending += 1
             continue
+        jobs.append((video, live, off))
+    return jobs, pending
+
+
+def pack(root, jobs, today):
+    """원본을 압축해 크기와 해시를 잰다. 식별자 → 내려받기 계획."""
+    plans = {}
+    for video, live, off in jobs:
         for kind, entries in (("live", live), ("off", off)):
             hashes, sizes = {}, {}
-            for day, block in chunks(ctx.chat.root, entries, kind, today):
+            for day, block in chunks(root, entries, kind, today):
                 hashes.setdefault(day, hashlib.sha256()).update(block)
                 sizes[day] = sizes.get(day, 0) + len(block)
             for day, checksum in hashes.items():
@@ -126,8 +151,30 @@ def manifest(db, ctx):
                 ident = hashlib.sha256((path + digest).encode()).hexdigest()
                 item = dict(id=ident, path=path, video=video, bytes=sizes[day], sha256=digest)
                 plans[ident] = (item, entries, kind, today, day)
-    ctx.chat.exports = plans
-    return dict(files=[v[0] for v in plans.values()], pending=pending)
+    return plans
+
+
+def keep(chat, cache):
+    """지금 목록에 지난 목록의 항목을 합친다. 다른 클라이언트가 목록을 새로 받아도 받던 식별자가 404가 되지 않는다."""
+    now = monotonic()
+    old = sorted(((i, v) for i, v in cache.kept.items() if i not in cache.plans and now - v[0] <= KEEP_SECONDS),
+                 key=lambda entry: entry[1][0], reverse=True)[:KEEP_MAX]
+    cache.kept = dict(old) | {i: (now, plan) for i, plan in cache.plans.items()}
+    chat.exports = {i: plan for i, (_, plan) in cache.kept.items()}  # 내려받기는 잠금 없이 읽으므로 통째로 바꾼다
+
+
+def manifest(db, ctx):
+    cache = ctx.chat.export_cache
+    with cache.lock:  # 기다리던 요청은 방금 끝난 결과를 함께 쓴다
+        now = datetime.now(UTC)
+        today = now.astimezone(KST).strftime("%Y%m%d")
+        # 방송 밖 채팅은 쉬지 않고 쌓이므로 색인이 바뀌었는지는 보지 않는다. 늘어난 오늘 몫은 어차피 내보내지 않는다
+        if cache.today != today or monotonic() - cache.made > CACHE_SECONDS:
+            jobs, pending = ready(db, ctx, now)
+            cache.plans = pack(ctx.chat.root, jobs, today)
+            cache.pending, cache.today, cache.made = pending, today, monotonic()
+        keep(ctx.chat, cache)
+        return dict(files=[plan[0] for plan in cache.plans.values()], pending=cache.pending)
 
 
 def download(root, plan):

@@ -662,6 +662,12 @@ def test_partial_files_are_hidden_locked_and_removed_on_cancel(rp):
     top = next(r["key"] for r in rp.client.get("/api/files/roots").json()["roots"] if r["label"] == root)
     listing = rp.client.get("/api/files/list", params={"root": top, "path": "replay"}).json()
     assert [e["name"] for e in listing["entries"]] == []  # 숨김 이름이라 보이지 않는다
+    assert rp.call("POST", "/api/files/delete", json={"root": top, "paths": ["replay"], "mode": "permanent"}).status_code == 423
+    for path in ("replay/.work", f"replay/.work/{ident}", f"replay/.work/{ident}/video.mp4"):
+        r = rp.call("POST", "/api/files/delete", json={"root": top, "paths": [path], "mode": "permanent"})
+        assert r.status_code == 403, (path, r.text)
+    assert rp.call("PATCH", "/api/settings", json={"fm_show_hidden": True}).status_code == 200
+    time.sleep(1.1)
     for path in ("replay", "replay/.work", f"replay/.work/{ident}", f"replay/.work/{ident}/video.mp4"):
         r = rp.call("POST", "/api/files/delete", json={"root": top, "paths": [path], "mode": "permanent"})
         assert r.status_code == 423, (path, r.text)

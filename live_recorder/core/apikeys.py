@@ -116,10 +116,11 @@ class KeyStore:
         return (isinstance(extras, list) and len(extras) <= 16
                 and all(isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", x) for x in extras))
 
-    def _choose(self, scope: str, extras: list[str]) -> list[str]:
+    def _choose(self, scope: str, extras: list[str], held: Any = ()) -> list[str]:
+        """고른 권한을 확인한다. held는 그 키가 이미 가진 권한으로, 선언한 플랫폼이 끊겨 있어도 남길 수 있다."""
         if scope == "archive" and extras:
             raise ApiKeyError("아카이브 키에는 권한을 더할 수 없습니다")
-        if not self._valid(extras) or set(extras) - self.declared():
+        if not self._valid(extras) or set(extras) - self.declared() - set(held):
             raise ApiKeyError("선택할 수 없는 권한입니다")
         return sorted(set(extras))
 
@@ -138,6 +139,7 @@ class KeyStore:
                 extras = list(k["extras"]) if self._valid(k["extras"]) else []
                 out.append({"id": k["id"], "name": k["name"], "scope": scope,
                             "scope_label": self.scopes.get(scope, "알 수 없음"), "extras": extras, "chat_read": "chat_read" in extras,
+                            "chat_export": "chat_export" in extras,
                             "prefix": k["prefix"], "created_at": k["created_at"], "expires_at": expires, "expired": expired,
                             "last_used_at": k.get("last_used_at"), "uses": int(k.get("uses") or 0)})
             return out
@@ -181,7 +183,8 @@ class KeyStore:
                             raise ApiKeyError("권한 목록이 올바르지 않습니다")
                         item["extras"] = sorted(kept)
                     else:
-                        item["extras"] = self._choose(item["scope"], extras)
+                        held = item["extras"] if self._valid(item["extras"]) else ()
+                        item["extras"] = self._choose(item["scope"], extras, held)
                     self._write()
                     return True
             return False
@@ -231,7 +234,8 @@ class KeyStore:
             if expires and datetime.fromisoformat(expires) <= self.clock():
                 return None
             return {**{k: v for k, v in found.items() if k != "hash"},
-                    "extras": list(found["extras"]), "chat_read": "chat_read" in found["extras"]}
+                    "extras": list(found["extras"]), "chat_read": "chat_read" in found["extras"],
+                    "chat_export": "chat_export" in found["extras"]}
 
     def touch(self, ident: str) -> None:
         """마지막으로 쓴 시각과 횟수. 파일에는 30초에 한 번 쓴다."""

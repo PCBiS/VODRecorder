@@ -6,7 +6,13 @@ from urllib.parse import quote, urlsplit
 HOSTS = {"nng-phinf.pstatic.net", "ssl.pstatic.net"}
 FRONT_MAX = 9
 MARKS = ("PARTNER", "CHALLENGER", "OFFICIAL")
+MARK_URL = "https://ssl.pstatic.net/static/nng/glive/image/icon_{}_mark.png"
+CHANNEL_BADGES_URL = "https://api.chzzk.naver.com/service/v1/badges/assets?badgeType=CHANNEL_ACHIEVEMENT&size=100&page=0"
 CHANNEL_BADGE = re.compile(r"[A-Za-z0-9_-]{1,80}")
+
+
+def mark_url(mark):
+    return MARK_URL.format(mark.lower()) if isinstance(mark, str) and mark in MARKS else None
 
 
 def allowed(url):

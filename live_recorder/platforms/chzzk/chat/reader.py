@@ -9,6 +9,15 @@ KST = timezone(timedelta(hours=9))
 EVENTS = ("chat", "donation", "subscription", "system")
 # 작업기가 파일을 열 때 이름 앞에 붙이는 수집 시작 시각(chat_worker/archive.py write)
 STAMP = re.compile(r"(\d{6}_\d\dh\d\dm\d\ds)_")
+HEX_KEY = re.compile(r"[a-f0-9]{32}")
+FRONT_MAX = 9
+
+
+def nick_color(uid):
+    n = 0
+    for c in str(uid or ""):
+        n = (n * 31 + ord(c)) & 0xFFFFFFFF
+    return n % 12
 
 
 @contextmanager
@@ -90,17 +99,91 @@ def messages(db, args, paths, offset, limit, browser=False):
                 params.append(stamp.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     condition = " AND ".join(where)
     total = db.execute("SELECT count(*) FROM messages m WHERE " + condition, params).fetchone()[0]
+    tables = set()
+    if browser:
+        tables = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('badges','channel_badges')"
+        )}
+    has_badges = "badges" in tables
+    has_channel_badges = "channel_badges" in tables
     columns = "m.path,m.at,m.nickname,m.message,m.event,"
-    columns += "i.icons" if browser else "m.uid"
-    join = "LEFT JOIN icons i ON i.path=m.path AND i.offset=m.offset " if browser else ""
+    if browser:
+        columns += "m.uid,i.icons"
+        join = "LEFT JOIN icons i ON i.path=m.path AND i.offset=m.offset "
+        if has_badges:
+            columns += ",b.badges"
+            join += "LEFT JOIN badges b ON b.path=m.path AND b.offset=m.offset "
+    else:
+        columns += "m.uid"
+        join = ""
     results = db.execute(f"SELECT {columns} FROM messages m {join}WHERE {condition} "
                          "ORDER BY m.at,m.path,m.offset LIMIT ? OFFSET ?", [*params, limit, offset])
     rows = []
+    if not browser:
+        return dict(total=total, rows=[dict(row) for row in results])
+    pending = []
+    keys = set()
+    channel_ids = set()
     for row in results:
         item = dict(row)
-        if browser:
-            item["icons"] = json.loads(item["icons"] or "{}")
+        item["color"] = nick_color(item.pop("uid"))
+        item["icons"] = json.loads(item["icons"] or "{}")
+        raw = item.pop("badges", None) if has_badges else None
+        data = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                data = {}
+        front = data.get("front")
+        if isinstance(front, list):
+            for key in front[:FRONT_MAX]:
+                if isinstance(key, str) and HEX_KEY.fullmatch(key):
+                    keys.add(key)
+        mark = data.get("mark")
+        if isinstance(mark, str) and HEX_KEY.fullmatch(mark):
+            keys.add(mark)
+        cid = data.get("channel")
+        if has_channel_badges and isinstance(cid, str):
+            channel_ids.add(cid)
+        pending.append((item, data))
         rows.append(item)
+    channel_map = {}
+    if has_channel_badges and channel_ids:
+        ids = sorted(channel_ids)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" for _ in chunk)
+            for cid, key in db.execute(
+                f"SELECT id,key FROM channel_badges WHERE id IN ({marks}) AND key IS NOT NULL", chunk
+            ):
+                if isinstance(key, str) and HEX_KEY.fullmatch(key):
+                    channel_map[cid] = key
+                    keys.add(key)
+    ready = set()
+    if keys:
+        all_keys = sorted(keys)
+        for i in range(0, len(all_keys), 500):
+            chunk = all_keys[i:i + 500]
+            marks = ",".join("?" for _ in chunk)
+            for (key,) in db.execute(
+                f"SELECT key FROM emojis WHERE key IN ({marks}) AND mime IS NOT NULL", chunk
+            ):
+                ready.add(key)
+    for item, data in pending:
+        front = data.get("front")
+        badges_out = [k for k in front[:FRONT_MAX] if isinstance(k, str) and k in ready] if isinstance(front, list) else []
+        marks_out = []
+        mark_key = data.get("mark")
+        if isinstance(mark_key, str) and mark_key in ready:
+            marks_out.append(mark_key)
+        cid = data.get("channel")
+        ch_key = channel_map.get(cid) if isinstance(cid, str) else None
+        if ch_key and ch_key in ready:
+            marks_out.append(ch_key)
+        item["look"] = dict(badges=badges_out, marks=marks_out)
     return dict(total=total, rows=rows)
 
 

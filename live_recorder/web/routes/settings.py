@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -133,8 +134,10 @@ def build(ctx: "WebContext") -> APIRouter:
                 return JSONResponse({"error": HUB_SETTING_HUB_ONLY, "code": "hub_setting"}, status_code=409)
             body = {key: value for key, value in body.items() if key not in HUB_SETTING_TYPES}
         if "fm_roots" in body:
+            current_settings = await ctx.db(engine.store.get_settings)
+            existing = {os.path.realpath(p) for p in current_settings.fm_roots if os.path.isabs(p)}
             for path in Settings.validate("fm_roots", body["fm_roots"]):
-                problem = ctx.file_manager.root_problem(path)
+                problem = ctx.file_manager.root_problem(path, reject_new=os.path.realpath(path) not in existing)
                 if problem:
                     raise ConfigError(f"허용 루트로 쓸 수 없습니다({problem}): {path}")
                 # 플랫폼 역할은 자기 플랫폼 폴더 안의 폴더만 허용 루트로 받는다

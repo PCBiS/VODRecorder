@@ -63,10 +63,11 @@ FIELDS: dict[str, str] = {
     "track_bitrate": "keep", "codec": "code", "codecs": "code", "width": "keep", "height": "keep", "frame_rate": "keep",
     "bandwidth": "keep", "separate_audio": "keep", "start_seq": "keep", "offered": "code",
     # 일괄 ZIP 다운로드
-    "file_count": "keep", "missing_count": "keep", "disconnected": "keep",
+    "file_count": "keep", "missing_count": "keep", "disconnected": "keep", "timeout": "keep",
     # 점 폴더 격리와 파일 없는 기록 보정
     "path": "keep", "count": "keep",
     "platform_counts": "keep",
+    "option": "code",
     "ytdlp_version": "code", "hls": "code", "protocols": "keep", "max_height": "keep", "missing_seconds": "keep",
 }
 

@@ -543,6 +543,7 @@ const sandbox = {
   act: (fn) => fn().catch(() => null),
   settingsReadOrder: { start: () => () => true, invalidate() {} },
   registerSettingsPart() {},
+  createRowMenu: () => ({ open() {}, close() {}, bindRow() {} }),
   registerView: (name, spec) => { views[name] = spec; },
   MutationObserver: class { observe() {} },
   CustomEvent: class {},
